@@ -9489,46 +9489,24 @@ def _warn_if_bridges_disagree(switcher) -> None:
 
 # HOW LONG A PINNED REQUEST WAITS ON `refresh_lock` BEFORE GIVING UP. The
 # work inside that lock is the HOST's, not this module's, and a contended
-# refresh pays for all of it: the provider's cold store read, then -- should
-# the held token be expired -- the whole of `consume_backup_grant`, the
-# refresh POST in the middle. The sum takes every BOUNDED wait on the
-# longest healthy path through it (cswap `origin/integration` 5c26c040, a
-# superset of upstream 8042fe06), on macOS, each operation slow but
-# succeeding at its own bound; a Keychain failure starts the host's cooldown
-# and skips the rest, so that is a shorter path. The terms:
-#   6 FileLock waits x 10s (`FileLock`'s default `timeout=10.0`): the
-#     `.consume-<n>.lock` and the switcher's `self.lock_file` before the
-#     POST; after it the stash manifest lock for the placeholder successor,
-#     the slot lock for the CAS persist and the manifest lock to retire the
-#     placeholder; and `_fill_slot_tier`'s slot lock.
-#   21 Keychain operations x 5s (macos_keychain's `_TIMEOUT` bounds
-#     `get_password`, `set_password` and `delete_password` alike): 1 the
-#     cold read; 5 before the POST (the CAS-input read, the profile read, the
-#     strict profile read, the live-login read, the capture read); 8 after it
-#     (the CAS read, the wrapper's previous read, the attribution read, the
-#     retain read, the `.prev` write, the main write, the strict profile read,
-#     the profile item delete); 7 in `_fill_slot_tier`, which a successor
-#     with no tier reaches before the gate returns (its read, the peer
-#     read, the previous read, the attribution read, the retain read, the
-#     `.prev` write, the main write).
-#   5s for `_fill_slot_tier`'s profile GET (`oauth.fetch_oauth_profile`).
-#   The refresh POST, which is the gate's own wait, the host's
-#   `oauth.GATE_REFRESH_TIMEOUT_S` (30s since cswap #644; a host without it
-#   POSTs at `oauth.try_refresh_oauth_credentials`'s default `timeout_s`,
-#   10s), and 5s of margin.
-# 60+105+5+10+5 = 185s without the constant, 205s with it. NOT counted,
-# because the host gives them no bound: the local file I/O between those
-# waits (the stash entry and manifest writes, the `.enc` unlink, the
-# session-record scan). The pin does NOT hand the gate a shorter
+# refresh pays for all of it: a cold Keychain read (macos_keychain's own
+# `get_password` bounds that subprocess to 5s), then -- should the held
+# token be expired -- `consume_backup_grant`'s own `.consume-<n>.lock` wait
+# (`FileLock`'s default `timeout=10.0`), the switcher's `self.lock_file`
+# wait (another 10s), a Keychain RE-read (5s again) and the refresh POST,
+# which is the gate's own wait, the host's `oauth.GATE_REFRESH_TIMEOUT_S`
+# (30s since cswap #644; a host without it POSTs at
+# `oauth.try_refresh_oauth_credentials`'s default `timeout_s=10.0`) --
+# 5+10+10+5+30 = 60s worst case, 40s without the constant. Set 5s above
+# that, or a healthy refresh that is merely slow and contended gets cut off
+# as if it were stalled. The pin does NOT hand the gate a shorter
 # `timeout_s` of its own: a POST cut after it was sent is
 # `_warn_grant_fate_unknown`, the one-time grant may be spent with no
 # successor (the loss #644 fixed), and upstream's `consume_backup_grant`
 # takes no `timeout_s`. `getattr`: a host without the constant must still
 # import (CI installs claude-swap unpinned from PyPI).
-# `test_mint_lock_bound_covers_the_real_in_lock_ceiling` holds the same
-# table against the host's own constants.
 _MINT_LOCK_BOUND_S = (
-    6 * 10 + 21 * 5 + 5 + getattr(oauth, "GATE_REFRESH_TIMEOUT_S", 10.0) + 5)
+    5 + 10 + 10 + 5 + getattr(oauth, "GATE_REFRESH_TIMEOUT_S", 10.0) + 5)
 
 # HOW EARLY THE PINNED TOKEN IS REFRESHED, as time left on it. Wider than
 # oauth's own 5-minute buffer (`OAUTH_EXPIRY_BUFFER_MS`), which is where

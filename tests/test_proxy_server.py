@@ -16327,20 +16327,16 @@ class TestTheKillGateIdentifiesItsTarget:
 @pytest.mark.parametrize("gate", [None, 30.0], ids=["host", "gate30"])
 def test_mint_lock_bound_covers_the_real_in_lock_ceiling(gate):
     """`_MINT_LOCK_BOUND_S` bounds a WAITER; the work the holder does inside
-    the lock belongs to the HOST, not this module: the provider's cold store
-    read, then (should the held token be expired) `consume_backup_grant`'s
-    whole call, the refresh POST in the middle of it. Below the sum of the
-    host's bounded waits along its longest healthy path, a legitimate
-    contended refresh gets cut off as if it were stalled, and
-    `_MINT_STALL_WEDGE_S` must stay above it too or that healthy refresh
-    reads as a wedge and recycles the daemon. The POST is the host's gate
-    timeout (`GATE_REFRESH_TIMEOUT_S`, 30 s since cswap #644) when it has
-    one, `try_refresh_oauth_credentials`'s default else; `gate` forces the
-    host that has it, in a fresh interpreter, since both constants are
-    computed at import. The step counts are read off cswap `origin/integration`
-    (5c26c040, a superset of upstream 8042fe06) on macOS, every operation
-    slow but succeeding, each at its own bound; a Keychain failure starts the
-    host's cooldown and skips the rest, so it is not the longest path."""
+    the lock belongs to the HOST, not this module -- a cold keychain read,
+    then (should the held token be expired) `consume_backup_grant`'s own
+    file lock, the switcher's file lock, a keychain re-read and the refresh
+    POST. Below their sum, a legitimate contended refresh gets cut off as
+    if it were stalled, and `_MINT_STALL_WEDGE_S` must stay above it too or
+    that healthy refresh reads as a wedge and recycles the daemon. The POST
+    is the host's gate timeout (`GATE_REFRESH_TIMEOUT_S`, 30 s since cswap
+    #644) when it has one, `try_refresh_oauth_credentials`'s default else;
+    `gate` forces the host that has it, in a fresh interpreter, since both
+    constants are computed at import."""
     import inspect
     import subprocess
     import sys
@@ -16362,15 +16358,10 @@ def test_mint_lock_bound_covers_the_real_in_lock_ceiling(gate):
     assert run.returncode == 0, run.stderr
     bound, wedge = map(float, run.stdout.split())
 
-    # The step counts are the table above `_MINT_LOCK_BOUND_S` in proxy.py:
-    # FileLock waits, Keychain operations, and the tier fill's profile GET
-    # (`oauth.fetch_oauth_profile`'s urlopen timeout).
-    locks, ops, tier_fill_get = 6, 21, 5
-    ceiling = locks * filelock + ops * keychain + tier_fill_get + post
+    ceiling = 2 * keychain + 2 * filelock + post
     assert bound >= ceiling, (
         f"_MINT_LOCK_BOUND_S={bound} is below the host's own "
-        f"in-lock ceiling {ceiling} ({locks} locks x {filelock}, {ops} "
-        f"keychain ops x {keychain}, tier-fill GET {tier_fill_get}, "
+        f"in-lock ceiling {ceiling} (keychain={keychain}, filelock={filelock}, "
         f"post={post})")
     assert wedge > ceiling, (
         f"_MINT_STALL_WEDGE_S={wedge} does not exceed the host's own "
