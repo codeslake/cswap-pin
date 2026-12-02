@@ -16324,29 +16324,48 @@ class TestTheKillGateIdentifiesItsTarget:
         assert pp._pin_daemon_pids(tmp_path) == []
 
 
-def test_mint_lock_bound_covers_the_real_in_lock_ceiling():
+@pytest.mark.parametrize("gate", [None, 30.0], ids=["host", "gate30"])
+def test_mint_lock_bound_covers_the_real_in_lock_ceiling(gate):
     """`_MINT_LOCK_BOUND_S` bounds a WAITER; the work the holder does inside
     the lock belongs to the HOST, not this module -- a cold keychain read,
     then (should the held token be expired) `consume_backup_grant`'s own
     file lock, the switcher's file lock, a keychain re-read and the refresh
     POST. Below their sum, a legitimate contended refresh gets cut off as
-    if it were stalled."""
+    if it were stalled, and `_MINT_STALL_WEDGE_S` must stay above it too or
+    that healthy refresh reads as a wedge and recycles the daemon. The POST
+    is the host's gate timeout (`GATE_REFRESH_TIMEOUT_S`, 30 s since cswap
+    #644) when it has one, `try_refresh_oauth_credentials`'s default else;
+    `gate` forces the host that has it, in a fresh interpreter, since both
+    constants are computed at import."""
     import inspect
+    import subprocess
+    import sys
 
     from claude_swap import locking, macos_keychain, oauth
-    from cswap_pin import proxy as pp
 
     keychain = macos_keychain._TIMEOUT
     filelock = inspect.signature(
         locking.FileLock.__init__).parameters["timeout"].default
-    post = inspect.signature(
+    post = gate or getattr(oauth, "GATE_REFRESH_TIMEOUT_S", None) or inspect.signature(
         oauth.try_refresh_oauth_credentials).parameters["timeout_s"].default
 
+    prog = ("import claude_swap.oauth as o\n"
+            + (f"o.GATE_REFRESH_TIMEOUT_S = {gate}\n" if gate else "")
+            + "from cswap_pin import proxy as p\n"
+            "print(p._MINT_LOCK_BOUND_S, p._MINT_STALL_WEDGE_S)")
+    run = subprocess.run([sys.executable, "-c", prog],
+                         capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    bound, wedge = map(float, run.stdout.split())
+
     ceiling = 2 * keychain + 2 * filelock + post
-    assert pp._MINT_LOCK_BOUND_S >= ceiling, (
-        f"_MINT_LOCK_BOUND_S={pp._MINT_LOCK_BOUND_S} is below the host's own "
+    assert bound >= ceiling, (
+        f"_MINT_LOCK_BOUND_S={bound} is below the host's own "
         f"in-lock ceiling {ceiling} (keychain={keychain}, filelock={filelock}, "
         f"post={post})")
+    assert wedge > ceiling, (
+        f"_MINT_STALL_WEDGE_S={wedge} does not exceed the host's own "
+        f"in-lock ceiling {ceiling}: a healthy refresh would read as a wedge")
 
 
 class TestFailOpenIsNotSilent:
