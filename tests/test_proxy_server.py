@@ -5817,13 +5817,15 @@ class TestChainRediscovery:
                 "api.anthropic.com")
             ask("https://api.anthropic.com/v1/messages", "api.anthropic.com")
             ask("https://example.com/v1/environments/bridge", "example.com")
+            ask("https://api.anthropic.com/api/artifacts/mcp",
+                "api.anthropic.com")
 
             deadline = time.time() + 10
-            while len(seen) < 3 and time.time() < deadline:
+            while len(seen) < 4 and time.time() < deadline:
                 time.sleep(0.05)
-            assert len(seen) == 3, f"the chain saw {len(seen)} request(s), not 3"
+            assert len(seen) == 4, f"the chain saw {len(seen)} request(s), not 4"
 
-            env, msgs, other = seen
+            env, msgs, other, mcp = seen
             assert b"Bearer PINTOKEN" in env, (
                 "the environment registration went out on the ACTIVE bearer — "
                 "`claude remote-control` gives the machine to the wrong "
@@ -5838,6 +5840,10 @@ class TestChainRediscovery:
             # somebody else's server hands out the pinned account's token.
             assert b"Bearer ACTIVE" in other and b"Bearer PINTOKEN" not in other, (
                 "the pin token was sent to a host that did not mint it")
+            # T3662: the artifacts MCP server publishes through this path as
+            # well, and an artifact belongs to the account the browser reads.
+            assert b"Bearer PINTOKEN" in mcp and b"Bearer ACTIVE" not in mcp, (
+                "the artifacts MCP publish went out on the ACTIVE bearer")
         finally:
             if proxy:
                 proxy.stop()
@@ -19456,10 +19462,12 @@ class TestThePolicyQuestionIsNeverAnsweredAsAnotherAccount:
 
     def _ask(self, certdir, provider, path=None, lines=None,
              reject=("pin-token",), reject_status=403, ua=None,
-             out=None, reply=None, extra_headers=None, trace=None):
-        """One GET of `path` (the policy route by default) with the session's
-        own bearer through a real daemon; `(status, bearers the upstream
-        saw)`. `lines` collects the lifecycle log; `ua` is the User-Agent;
+             out=None, reply=None, extra_headers=None, trace=None,
+             method="GET"):
+        """One `method` (GET) of `path` (the policy route by default) with the
+        session's own bearer through a real daemon; `(status, bearers the
+        upstream saw)`. `lines` collects the lifecycle log; `ua` is the
+        User-Agent;
         `out` is filled with the reply's `headers` and `body` and the request
         `heads` the upstream saw; `reply` is the upstream's whole 200;
         `trace` is a file the request trace is armed to and ticked open."""
@@ -19483,7 +19491,7 @@ class TestThePolicyQuestionIsNeverAnsweredAsAnotherAccount:
             hdrs, body = {}, []
             status = _request_through_proxy(
                 proxy.port, certdir / "ca.pem", path or self.POLICY,
-                bearer="session-bearer", method="GET", body=None, ua=ua,
+                bearer="session-bearer", method=method, body=None, ua=ua,
                 headers_out=hdrs, body_out=body, extra_headers=extra_headers)
             if out is not None:
                 out.update(headers=hdrs, body=body[0],
@@ -20310,6 +20318,60 @@ class TestTheSettingsFetchAsksAsThePinnedAccount:
         assert lines == [
             f"GET {self.SETTINGS} refused (503): settings",
             "POST /v1/environments/bridge refused (503): blind"], lines
+
+
+class TestTheArtifactsRoutesAskAsThePinnedAccount:
+    """T3662. Claude Code 2.1.334's `mcp__claude-artifacts__*` tools POST
+    `/api/artifacts/mcp` (and PUT each upload to `.../upload/<id>`) with the
+    OAuth bearer; the trace read `pinned=False swapped=False`, so an artifact
+    was published as the ACTIVE account and the owner's browser, on the pin,
+    found nothing. The app's `/api/claude_code/notification/preferences`
+    follows the same ownership. The artifacts rows never go out as another
+    account (T1592): a refused swap relays the pin's own answer, as
+    `/api/frame/` does."""
+
+    UPLOAD = "/api/artifacts/mcp/upload/AAAAAAAAAAAAAAAAAAAAAAAAAA"
+    ROUTES = (("POST", "/api/artifacts/mcp"), ("PUT", UPLOAD),
+              ("GET", "/api/claude_code/notification/preferences"))
+    h = TestThePolicyQuestionIsNeverAnsweredAsAnotherAccount()
+
+    def test_all(self, request, tmp_path_factory):
+        run_cases(self, request, tmp_path_factory)
+
+    def case_a_minted_token_swaps_and_the_trace_says_so(
+            self, certdir, monkeypatch):
+        """The session's (active account's) bearer never goes upstream."""
+        for method, path in self.ROUTES:
+            trace = certdir / f"armed-trace-{method}.log"
+            status, seen = self.h._ask(
+                certdir,
+                self.h._provider(certdir, monkeypatch, lambda n: "pin-token"),
+                path, reject=(), trace=trace, method=method)
+            assert status == 200 and seen == ["Bearer pin-token"], (
+                method, path, status, seen)
+            assert f"{method} {path} pinned=True swapped=True" in \
+                trace.read_text(), (method, path)
+
+    def case_a_refused_pin_token_is_relayed_not_resent_as_the_active_account(
+            self, certdir, monkeypatch):
+        """THE ARTIFACTS ROWS: the pin's 403 reaches the client and only the
+        pin's bearer reaches the upstream. THE CONTROL, same daemon state: a
+        pinned route that is not an artifact (push toggles) still falls
+        back to the session's bearer."""
+        for method, path in self.ROUTES[:2]:
+            status, seen = self.h._ask(
+                certdir,
+                self.h._provider(certdir, monkeypatch, lambda n: "pin-token"),
+                path, method=method)
+            assert status == 403 and seen \
+                and set(seen) == {"Bearer pin-token"}, (
+                    method, path, status, seen)
+        status, seen = self.h._ask(
+            certdir,
+            self.h._provider(certdir, monkeypatch, lambda n: "pin-token"),
+            self.ROUTES[2][1])
+        assert status == 200 and seen[-1] == "Bearer session-bearer", (
+            status, seen)
 
 
 class TestAHandoverMidDrainDropsTheClock:
