@@ -9493,11 +9493,20 @@ def _warn_if_bridges_disagree(switcher) -> None:
 # `get_password` bounds that subprocess to 5s), then -- should the held
 # token be expired -- `consume_backup_grant`'s own `.consume-<n>.lock` wait
 # (`FileLock`'s default `timeout=10.0`), the switcher's `self.lock_file`
-# wait (another 10s), a Keychain RE-read (5s again) and the refresh POST
-# (`oauth.try_refresh_oauth_credentials`'s default `timeout_s=10.0`) --
-# 5+10+10+5+10 = 40s worst case. Set above that, or a healthy refresh that
-# is merely slow and contended gets cut off as if it were stalled.
-_MINT_LOCK_BOUND_S = 45.0
+# wait (another 10s), a Keychain RE-read (5s again) and the refresh POST,
+# which is the gate's own wait, the host's `oauth.GATE_REFRESH_TIMEOUT_S`
+# (30s since cswap #644; a host without it POSTs at
+# `oauth.try_refresh_oauth_credentials`'s default `timeout_s=10.0`) --
+# 5+10+10+5+30 = 60s worst case, 40s without the constant. Set 5s above
+# that, or a healthy refresh that is merely slow and contended gets cut off
+# as if it were stalled. The pin does NOT hand the gate a shorter
+# `timeout_s` of its own: a POST cut after it was sent is
+# `_warn_grant_fate_unknown`, the one-time grant may be spent with no
+# successor (the loss #644 fixed), and upstream's `consume_backup_grant`
+# takes no `timeout_s`. `getattr`: a host without the constant must still
+# import (CI installs claude-swap unpinned from PyPI).
+_MINT_LOCK_BOUND_S = (
+    5 + 10 + 10 + 5 + getattr(oauth, "GATE_REFRESH_TIMEOUT_S", 10.0) + 5)
 
 # HOW EARLY THE PINNED TOKEN IS REFRESHED, as time left on it. Wider than
 # oauth's own 5-minute buffer (`OAUTH_EXPIRY_BUFFER_MS`), which is where
@@ -14000,8 +14009,9 @@ _PIN_PROBE_ATTEMPTS = 3
 # credential store the daemon cannot read is cleared only by a fresh process
 # started from the GUI session (`heal-pin.sh`'s whole reason to exist), so a
 # stall past this is a reason to recycle, not to keep waiting on the same
-# process.
-_MINT_STALL_WEDGE_S = 60.0
+# process. 15s over the bound: a healthy refresh at the host's worst case
+# (inside the bound) must never read as a wedge.
+_MINT_STALL_WEDGE_S = _MINT_LOCK_BOUND_S + 15.0
 
 
 def _health_probe(port: int, timeout: float) -> bytes | None:
