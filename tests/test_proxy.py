@@ -30,6 +30,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID
 
 from cswap_pin.proxy import (
     ensure_ca,
+    is_artifact_route,
     is_pinned_route,
     parse_upstream_proxy,
 )
@@ -7540,6 +7541,46 @@ class TestIsPinnedRoute:
             ("/api/claude_code/other", False,
              "only the policy and settings questions are pinned, not the "
              "whole subtree"),
+            # T3662: FOUR ROUTES THE ALLOWLIST NEVER NAMED, each measured in
+            # the pin's trace as `pinned=False swapped=False` while the
+            # browser reads the pin account.
+            # Claude Code's `mcp__claude-artifacts__*` tools POST here with
+            # the OAuth bearer (since at least 2.1.330): a publish landed on
+            # the ACTIVE account and the owner's deck was "not found".
+            ("/api/artifacts/mcp", True,
+             "the artifacts MCP server: an artifact belongs to the account "
+             "the browser reads, the pin"),
+            ("/api/artifacts/mcp?x=1", True, "the query form is the same call"),
+            # The upload half of upload_asset/publish_files, traced
+            # `PUT .../upload/<26-char base32>`: the ticket is minted by the
+            # POST above, so the PUT must be the same account.
+            ("/api/artifacts/mcp/upload/AAAAAAAAAAAAAAAAAAAAAAAAAA", True,
+             "the PUT that completes an upload the pin's POST began"),
+            ("/api/artifacts/mcp/upload/AAAAAAAAAAAAAAAAAAAAAAAAAA?x=1", True,
+             "the upload's query form"),
+            ("/api/artifacts/mcpX", False, "the path boundary: not a prefix"),
+            ("/api/artifacts/", False, "the subtree is not pinned"),
+            ("/api/artifacts/mcp/upload/", False, "an upload names its id"),
+            ("/api/artifacts/mcp/upload/a/b", False,
+             "the id is one segment"),
+            # The artifact pin tool's `markAccountHasPins` GETs this and PATCHes
+            # `artifact_pins_by_org[<oauthAccount org>]`: the pin org's flag,
+            # written into the active account when unswapped. Exact, so
+            # `/api/oauth/` (whose `token` is a refresh) stays out.
+            ("/api/oauth/account/settings", True,
+             "the flag it writes is the pin org's"),
+            ("/api/oauth/account/settings?x=1", True, "the query form"),
+            ("/api/oauth/account/settingsX", False, "the path boundary"),
+            ("/api/oauth/account", False, "exact, not the account subtree"),
+            # The account's push toggles (agentPushNotifEnabled,
+            # inputNeededNotifEnabled) for the claude.ai app, which pushes the
+            # Remote Control sessions the pin owns. Exact, like policy_limits.
+            ("/api/claude_code/notification/preferences", True,
+             "the push toggles of the account that owns the sessions"),
+            ("/api/claude_code/notification/preferences?x=1", True,
+             "the query form"),
+            ("/api/claude_code/notification/preferencesX", False,
+             "the path boundary"),
             # THE IMAGE A PERSON ATTACHES ON claude.ai, and the third symptom
             # of the same cause as the two rows above.
             #
@@ -7658,6 +7699,50 @@ class TestIsPinnedRoute:
              "`work` is a segment; nothing here says workflows are ours"),
         ):
             assert is_pinned_route(path) is pinned, f"{path}: {why}"
+
+    def case_the_routes_measured_to_follow_the_active_account_stay_unpinned(self):
+        """T3662: the allowlist grew one symptom at a time (T3554, T3565 and
+        the rows above each named the route their symptom traced to) because
+        nothing enumerated what Claude Code sends. The same 2.1.334 trace
+        (three hosts) and binary read classed every other route: these follow
+        the paying account or carry no account, so a widening of the rows
+        above that swept one in fails here."""
+        for path, why in (
+            ("/v1/messages/count_tokens", "inference bills the active account"),
+            ("/api/claude_cli/bootstrap", "client config of the paying account"),
+            ("/api/claude_code_penguin_mode", "fast-mode entitlement bills there"),
+            ("/api/claude_code_grove", "data-use notice of the paying account"),
+            ("/api/oauth/usage", "usage of the active account"),
+            ("/api/oauth/claude_cli/roles", "the credential's own role"),
+            ("/api/oauth/organizations/"
+             "00000000-0000-0000-0000-000000000000/referral/eligibility",
+             "a billing promo follows the payer"),
+            ("/api/claude_code/organizations/metrics_enabled", "telemetry gate"),
+            ("/api/event_logging/v2/batch", "telemetry"),
+            ("/api/web/domain_info", "WebFetch domain check"),
+            ("/v1/privacy-consents/check", "consent of the inferring account"),
+            ("/api/directory/plugins?limit=1", "public, account-neutral"),
+        ):
+            assert not is_pinned_route(path), f"{path}: {why}"
+
+    def case_an_artifacts_route_is_never_resent_as_another_account(self):
+        """T3662 (T1592's rule): a refused swap on the new artifacts rows
+        relays the pin's own answer, which is what `is_artifact_route` buys.
+        The settings and push-toggle rows are pinned but not artifacts."""
+        for path, artifact in (
+            ("/api/artifacts/mcp", True),
+            ("/api/artifacts/mcp?x=1", True),
+            ("/api/artifacts/mcp/upload/AAAAAAAAAAAAAAAAAAAAAAAAAA", True),
+            ("/api/artifacts/mcp/upload/AAAAAAAAAAAAAAAAAAAAAAAAAA?x=1", True),
+            ("/api/frame/frames/external", True),
+            ("/api/oauth/files/abc/content", True),
+            ("/api/artifacts/mcpX", False),
+            ("/api/artifacts/mcp/upload/", False),
+            ("/api/artifacts/mcp/upload/a/b", False),
+            ("/api/oauth/account/settings", False),
+            ("/api/claude_code/notification/preferences", False),
+        ):
+            assert is_artifact_route(path) is artifact, path
 
 
 class TestTheProfileRouteIsPinnedForClaudeCodeOnly:
