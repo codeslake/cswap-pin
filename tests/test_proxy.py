@@ -7541,7 +7541,7 @@ class TestIsPinnedRoute:
             ("/api/claude_code/other", False,
              "only the policy and settings questions are pinned, not the "
              "whole subtree"),
-            # T3662: FOUR ROUTES THE ALLOWLIST NEVER NAMED, each measured in
+            # T3662: THREE ROUTES THE ALLOWLIST NEVER NAMED, each measured in
             # the pin's trace as `pinned=False swapped=False` while the
             # browser reads the pin account.
             # Claude Code's `mcp__claude-artifacts__*` tools POST here with
@@ -7563,15 +7563,6 @@ class TestIsPinnedRoute:
             ("/api/artifacts/mcp/upload/", False, "an upload names its id"),
             ("/api/artifacts/mcp/upload/a/b", False,
              "the id is one segment"),
-            # The artifact pin tool's `markAccountHasPins` GETs this and PATCHes
-            # `artifact_pins_by_org[<oauthAccount org>]`: the pin org's flag,
-            # written into the active account when unswapped. Exact, so
-            # `/api/oauth/` (whose `token` is a refresh) stays out.
-            ("/api/oauth/account/settings", True,
-             "the flag it writes is the pin org's"),
-            ("/api/oauth/account/settings?x=1", True, "the query form"),
-            ("/api/oauth/account/settingsX", False, "the path boundary"),
-            ("/api/oauth/account", False, "exact, not the account subtree"),
             # The account's push toggles (agentPushNotifEnabled,
             # inputNeededNotifEnabled) for the claude.ai app, which pushes the
             # Remote Control sessions the pin owns. Exact, like policy_limits.
@@ -7712,6 +7703,11 @@ class TestIsPinnedRoute:
             ("/api/claude_cli/bootstrap", "client config of the paying account"),
             ("/api/claude_code_penguin_mode", "fast-mode entitlement bills there"),
             ("/api/claude_code_grove", "data-use notice of the paying account"),
+            ("/api/oauth/account/settings",
+             "Grove consent of the inferring account; the artifact-pin flag "
+             "it also carries is keyed by org"),
+            ("/api/oauth/account/settings?opt_in_only_if_unset=grove_enabled",
+             "the Grove opt-in PATCH, same account as the read"),
             ("/api/oauth/usage", "usage of the active account"),
             ("/api/oauth/claude_cli/roles", "the credential's own role"),
             ("/api/oauth/organizations/"
@@ -7728,7 +7724,7 @@ class TestIsPinnedRoute:
     def case_an_artifacts_route_is_never_resent_as_another_account(self):
         """T3662 (T1592's rule): a refused swap on the new artifacts rows
         relays the pin's own answer, which is what `is_artifact_route` buys.
-        The settings and push-toggle rows are pinned but not artifacts."""
+        The push-toggle row is pinned but not an artifact."""
         for path, artifact in (
             ("/api/artifacts/mcp", True),
             ("/api/artifacts/mcp?x=1", True),
@@ -7739,7 +7735,6 @@ class TestIsPinnedRoute:
             ("/api/artifacts/mcpX", False),
             ("/api/artifacts/mcp/upload/", False),
             ("/api/artifacts/mcp/upload/a/b", False),
-            ("/api/oauth/account/settings", False),
             ("/api/claude_code/notification/preferences", False),
         ):
             assert is_artifact_route(path) is artifact, path

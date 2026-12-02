@@ -772,7 +772,6 @@ claude session
                                     /v1/environments/<env>/bridge/reconnect,
                                     /api/frame/*, /v1/ultrareview/*,
                                     /api/artifacts/mcp, /api/artifacts/mcp/upload/<id>,
-                                    /api/oauth/account/settings,
                                     /api/claude_code/notification/preferences
                    passes through:  /v1/messages, /api/oauth/usage, everything else
                    NEVER swapped:   .../worker/*, .../client/presence,

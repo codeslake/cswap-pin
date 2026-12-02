@@ -5817,13 +5817,15 @@ class TestChainRediscovery:
                 "api.anthropic.com")
             ask("https://api.anthropic.com/v1/messages", "api.anthropic.com")
             ask("https://example.com/v1/environments/bridge", "example.com")
+            ask("https://api.anthropic.com/api/artifacts/mcp",
+                "api.anthropic.com")
 
             deadline = time.time() + 10
-            while len(seen) < 3 and time.time() < deadline:
+            while len(seen) < 4 and time.time() < deadline:
                 time.sleep(0.05)
-            assert len(seen) == 3, f"the chain saw {len(seen)} request(s), not 3"
+            assert len(seen) == 4, f"the chain saw {len(seen)} request(s), not 4"
 
-            env, msgs, other = seen
+            env, msgs, other, mcp = seen
             assert b"Bearer PINTOKEN" in env, (
                 "the environment registration went out on the ACTIVE bearer — "
                 "`claude remote-control` gives the machine to the wrong "
@@ -5838,6 +5840,10 @@ class TestChainRediscovery:
             # somebody else's server hands out the pinned account's token.
             assert b"Bearer ACTIVE" in other and b"Bearer PINTOKEN" not in other, (
                 "the pin token was sent to a host that did not mint it")
+            # T3662: the artifacts MCP server publishes through this path as
+            # well, and an artifact belongs to the account the browser reads.
+            assert b"Bearer PINTOKEN" in mcp and b"Bearer ACTIVE" not in mcp, (
+                "the artifacts MCP publish went out on the ACTIVE bearer")
         finally:
             if proxy:
                 proxy.stop()
@@ -20319,14 +20325,13 @@ class TestTheArtifactsRoutesAskAsThePinnedAccount:
     `/api/artifacts/mcp` (and PUT each upload to `.../upload/<id>`) with the
     OAuth bearer; the trace read `pinned=False swapped=False`, so an artifact
     was published as the ACTIVE account and the owner's browser, on the pin,
-    found nothing. The artifact pin tool's `/api/oauth/account/settings` and
-    the app's `/api/claude_code/notification/preferences` follow the same
-    ownership. The artifacts rows never go out as another account (T1592): a
-    refused swap relays the pin's own answer, as `/api/frame/` does."""
+    found nothing. The app's `/api/claude_code/notification/preferences`
+    follows the same ownership. The artifacts rows never go out as another
+    account (T1592): a refused swap relays the pin's own answer, as
+    `/api/frame/` does."""
 
     UPLOAD = "/api/artifacts/mcp/upload/AAAAAAAAAAAAAAAAAAAAAAAAAA"
     ROUTES = (("POST", "/api/artifacts/mcp"), ("PUT", UPLOAD),
-              ("GET", "/api/oauth/account/settings"),
               ("GET", "/api/claude_code/notification/preferences"))
     h = TestThePolicyQuestionIsNeverAnsweredAsAnotherAccount()
 
@@ -20351,7 +20356,7 @@ class TestTheArtifactsRoutesAskAsThePinnedAccount:
             self, certdir, monkeypatch):
         """THE ARTIFACTS ROWS: the pin's 403 reaches the client and only the
         pin's bearer reaches the upstream. THE CONTROL, same daemon state: a
-        pinned route that is not an artifact (account settings) still falls
+        pinned route that is not an artifact (push toggles) still falls
         back to the session's bearer."""
         for method, path in self.ROUTES[:2]:
             status, seen = self.h._ask(

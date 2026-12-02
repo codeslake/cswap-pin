@@ -5436,8 +5436,8 @@ def is_pinned_route(path: str, ua: str = "") -> bool:
 
     True for the routes whose server-side ownership is decided by the OAuth
     bearer — Remote-Control session lifecycle, Artifact ("frame") deploys and
-    the artifacts MCP server, the pin org's account settings and push toggles,
-    and Ultrareview (a claude.ai capability gated on the same bearer).
+    the artifacts MCP server, the pin's push toggles, and Ultrareview (a
+    claude.ai capability gated on the same bearer).
     False for everything else, most importantly ``/v1/messages`` (which must
     keep billing the currently-swapped inference account, unless session
     affinity keeps a warm session on its account: see `_affinity_pick`, a
@@ -5554,16 +5554,14 @@ def is_pinned_route(path: str, ua: str = "") -> bool:
     # answer, so the swap alone replaces a stale copy.
     if _is_policy_route(path) or _is_settings_route(path):
         return True
-    # T3662: two more reads of an account that must be the pin's, each traced
-    # `pinned=False swapped=False`. The artifact pin tool's `markAccountHasPins`
-    # GETs and PATCHes `/api/oauth/account/settings`
-    # (`artifact_pins_by_org[<oauthAccount org>]`): the pin org's flag, written
-    # into the active account when unswapped. `/api/claude_code/notification/
-    # preferences` holds the push toggles of the claude.ai app, which pushes
-    # the Remote Control sessions the pin owns. EXACT, with the query form:
-    # not `/api/oauth/` (its `token` is a refresh), not `/api/claude_code/`.
-    if path.split("?", 1)[0] in ("/api/oauth/account/settings",
-                                 "/api/claude_code/notification/preferences"):
+    # T3662: `/api/claude_code/notification/preferences` holds the push toggles
+    # of the claude.ai app, which pushes the Remote Control sessions the pin
+    # owns; traced `pinned=False swapped=False`. EXACT, with the query form:
+    # not `/api/claude_code/`. NOT `/api/oauth/account/settings`: it also
+    # carries the Grove data-use consent (`grove_enabled`, GET and PATCH) of
+    # the account that infers, and the artifact-pin flag it writes is keyed by
+    # org, so it stays on the session's own bearer.
+    if path.split("?", 1)[0] == "/api/claude_code/notification/preferences":
         return True
     if _ARTIFACTS_MCP.match(path):
         return True
