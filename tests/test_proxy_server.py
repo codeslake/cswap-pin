@@ -17653,7 +17653,12 @@ class TestThePinnedTokenIsRefreshedBeforeItsLivenessBuffer:
         """Requests in the hold do not each re-run the failing POST (peer-host
         log: 0.15 to 0.3 s apart, which feeds a 429, and each request waits on
         it). Only the tick retries, within its spacing; a success ends the
-        hold."""
+        hold. The spacing is shortened because the hold ends at
+        `_HOLD_MARGIN_MS` (tick plus the host's longest refresh, over three
+        minutes), so the real spacing no longer fits a second retry in it."""
+        from cswap_pin import proxy as pp
+
+        monkeypatch.setattr(pp, "_FRESHEN_RETRY_S", 10.0)
         rig = self._rig(certdir, monkeypatch, outcome="transient")
         self._tick(rig, certdir, monkeypatch, False)   # 7 min: fails, quietly
         rig.advance(150)                       # 4.5 min left: in the hold
@@ -17665,7 +17670,7 @@ class TestThePinnedTokenIsRefreshedBeforeItsLivenessBuffer:
         assert [rig.provider() for _ in range(5)] == ["old"] * 5
         assert len(rig.calls) == 2, rig.calls
         rig.outcome = "ok"
-        rig.advance(125)                       # 2.4 min left, spacing over
+        rig.advance(pp._FRESHEN_RETRY_S + 5)   # still in the hold, spacing over
         self._tick(rig, certdir, monkeypatch, False)
         assert len(rig.calls) == 3, "the tick did not retry once more"
         assert rig.provider() == "new"
