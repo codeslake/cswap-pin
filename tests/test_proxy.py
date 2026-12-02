@@ -23183,16 +23183,15 @@ class TestAWedgeIsNotTrustedForever:
         finally:
             stub.close()
 
-    def case_a_mint_stalled_past_the_wedge_bound_is_treated_as_a_wedge(self):
+    def case_a_mint_stalled_120s_is_treated_as_a_wedge(self):
         from cswap_pin import proxy as pin_proxy
 
-        stalled = pin_proxy._MINT_STALL_WEDGE_S + 1
         stub = _HealthStub(
-            lambda n: _health_ok({"can_pin": True, "mint_stalled_s": stalled}))
+            lambda n: _health_ok({"can_pin": True, "mint_stalled_s": 120.0}))
         try:
             result = pin_proxy._serving_can_pin(stub.port, timeout=0.3)
             assert result is False, (
-                f"a mint stalled for {stalled}s answered can_pin=true and was "
+                "a mint stalled for 120s answered can_pin=true and was "
                 f"trusted: {result!r}")
         finally:
             stub.close()
