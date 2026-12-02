@@ -5587,6 +5587,17 @@ def is_pinned_route(path: str, ua: str = "") -> bool:
         or path == "/v1/sessions"
         or path.startswith("/v1/sessions?")
         or path.startswith("/api/frame/")
+        # THE ARTIFACTS MCP SERVER, WHICH `/api/frame/` DOES NOT COVER. Claude
+        # Code 2.1.334 serves its `claude-artifacts` tools from
+        # `new URL("/api/artifacts/mcp", <api origin>)` and puts a file's
+        # bytes under `/api/artifacts/mcp/upload/` (both read out of the
+        # binary), on the same OAuth bearer. Unswapped they go out as the
+        # ACTIVE account, which owns none of the pinned account's artifacts:
+        # measured with the pin on another slot, `list_artifacts` came back
+        # empty, `get_artifact` said "not found" and `upload_asset` failed
+        # with `authorize_upload failed (HTTP 404)`; with this row all three
+        # answered as the pinned account.
+        or path.startswith("/api/artifacts/")
         or path.startswith("/v1/ultrareview/")
         or path.startswith("/api/oauth/files/")
         # THE WRITE HALF OF THAT SAME PAIR, and leaving it out put every file
@@ -5621,9 +5632,12 @@ def is_connector_route(path: str, host: str = "api.anthropic.com") -> bool:
 def is_artifact_route(path: str) -> bool:
     """A pinned route that must never go out as another account (T1592, rc
     requirement 13): a refused swap here relays the pin's own answer instead
-    of resending as the session's active account. The two prefixes rc_six_gate
-    row 13 counts a `fell-back` on."""
-    return path.startswith(("/api/frame/", "/api/oauth/files/"))
+    of resending as the session's active account. `/api/frame/` and
+    `/api/oauth/files/` are the two prefixes rc_six_gate row 13 counts a
+    `fell-back` on; `/api/artifacts/` is the same ownership under the
+    Artifacts MCP server's address."""
+    return path.startswith(
+        ("/api/frame/", "/api/artifacts/", "/api/oauth/files/"))
 
 
 # A SESSION'S OWNER, MEASURED (T3415). The server fixes a Remote Control

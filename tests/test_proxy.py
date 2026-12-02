@@ -30,6 +30,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID
 
 from cswap_pin.proxy import (
     ensure_ca,
+    is_artifact_route,
     is_pinned_route,
     parse_upstream_proxy,
 )
@@ -7350,6 +7351,14 @@ class TestIsPinnedRoute:
     def test_all(self, request, tmp_path_factory):
         run_cases(self, request, tmp_path_factory)
 
+    def case_an_artifacts_mcp_route_never_falls_back_to_the_active_account(self):
+        """A refused swap on the Artifacts MCP server relays the pin's own
+        answer, like `/api/frame/`: resent as the active account it would
+        publish or upload onto an account the user did not pin."""
+        assert is_artifact_route("/api/artifacts/mcp")
+        assert is_artifact_route("/api/artifacts/mcp/upload/abc")
+        assert not is_artifact_route("/api/artifactsX")
+
     def case_which_routes_carry_the_pinned_bearer(self):
         """The whole routing table, in one place.
 
@@ -7377,6 +7386,18 @@ class TestIsPinnedRoute:
             ("/api/frame/comments/frame_01ABC", True,
              "comments on a frame this pin owns — same subtree, same "
              "binary"),
+            # THE ARTIFACTS MCP SERVER'S OWN ADDRESS, which `/api/frame/` does
+            # not match. Read out of the 2.1.334 binary: the `claude-artifacts`
+            # tools are served from `/api/artifacts/mcp` on the API origin and
+            # a file's bytes go under `/api/artifacts/mcp/upload/`. Unswapped,
+            # the active account was asked for the pinned account's artifacts:
+            # an empty list, "not found", and a 404 on `authorize_upload`.
+            ("/api/artifacts/mcp", True,
+             "the Artifacts MCP server answers as whoever's bearer asked"),
+            ("/api/artifacts/mcp/upload/abc", True,
+             "an asset's bytes land on the account the authorize named"),
+            ("/api/artifactsX", False,
+             "the prefix must stop at the segment"),
             # RC reconnect unarchives at /v1/sessions/{id}/unarchive — NOT
             # /v1/code/sessions — before re-bridging. Keeping the disk bearer
             # here SPLITS the session's ownership: unarchive lands it on the
