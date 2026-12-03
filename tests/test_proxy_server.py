@@ -15931,6 +15931,118 @@ class TestDrainReportsWhatItCut:
                 except OSError: pass
 
 
+class _UpThatFails:
+    """An upstream whose `recv` hands over WIRE once, then raises EXC."""
+
+    def __init__(self, wire, exc):
+        self.wire, self.exc = wire, exc
+
+    def recv(self, n):
+        wire, self.wire = self.wire, b""
+        if wire:
+            return wire
+        raise self.exc
+
+
+class TestRelayLogsAnUpstreamCut:
+    """A response body that ends before it is whole leaves a line in daemon.log.
+
+    On 2026-12-03 a client lost a reply mid-body (`API Error: Connection lost
+    mid-response`) while trace.log read 200 OK, and the relay had ended on the
+    upstream's recv exit and written nothing, so no hop could be blamed.
+    Every early exit of `_relay_response`'s body loops and of `_pipe_chunked`
+    now says which connection, which upstream request, how many body bytes
+    reached the client (wire bytes: a chunked body counts its framing) and why.
+    """
+
+    HEAD = b"HTTP/1.1 200 OK\r\nrequest-id: req_x\r\n"
+    CL = HEAD + b"Content-Length: 100\r\n\r\n"
+    CHUNKED = HEAD + b"Transfer-Encoding: chunked\r\n\r\n"
+    TO_EOF = HEAD + b"Content-Type: text/event-stream\r\n\r\n"
+
+    def test_all(self, request, tmp_path_factory):
+        run_cases(self, request, tmp_path_factory)
+
+    @staticmethod
+    def _relay(monkeypatch, up, leave=None):
+        """Relay UP as conn 7: what `_relay_response` returned and the cut lines."""
+        import cswap_pin.proxy as pp
+
+        lines = []
+        monkeypatch.setattr(pp, "_log_lifecycle", lines.append)
+        cl_a, cl_b = socket.socketpair()
+        try:
+            if leave:
+                threading.Thread(target=leave, args=(cl_b,), daemon=True).start()
+            kept = pp._relay_response(up, cl_a, 7)
+        finally:
+            cl_a.close()
+            cl_b.close()
+        return kept, [ln for ln in lines if "upstream body cut" in ln]
+
+    @staticmethod
+    def _ended(wire):
+        """An upstream that sends WIRE and then shuts down."""
+        up, peer = socket.socketpair()
+        peer.sendall(wire)
+        peer.shutdown(socket.SHUT_WR)
+        return up
+
+    def case_a_short_content_length_body_is_logged(self, monkeypatch):
+        kept, cut = self._relay(monkeypatch, self._ended(self.CL + b"0123456789"))
+        assert kept is False
+        assert cut == ["c7 upstream body cut: rid=req_x relayed=10B why=EOF"], cut
+
+    def case_a_chunked_body_cut_mid_chunk_is_logged(self, monkeypatch):
+        kept, cut = self._relay(
+            monkeypatch, self._ended(self.CHUNKED + b"64\r\n0123456789"))
+        assert kept is False
+        assert cut == ["c7 upstream body cut: rid=req_x relayed=14B why=EOF"], cut
+
+    def case_a_body_that_ends_whole_logs_nothing(self, monkeypatch):
+        for wire, want in (
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789", True),
+            (self.CHUNKED + b"a\r\n0123456789\r\n0\r\n\r\n", True),
+            (self.TO_EOF + b"event: a\n\n", False),  # EOF is this body's end
+        ):
+            kept, cut = self._relay(monkeypatch, self._ended(wire))
+            assert kept is want and cut == [], (wire, kept, cut)
+
+    def case_a_recv_that_raises_is_logged_at_every_exit(self, monkeypatch):
+        boom = ConnectionResetError("boom")
+        for wire, relayed in (
+            (self.CL + b"0123456789", 10),
+            (self.CHUNKED + b"64", 2),  # while waiting for the size line
+            (self.CHUNKED + b"64\r\n0123456789", 14),  # while waiting for data
+            (self.TO_EOF + b"event: a\n\n", 10),
+        ):
+            kept, cut = self._relay(monkeypatch, _UpThatFails(wire, boom))
+            assert kept is False
+            assert cut == [f"c7 upstream body cut: rid=req_x relayed={relayed}B "
+                           "why=ConnectionResetError: boom"], (wire, cut)
+
+    def case_a_bad_chunk_size_line_is_logged_without_a_request_id(
+            self, monkeypatch):
+        wire = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                b"zz\r\n")
+        kept, cut = self._relay(monkeypatch, self._ended(wire))
+        assert kept is False
+        assert len(cut) == 1 and cut[0].startswith(
+            "c7 upstream body cut: rid=- relayed=4B why=ValueError: "), cut
+
+    def case_a_client_that_left_is_not_blamed_on_the_upstream(self, monkeypatch):
+        """`_CLIENT_WATCH` shuts the upstream when the client hangs up, and that
+        reaches the body loop as the upstream's EOF."""
+        up, peer = socket.socketpair()
+        up.settimeout(10)  # a failed watch fails the case, it does not hang it
+        peer.sendall(self.CL + b"0123456789")
+        kept, cut = self._relay(
+            monkeypatch, up, leave=lambda s: (s.recv(4096), s.close()))
+        assert kept is False
+        assert cut == ["c7 upstream body cut: rid=req_x relayed=10B "
+                       "why=client gone"], cut
+
+
 class TestTunnelIsOpen:
     """`_tunnel_is_open` on its own, with nothing racing.
 
