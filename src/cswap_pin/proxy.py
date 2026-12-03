@@ -28724,6 +28724,29 @@ def _overage_in_use_cannot_latch(lines: list[bytes]) -> bool:
             and len(claim) < 2 and claim != [b"seven_day_overage_included"])
 
 
+def _body_cut(client, cid: int, rid: str, relayed: int, e=None) -> bool:
+    """Say in daemon.log that the upstream body ended before it was whole, and
+    return False for the caller's `return`.
+
+    The relay used to end on its upstream recv exits and write nothing, so a
+    reply cut mid-body (`API Error: Connection lost mid-response` with a 200 in
+    trace.log) could not be attributed to a hop. `relayed` is body bytes sent to
+    the client as they went on the wire. `e` is the recv exception, None for EOF.
+
+    A CLIENT THAT HUNG UP lands here too, as an EOF: `_CLIENT_WATCH` shuts `up`
+    for it. So the client's fd is asked, and that cut is not blamed on the
+    upstream.
+    """
+    why = "EOF" if e is None else f"{type(e).__name__}: {e}"[:200]
+    try:
+        if _client_gone(client.fileno()):
+            why = "client gone"
+    except (AttributeError, OSError, ValueError):
+        pass
+    _log_lifecycle(f"c{cid} upstream body cut: rid={rid} relayed={relayed}B why={why}")
+    return False
+
+
 def _relay_response(
     up: ssl.SSLSocket,
     client: ssl.SSLSocket,
@@ -29058,6 +29081,7 @@ def _relay_response(
         pass
     out = [status_line]
     length: int | None = None
+    rid = "-"
     chunked = False
     keep = not status_line.startswith(b"HTTP/1.0")
     bodyless = _status_has_no_body(status_line, method)
@@ -29077,6 +29101,8 @@ def _relay_response(
             chunked = True
         elif kl == b"connection" and b"close" in vl:
             keep = False
+        elif kl == b"request-id":
+            rid = v.strip().decode("latin1", "replace")
         if (_walled_401 or _wall_relay) and (
             kl in (b"retry-after", b"x-should-retry")
             or kl.startswith(b"anthropic-ratelimit-")
@@ -29209,68 +29235,75 @@ def _relay_response(
     # as EOF: False, and the caller closes both legs and pays the debt.
     with _CLIENT_WATCH.over(client, up):
         if chunked:
-            return _pipe_chunked(up, client, bytearray(rest), tee) and keep
+            return _pipe_chunked(up, client, bytearray(rest), tee, cid, rid) and keep
         if length is not None:
             remaining = length - len(rest)
             while remaining > 0:
                 try:
                     chunk = up.recv(min(65536, remaining))
-                except (ConnectionResetError, ssl.SSLError, OSError):
-                    return False
+                except (ConnectionResetError, ssl.SSLError, OSError) as e:
+                    return _body_cut(client, cid, rid, length - remaining, e)
                 if not chunk:
-                    return False
+                    return _body_cut(client, cid, rid, length - remaining)
                 client.sendall(chunk)
                 if tee is not None:
                     tee.feed(chunk)
                 remaining -= len(chunk)
             return keep
         # No framing: body runs to EOF (SSE and close-delimited replies).
+        relayed = len(rest)
         while True:
             try:
                 chunk = up.recv(65536)
-            except (ConnectionResetError, ssl.SSLError, OSError):
-                break
+            except (ConnectionResetError, ssl.SSLError, OSError) as e:
+                return _body_cut(client, cid, rid, relayed, e)
             if not chunk:
                 break
             client.sendall(chunk)
+            relayed += len(chunk)
             if tee is not None:
                 tee.feed(chunk)
         return False
 
 
 def _pipe_chunked(up: ssl.SSLSocket, client: ssl.SSLSocket, buf: bytearray,
-                  tee: "_ReplyTee | None" = None) -> bool:
+                  tee: "_ReplyTee | None" = None, cid: int = 0,
+                  rid: str = "-") -> bool:
     """Forward a chunked body verbatim until the terminating 0-length chunk.
 
     Parses only enough to find the end of the body (so the next response on
     this connection starts at the right offset); every byte is relayed as-is.
-    ``tee`` is handed each chunk's data once it is whole.
+    ``tee`` is handed each chunk's data once it is whole. Ending early logs
+    through `_body_cut`, with ``cid`` and ``rid`` to name the request.
     """
+    relayed = len(buf)
     while True:
         while b"\r\n" not in buf:
             try:
                 chunk = up.recv(65536)
-            except (ConnectionResetError, ssl.SSLError, OSError):
-                return False
+            except (ConnectionResetError, ssl.SSLError, OSError) as e:
+                return _body_cut(client, cid, rid, relayed, e)
             if not chunk:
-                return False
+                return _body_cut(client, cid, rid, relayed)
             client.sendall(chunk)
+            relayed += len(chunk)
             buf += chunk
         line, _, tail = bytes(buf).partition(b"\r\n")
         try:
             size = int(line.split(b";")[0].strip() or b"0", 16)
-        except ValueError:
-            return False
+        except ValueError as e:
+            return _body_cut(client, cid, rid, relayed, e)
         need = size + 2  # chunk data + trailing CRLF
         buf = bytearray(tail)
         while len(buf) < need:
             try:
                 chunk = up.recv(65536)
-            except (ConnectionResetError, ssl.SSLError, OSError):
-                return False
+            except (ConnectionResetError, ssl.SSLError, OSError) as e:
+                return _body_cut(client, cid, rid, relayed, e)
             if not chunk:
-                return False
+                return _body_cut(client, cid, rid, relayed)
             client.sendall(chunk)
+            relayed += len(chunk)
             buf += chunk
         if tee is not None and size:
             tee.feed(bytes(buf[:size]))
