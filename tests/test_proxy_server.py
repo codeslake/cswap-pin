@@ -20574,16 +20574,19 @@ class TestAHandoverMidDrainDropsTheClock:
     class _Tunnels:
         """A pump with one live pair that ends once the tunnel wait has asked
         about its silence ``life`` times, as a peer closing would. Only that
-        wait asks, so ``polls == 0`` means it never ran."""
+        wait asks, so ``polls == 0`` means it never ran. Only the thread that
+        built it counts: a wait another test left parked looks at `_PUMP` too
+        when it wakes (T3701)."""
 
         def __init__(self, life=20):
             self.life, self.polls, self.released = life, 0, 0
+            self.drain = threading.get_ident()
 
         def live_pairs(self, kind=None):
             return 1 if self.polls < self.life and not self.released else 0
 
         def quiet_for(self):
-            self.polls += 1
+            self.polls += threading.get_ident() == self.drain
             return 0.0
 
         def release_pairs(self, kind=None):
@@ -20650,6 +20653,21 @@ class TestAHandoverMidDrainDropsTheClock:
                           owed=nothing_owed)
         assert pump.polls == 0 and pump.released == 1, (
             f"polls={pump.polls} released={pump.released}: {out}")
+
+    def test_CONTROL_a_wait_another_test_left_parked_is_not_a_look_of_this_drain(
+            self):
+        """T3701: `polls == 0` reads "the tunnel wait never ran" only if nobody
+        else asks the pump. `TestDrainReportsWhatItCut` leaves two
+        `await_inflight(inf)` threads in `_wait_for_tunnels`' 15 s sleep, and
+        one that wakes while `_PUMP` is this fake asks it: measured, `polls ==
+        1` in the test above after `TestDrainReportsWhatItCut::test_all`, and
+        `polls == 2` under `-n 4`. The fake counts the thread that built it."""
+        pump = self._Tunnels()
+        other = threading.Thread(target=pump.quiet_for)
+        other.start()
+        other.join()
+        pump.quiet_for()
+        assert pump.polls == 1, pump.polls
 
     def _drain_for_a_successor(self, tmp_path, monkeypatch, *, holder,
                                port=lambda t: False,
