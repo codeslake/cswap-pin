@@ -31593,9 +31593,15 @@ class TestTheSpliceHoldsTheConfigLock:
         certdir = tmp_path / "pin-proxy"
         certdir.mkdir()
         pin_proxy.remember_pin_identity(certdir, self.PIN)
-        started = []
-        monkeypatch.setattr(threading.Thread, "start",
-                            lambda self: started.append(self))
+        me, started = threading.get_ident(), []
+        real_start = threading.Thread.start
+
+        def _start(self):  # this thread's starts only: a parked one may wake
+            if threading.get_ident() != me:
+                return real_start(self)
+            started.append(self)
+
+        monkeypatch.setattr(threading.Thread, "start", _start)
         pin_proxy.PinProxy._reassert_pin_identity(
             _t.SimpleNamespace(_certdir=certdir))
         assert started == [], (

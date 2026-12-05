@@ -22662,7 +22662,7 @@ class PinProxy:
                     def _carry():
                         try:
                             carry_live_pointers(_live)
-                        except Exception as exc:  # noqa: BLE001 — not a raw traceback
+                        except Exception as exc:  # noqa: BLE001 -- not a raw traceback
                             _log_lifecycle(
                                 "the create's carry raised "
                                 f"{exc.__class__.__name__}, dropped; the tick "
@@ -28711,7 +28711,7 @@ def _note_usage_headers(
 
 def _spawn_usage_header_recorder(fn) -> None:
     """Where `_note_usage_headers` (and `_affinity_kick`, and the create's
-    carry in `_reassert_pin_identity`) start their detached thread — a seam so
+    carry in `_reassert_pin_identity`) start their detached thread, a seam so
     a test can run ``fn`` synchronously instead of racing a real one, same idea
     as `_config_home_for_policy`."""
     threading.Thread(target=fn, daemon=True).start()
