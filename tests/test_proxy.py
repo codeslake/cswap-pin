@@ -29135,6 +29135,50 @@ class TestDeadCreatorBridgeIdsIsPositiveEvidenceOnly:
         assert leftovers == [], (
             f"a failed stamp left a temp file behind: {leftovers}")
 
+    def case_the_stamp_writes_over_a_fresh_read_and_a_carry_that_landed_survives(
+            self, tmp_path, monkeypatch):
+        """T3701: THE CREATE'S CARRY RUNS BESIDE THIS SWEEP NOW. Before it was
+        detached the carry always finished first, so the read this stamp took
+        could not be stale. A carry that lands between that read and the
+        rename must keep its owner: only the pid key is ours to set, on a copy
+        read just before the write ("theirs wins on the rest"). The temp name
+        carries the thread, as the carry's does, so the two never share one."""
+        import threading
+
+        from cswap_pin import proxy as pin_proxy
+
+        owner = pin_proxy._JOB_OWNER[0]
+        home = self._home(tmp_path, monkeypatch)
+        self._session(home, "s9", os.getpid(), "j9")
+        self._job(home, "j9", {"bridgeSessionId": "cse_9", owner: "OLD"})
+        path = home / "jobs" / "j9" / "state.json"
+        real_read, reads, names = pin_proxy._read_json, [], []
+
+        def _read(p):
+            rec = real_read(p)
+            if p == path:
+                reads.append(rec)
+                if len(reads) == 1:  # the carry's write, after our first read
+                    path.write_text(json.dumps({**rec, owner: "PIN"}))
+            return rec
+
+        real_replace = pin_proxy.Path.replace
+
+        def _replace(self, target):
+            names.append(self.name)
+            return real_replace(self, target)
+
+        monkeypatch.setattr(pin_proxy, "_read_json", _read)
+        monkeypatch.setattr(pin_proxy.Path, "replace", _replace)
+        pin_proxy._dead_creator_bridge_ids()
+        got = json.loads(path.read_text())
+        assert got[owner] == "PIN", (
+            "the stamp wrote back the record it read before the carry's "
+            "write and undid the owner the carry stamped: " + repr(got))
+        assert got[pin_proxy._CREATOR_PID_KEY] == os.getpid(), got
+        assert names and all(str(threading.get_ident()) in n for n in names), (
+            "the stamp's temp name is not per thread: " + repr(names))
+
     def case_an_absent_session_record_with_a_live_stamped_pid_is_not_dead(
             self, tmp_path, monkeypatch):
         """No registry entry names this job any more (GC'd, or never
@@ -31196,10 +31240,18 @@ class TestTheSpliceHoldsTheConfigLock:
         fakes = {
             "claude_locks": types.SimpleNamespace(
                 claude_config_lock=lambda **_kw: _Lock()),
-            "paths": types.SimpleNamespace(get_global_config_path=lambda: cfg),
+            "paths": types.SimpleNamespace(
+                get_global_config_path=lambda: cfg,
+                get_claude_config_home=lambda: tmp_path / "claude-home"),
         }
         monkeypatch.setattr(pin_proxy, "require",
                             lambda name: fakes.get(name) or real(name))
+        # THE CREATE'S CARRY IS DETACHED (T3701), and a real thread nothing
+        # joins re-resolves `require("paths")` when it is scheduled, which can
+        # be after teardown. Run it here instead: a case that drives a create
+        # sees the carry done, or swaps this seam to look at it.
+        monkeypatch.setattr(pin_proxy, "_spawn_usage_header_recorder",
+                            lambda fn: fn())
         return pin_proxy, cfg, taken
 
     PIN = {"accountUuid": "PIN", "organizationUuid": "ORG",
@@ -31359,7 +31411,7 @@ class TestTheSpliceHoldsTheConfigLock:
             assert taken, "a config this cannot parse skipped the lock: " + bad
             assert cfg.read_text() == bad
 
-    def _reassert(self, tmp_path, monkeypatch, here, tick=None, carry=None):
+    def _reassert(self, tmp_path, monkeypatch, here, tick=None):
         """Run the mint re-assert over ``here``: (carried, log lines).
 
         The pin is remembered in a scratch certdir, so `_pointer_owner` names
@@ -31371,12 +31423,8 @@ class TestTheSpliceHoldsTheConfigLock:
         certdir.mkdir()
         pin_proxy.remember_pin_identity(certdir, self.PIN)
         carried, lines = [], []
-
-        def _carry(login):
-            carried.append(login)
-            return carry(login) if carry else 0
-
-        monkeypatch.setattr(pin_proxy, "carry_live_pointers", _carry)
+        monkeypatch.setattr(pin_proxy, "carry_live_pointers",
+                            lambda login: carried.append(login) or 0)
         monkeypatch.setattr(pin_proxy, "_log_lifecycle",
                             lambda msg, *a, **k: lines.append(msg))
         pin_proxy.PinProxy._reassert_pin_identity(
@@ -31408,6 +31456,156 @@ class TestTheSpliceHoldsTheConfigLock:
             "the splice moved the field and the sessions already running "
             "were left pointing at the old one: " + repr(carried))
         assert lines and "splicing the pin" in lines[0], lines
+
+    def case_the_carry_is_detached_so_dead_session_records_cost_the_create_nothing(
+        self, tmp_path, monkeypatch
+    ):
+        """T3701: THE CARRY SCANS `sessions/` TWICE, AND THAT FOLDER ONLY GROWS.
+
+        `carry_live_pointers` parses every record before it asks whether the
+        pid is alive, so a create whose splice wrote waited on work that grows
+        with DEAD records (about 12,500 on lmd42, 0.25 s a pass, 0.5 s a
+        create). T3209 only made the carry rarer. It is queued on the detached
+        seam now, and a lost race costs one sweep: the 0.5 s login tick and
+        the 300 s beat carry again.
+
+        Counted, not timed: the create reads no record under `sessions/`, queues
+        exactly one carry, and the queued carry still stamps the live session
+        through the same 3000 dead records, so "nothing scanned" cannot pass
+        for "nothing carried"."""
+        import os
+        import types as _t
+
+        pin_proxy, _cfg, _taken = self._wire(
+            tmp_path, monkeypatch, {"accountUuid": "DRIFTED"})
+        home = tmp_path / "claude-home"
+        sessions, job = home / "sessions", home / "jobs" / "job-live"
+        sessions.mkdir(parents=True)
+        job.mkdir(parents=True)
+        for i in range(3000):
+            pid = 5_000_000 + i  # above any pid_max: os.kill answers ESRCH
+            (sessions / f"{pid}.json").write_text(json.dumps(
+                {"pid": pid, "sessionId": f"dead{i}", "jobId": f"job{i}"}))
+        (sessions / f"{os.getpid()}.json").write_text(json.dumps(
+            {"pid": os.getpid(), "sessionId": "live", "jobId": "job-live"}))
+        owner = pin_proxy._JOB_OWNER
+        (job / "state.json").write_text(json.dumps(
+            {"bridgeSessionId": "session_X", owner[0]: "STALE", owner[1]: ""}))
+        certdir = tmp_path / "pin-proxy"
+        certdir.mkdir()
+        pin_proxy.remember_pin_identity(certdir, self.PIN)
+
+        reads, queued = [], []
+        real_read = pin_proxy._read_json
+        monkeypatch.setattr(pin_proxy, "_read_json",
+                            lambda p: reads.append(p) or real_read(p))
+        monkeypatch.setattr(pin_proxy, "_spawn_usage_header_recorder",
+                            queued.append)
+        monkeypatch.setattr(pin_proxy, "_log_lifecycle", lambda *a, **k: None)
+
+        pin_proxy.PinProxy._reassert_pin_identity(
+            _t.SimpleNamespace(_certdir=certdir))
+
+        scanned = [p for p in reads if p.parent == sessions]
+        assert scanned == [], (
+            f"the create read {len(scanned)} session record(s) before it was "
+            "forwarded: the carry is still on the request thread")
+        assert len(queued) == 1, (
+            "a create whose splice wrote must queue exactly one carry: "
+            + repr(queued))
+
+        queued[0]()
+        scanned = [p for p in reads if p.parent == sessions]
+        assert len(scanned) >= 3001, (
+            "the control is blind: the queued carry did not scan the folder")
+        state = json.loads((job / "state.json").read_text())
+        assert (state[owner[0]], state[owner[1]]) == ("PIN", "ORG"), (
+            "the detached carry did not reach the live session over the "
+            "dead records: " + repr(state))
+
+    def case_a_carry_that_cannot_be_queued_does_not_fail_the_create(
+        self, tmp_path, monkeypatch
+    ):
+        """`Thread.start()` raises under thread exhaustion. A bridge never
+        fails on the pin, and the verify after the carry still runs."""
+        import types as _t
+
+        pin_proxy, _cfg, _taken = self._wire(
+            tmp_path, monkeypatch, {"accountUuid": "DRIFTED"})
+        certdir = tmp_path / "pin-proxy"
+        certdir.mkdir()
+        pin_proxy.remember_pin_identity(certdir, self.PIN)
+
+        def _raise(fn):
+            raise RuntimeError("can't start new thread")
+
+        lines = []
+        monkeypatch.setattr(pin_proxy, "_spawn_usage_header_recorder", _raise)
+        monkeypatch.setattr(pin_proxy, "_log_lifecycle",
+                            lambda msg, *a, **k: lines.append(msg))
+        pin_proxy.PinProxy._reassert_pin_identity(
+            _t.SimpleNamespace(_certdir=certdir))  # must not raise
+        assert not any(pin_proxy.PIN_NOT_NAMED_AT_MINT in m for m in lines), (
+            "the spliced field names the pin; the verify must have run and "
+            "found it: " + repr(lines))
+
+    def case_a_carry_that_raises_on_its_thread_is_swallowed_and_logged(
+        self, tmp_path, monkeypatch
+    ):
+        """T3701: a raise on a bare thread reaches `threading.excepthook` as a
+        raw traceback in daemon.log. The queued carry swallows it, as the
+        bridge sweep's thread does, and says one line."""
+        import types as _t
+
+        pin_proxy, _cfg, _taken = self._wire(
+            tmp_path, monkeypatch, {"accountUuid": "DRIFTED"})
+        certdir = tmp_path / "pin-proxy"
+        certdir.mkdir()
+        pin_proxy.remember_pin_identity(certdir, self.PIN)
+        queued, lines = [], []
+
+        def _boom(login):
+            raise RuntimeError("scan failed")
+
+        monkeypatch.setattr(pin_proxy, "_spawn_usage_header_recorder",
+                            queued.append)
+        monkeypatch.setattr(pin_proxy, "carry_live_pointers", _boom)
+        monkeypatch.setattr(pin_proxy, "_log_lifecycle",
+                            lambda msg, *a, **k: lines.append(msg))
+        pin_proxy.PinProxy._reassert_pin_identity(
+            _t.SimpleNamespace(_certdir=certdir))
+        assert len(queued) == 1, queued
+        queued[0]()  # must not raise
+        assert any("RuntimeError" in m for m in lines), lines
+
+    def case_a_drifted_create_over_the_wired_scratch_starts_no_thread(
+        self, tmp_path, monkeypatch
+    ):
+        """T3701: a carry on a real thread that nothing joins resolves
+        `require("paths")` when it is scheduled, which can be after teardown,
+        i.e. the real ~/.claude. `_wire` swaps the seam, so a case that never
+        looks at the carry cannot start one."""
+        import threading
+        import types as _t
+
+        pin_proxy, _cfg, _taken = self._wire(
+            tmp_path, monkeypatch, {"accountUuid": "DRIFTED"})
+        certdir = tmp_path / "pin-proxy"
+        certdir.mkdir()
+        pin_proxy.remember_pin_identity(certdir, self.PIN)
+        me, started = threading.get_ident(), []
+        real_start = threading.Thread.start
+
+        def _start(self):  # this thread's starts only: a parked one may wake
+            if threading.get_ident() != me:
+                return real_start(self)
+            started.append(self)
+
+        monkeypatch.setattr(threading.Thread, "start", _start)
+        pin_proxy.PinProxy._reassert_pin_identity(
+            _t.SimpleNamespace(_certdir=certdir))
+        assert started == [], (
+            "the create started a real thread under the test: " + repr(started))
 
     def case_a_skipped_splice_on_a_drifted_field_is_still_logged_at_the_mint(
         self, tmp_path, monkeypatch
@@ -31448,11 +31646,12 @@ class TestTheSpliceHoldsTheConfigLock:
         self, tmp_path, monkeypatch
     ):
         """T3209: "bridge 1720ms" could not say a lock wait from file IO from
-        the carry. And the stages must not nest, because `_note_slow_request`
-        prints `other = pin_ms - sum(stages)`: a stage counted inside another
-        shows as a NEGATIVE share. A fake clock spends 1.2 s waiting for the
-        lock, 0.2 s in the verify read and 0.3 s in the carry, and the stages
-        must add up to exactly the 1.7 s the create spent."""
+        the carry. The carry is no stage of a create now (T3701: it runs
+        detached), so it must not appear. And the stages must not nest,
+        because `_note_slow_request` prints `other = pin_ms - sum(stages)`: a
+        stage counted inside another shows as a NEGATIVE share. A fake clock
+        spends 1.2 s waiting for the lock and 0.2 s in the verify read, and the
+        stages must add up to exactly the 1.4 s the create spent."""
         from cswap_pin import proxy as pin_proxy
 
         clock = [1000.0]
@@ -31465,10 +31664,10 @@ class TestTheSpliceHoldsTheConfigLock:
         monkeypatch.setattr(pin_proxy, "live_pin_identity_state",
                             lambda ident: wait(0.2) or (True, "PIN"))
         self._reassert(tmp_path, monkeypatch, {"accountUuid": "DRIFTED"},
-                       tick=lambda: wait(1.2), carry=lambda login: wait(0.3))
+                       tick=lambda: wait(1.2))
         stages = pin_proxy._PIN_STAGES.d
         assert {n: round(ms) for n, ms in stages.items()} == {
-            "cfglock": 1200, "splice": 200, "carry": 300}, stages
+            "cfglock": 1200, "splice": 200}, stages
 
         lines = []
         monkeypatch.setattr(pin_proxy, "_log_lifecycle",
@@ -31478,7 +31677,7 @@ class TestTheSpliceHoldsTheConfigLock:
         P._note_slow_request("POST", "/v1/code/sessions", 2068.0,
                              (clock[0] - 1000.0) * 1000, wait_ms=100.0,
                              stages=stages)
-        for part in ("cfglock 1200ms", "carry 300ms", "splice 200ms"):
+        for part in ("cfglock 1200ms", "splice 200ms"):
             assert part in lines[0], lines[0]
         assert "other" not in lines[0], lines[0]
 
@@ -32500,6 +32699,41 @@ class TestTheSpliceHoldsTheConfigLock:
         assert rec["bridgeOwnerAccountUuid"] == "PIN"
         assert rec["bridgeSessionGroupingId"] == "grp_7", rec
         assert rec["bridgeOutboundOnly"] is False, rec
+
+    def case_the_carry_writes_a_temp_of_its_own_per_thread_and_leaves_none(
+            self, tmp_path, monkeypatch):
+        """T3701: the create's carry is detached, so it can overlap the beat's
+        and the sweep's creator-pid stamp (a5bfdaa: one shared pid-named temp
+        tore a live job's `state.json`). A name per thread cannot be shared,
+        and a name that varies must not be left behind when the rename fails."""
+        import threading
+
+        from cswap_pin import proxy as pin_proxy
+
+        home = tmp_path / "cfg"
+        (home / "jobs" / "j1").mkdir(parents=True)
+        (home / "jobs" / "j1" / "state.json").write_text(json.dumps(
+            {"bridgeSessionId": "cse_X", "bridgeOwnerAccountUuid": "OLD"}))
+        monkeypatch.setattr(pin_proxy, "_config_home_for_policy", lambda: home)
+        monkeypatch.setattr(pin_proxy, "_live_job_ids", lambda: ["j1"])
+        monkeypatch.setattr(pin_proxy, "_live_session_ids", lambda: {})
+        names = []
+
+        def _boom(self, target):
+            names.append(self.name)
+            raise OSError("EXDEV")
+
+        monkeypatch.setattr(pin_proxy.Path, "replace", _boom)
+        pin_proxy.carry_live_pointers(("PIN", "ORG"))
+        t = threading.Thread(
+            target=pin_proxy.carry_live_pointers, args=(("PIN", "ORG"),))
+        t.start()
+        t.join()
+        assert len(set(names)) == 2, (
+            "two threads carrying on one job shared a temp name: " + repr(names))
+        leftovers = list((home / "jobs" / "j1").glob(".state.json.cswap-*"))
+        assert leftovers == [], (
+            f"a failed carry left a temp file behind: {leftovers}")
 
 
 class TestABlindHolderIsRetiredAndABlindDaemonIsNotReused:

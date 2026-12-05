@@ -6983,11 +6983,17 @@ def carry_live_pointers(login: "tuple[str, str]") -> int:
             continue
         fresh[_JOB_OWNER[0]] = account
         fresh[_JOB_OWNER[1]] = org
-        tmp = path.with_name(f".state.json.cswap-{os.getpid()}")
+        # PER THREAD: the create's carry is detached (T3701) and can overlap
+        # the beat's, or the sweep's creator-pid stamp (a5bfdaa), on one job.
+        # A name that varies is not reused, so a failed rename removes it.
+        tmp = path.with_name(
+            f".state.json.cswap-{os.getpid()}-{threading.get_ident()}")
         try:
             tmp.write_text(json.dumps(fresh), encoding="utf-8")
             tmp.replace(path)
         except OSError:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
             continue
         carried += 1
     # THE OTHER STORE, and leaving it out is why the first cut of this
@@ -7208,8 +7214,15 @@ def _dead_creator_bridge_ids(stamp: bool = True) -> set[str]:
             _creator_pid_by_bridge[str(rec["bridgeSessionId"])] = pid
             if rec.get(_CREATOR_PID_KEY) == pid:
                 continue  # already agrees -- no write, no contention with CC
-            rec[_CREATOR_PID_KEY] = pid
-            tmp = path.with_name(f".state.json.cswap-{os.getpid()}")
+            # RE-READ, because the create's carry (T3701) runs beside this
+            # sweep: the owner it stamped since `rec` was read is theirs to
+            # keep, and only our own key goes onto the fresh copy.
+            fresh = _read_json(path)
+            if not isinstance(fresh, dict) or not fresh.get("bridgeSessionId"):
+                continue
+            fresh[_CREATOR_PID_KEY] = pid
+            tmp = path.with_name(
+                f".state.json.cswap-{os.getpid()}-{threading.get_ident()}")
             try:
                 # 0600 AT CREATION, not after -- see `_carry_job_record`'s own
                 # note on this exact pattern. `write_text` makes the file 0644
@@ -7218,7 +7231,7 @@ def _dead_creator_bridge_ids(stamp: bool = True) -> set[str]:
                 # tail all live in it).
                 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(rec, fh)
+                    json.dump(fresh, fh)
                 tmp.replace(path)
             except OSError:
                 try:
@@ -21118,7 +21131,7 @@ class PinProxy:
         keychain), the remainder belongs to the chain below us.
 
         `stages` says where `pin_ms` went (probe, lock, store, refresh,
-        cfglock, splice, carry, deaf, retry, target), largest first, "other"
+        cfglock, splice, deaf, retry, target), largest first, "other"
         being what no stamp covers. Without it a heartbeat that spent 8451ms
         inside the pin could not say whether that was the identity probe or
         the `refresh_lock` wait. None (the beat thread, an unstamped request)
@@ -22639,10 +22652,27 @@ class PinProxy:
                 # find that nothing moved. A field that did not move leaves
                 # the pointers agreeing, and any move of the login field is
                 # carried by `_carry_on_login_change` and the 300 s beat.
-                with _stage("carry"):
-                    _live = _pointer_owner(self._certdir)
-                    if _live:
-                        carry_live_pointers(_live)
+                #
+                # AND DETACHED (T3701). The carry parses every record under
+                # `sessions/` twice before it asks whether the pid is alive, so
+                # it grows with the DEAD records (12,500 on lmd42: 0.5 s a
+                # create, charged to the request). The owner is resolved here,
+                # from the pin and not the config, so the thread needs nothing
+                # more from this request. A lost race costs one sweep (the
+                # tick and the beat carry again), but they alone are too late:
+                # b4db9e1 measured the reattach veto 837 ms after the splice.
+                _live = _pointer_owner(self._certdir)
+                if _live:
+                    def _carry():
+                        try:
+                            carry_live_pointers(_live)
+                        except Exception as exc:  # noqa: BLE001 -- not a raw traceback
+                            _log_lifecycle(
+                                "the create's carry raised "
+                                f"{exc.__class__.__name__}, dropped; the tick "
+                                "and the beat carry again")
+
+                    _spawn_usage_header_recorder(_carry)
         except Exception:  # noqa: BLE001 — a bridge must never fail on the pin
             pass
         # VERIFY, BECAUSE THE RETURN CANNOT CARRY IT. `splice_config_identity`
@@ -24863,9 +24893,8 @@ class PinProxy:
             # this same config field to decide whose pointers to restamp, so a
             # sweep run against a drifted field stamps the wrong owner — the
             # veto this exists to prevent. Same ordering as `heal`.
-            # THE REASSERT STAMPS ITS OWN STAGES (`cfglock`, `splice`,
-            # `carry`), so none is opened around it: that would count them
-            # twice.
+            # THE REASSERT STAMPS ITS OWN STAGES (`cfglock`, `splice`), so
+            # none is opened around it: that would count them twice.
             if path == "/v1/code/sessions":
                 self._reassert_pin_identity()
             with _stage("deaf"):
@@ -28685,9 +28714,10 @@ def _note_usage_headers(
 
 
 def _spawn_usage_header_recorder(fn) -> None:
-    """Where `_note_usage_headers` (and `_affinity_kick`) start their detached
-    thread — a seam so a test can run ``fn`` synchronously instead of racing a
-    real one, same idea as `_config_home_for_policy`."""
+    """Where `_note_usage_headers` (and `_affinity_kick`, and the create's
+    carry in `_reassert_pin_identity`) start their detached thread, a seam so
+    a test can run ``fn`` synchronously instead of racing a real one, same idea
+    as `_config_home_for_policy`."""
     threading.Thread(target=fn, daemon=True).start()
 
 
