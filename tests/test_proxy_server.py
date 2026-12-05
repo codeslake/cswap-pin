@@ -13031,6 +13031,79 @@ class TestDrainReportsWhatItCut:
         held = re.search(r"inside the pin \(lock (\d+)ms", slow[0])
         assert held and int(held.group(1)) >= 400, slow[0]
 
+    def case_a_bridge_post_does_not_scan_the_sessions_folder(
+            self, certdir, monkeypatch):
+        """T3700. The first worker POST after a handover spent 1.6s in the
+        `deaf` stage: `deaf_bridges` globbed and parsed every
+        `sessions/*.json` on the request thread, and that folder held 12,357
+        records other programs had leaked. Claude Code writes
+        `bridgeOutboundOnly` only to `jobs/<id>/state.json`, so the scan found
+        nothing. A REAL round trip, because the scan sits three calls below
+        the handler and a unit call of `deaf_bridges` would not show which
+        thread paid for it. The glob is recorded on the request thread only,
+        so a background tick that reads the folder cannot fail this case."""
+        import sys
+
+        from cswap_pin import proxy as pp
+
+        lines: list[str] = []
+        monkeypatch.setattr(pp, "_log_lifecycle",
+                            lambda msg, *a, **k: lines.append(msg))
+        # Above a healthy request's total, far below the scan's.
+        monkeypatch.setattr(pp, "slow_report_ms", lambda _certdir: 100.0)
+        home = pp._config_home_for_policy()
+        (home / "sessions").mkdir(parents=True)
+        for i in range(6000):
+            # Above Linux's pid_max (2**22), so no such process exists.
+            pid = 2 ** 23 + i
+            (home / "sessions" / f"{pid}.json").write_text(json.dumps(
+                {"pid": pid, "sessionId": f"s{i:08d}", "cwd": "/work/leak",
+                 "startedAt": 1764000000000 + i, "kind": "interactive",
+                 "entrypoint": "cli"}))
+        (home / "jobs" / "j1").mkdir(parents=True)
+        (home / "jobs" / "j1" / "state.json").write_text(json.dumps(
+            {"bridgeSessionId": "cse_X", "bridgeOutboundOnly": True}))
+
+        on_request = threading.local()
+        scans: list[str] = []
+        real_glob = pathlib.Path.glob
+        real_handle = pp.PinProxy._handle_one_request_inner
+
+        def glob(self, *a, **k):
+            if self.name == "sessions" and getattr(on_request, "on", False):
+                scans.append(sys._getframe(1).f_code.co_name)
+            return real_glob(self, *a, **k)
+
+        def handle(self, *a, **k):
+            on_request.on = True
+            try:
+                return real_handle(self, *a, **k)
+            finally:
+                on_request.on = False
+
+        monkeypatch.setattr(pathlib.Path, "glob", glob)
+        monkeypatch.setattr(pp.PinProxy, "_handle_one_request_inner", handle)
+        upstream = _FakeUpstream(certdir)
+        proxy = pp.PinProxy(certdir=certdir, pin_token_provider=lambda: None,
+                            upstream=("127.0.0.1", upstream.port))
+        proxy.start()
+        try:
+            status = _request_through_proxy(
+                proxy.port, certdir / "ca.pem",
+                "/v1/code/sessions/cse_X/worker/events",
+                bearer="client-own-token")
+            assert status == 200
+        finally:
+            proxy.stop()
+            upstream.stop()
+        assert scans == [], (
+            "the request thread globbed the sessions folder, in: " + str(scans))
+        slow = [m for m in lines if "of it inside the pin" in m]
+        assert not [m for m in slow if re.search(r"\bdeaf \d+ms", m)], slow
+        # THE JOBS HALF STILL HOLDS: cse_X posted with no stream and is named
+        # outbound-only in its job record, so it is not reported deaf.
+        assert not [m for m in lines if pp.DEAF_REPORT_MARK in m], lines
+
     def case_nothing_deaf_locally_costs_no_process_spawn(self, certdir):
         """THE HOT PATH. `_report_deaf_bridges` runs on every bridge CREATE,
         and the union I added made it shell out to `ps -ww -axo` there —

@@ -7111,12 +7111,16 @@ def _outbound_only_bridge_ids() -> set[str]:
     setting it, such a bridge posts and never opens the event stream, which is
     exactly the shape the deaf report names. Excluding them here is a no-op
     until then, so absent/False stays byte-identical to today.
+
+    Only `jobs/*/state.json` is read: Claude Code writes the flag to the job
+    record and to no session record, and a scan of `sessions/` grows with a
+    folder other programs leak into, on the request thread (1.6 s at 12,357
+    records).
     """
     out: set[str] = set()
     try:
         home = _config_home_for_policy()
-        paths = list((home / "jobs").glob("*/state.json")) + \
-            list((home / "sessions").glob("*.json"))
+        paths = list((home / "jobs").glob("*/state.json"))
     except Exception:  # noqa: BLE001 — no host, nothing to read
         return out
     for path in paths:
