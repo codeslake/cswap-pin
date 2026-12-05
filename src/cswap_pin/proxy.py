@@ -7210,8 +7210,15 @@ def _dead_creator_bridge_ids(stamp: bool = True) -> set[str]:
             _creator_pid_by_bridge[str(rec["bridgeSessionId"])] = pid
             if rec.get(_CREATOR_PID_KEY) == pid:
                 continue  # already agrees -- no write, no contention with CC
-            rec[_CREATOR_PID_KEY] = pid
-            tmp = path.with_name(f".state.json.cswap-{os.getpid()}")
+            # RE-READ, because the create's carry (T3701) runs beside this
+            # sweep: the owner it stamped since `rec` was read is theirs to
+            # keep, and only our own key goes onto the fresh copy.
+            fresh = _read_json(path)
+            if not isinstance(fresh, dict) or not fresh.get("bridgeSessionId"):
+                continue
+            fresh[_CREATOR_PID_KEY] = pid
+            tmp = path.with_name(
+                f".state.json.cswap-{os.getpid()}-{threading.get_ident()}")
             try:
                 # 0600 AT CREATION, not after -- see `_carry_job_record`'s own
                 # note on this exact pattern. `write_text` makes the file 0644
@@ -7220,7 +7227,7 @@ def _dead_creator_bridge_ids(stamp: bool = True) -> set[str]:
                 # tail all live in it).
                 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(rec, fh)
+                    json.dump(fresh, fh)
                 tmp.replace(path)
             except OSError:
                 try:
@@ -22652,8 +22659,16 @@ class PinProxy:
                 # b4db9e1 measured the reattach veto 837 ms after the splice.
                 _live = _pointer_owner(self._certdir)
                 if _live:
-                    _spawn_usage_header_recorder(
-                        lambda: carry_live_pointers(_live))
+                    def _carry():
+                        try:
+                            carry_live_pointers(_live)
+                        except Exception as exc:  # noqa: BLE001 — not a raw traceback
+                            _log_lifecycle(
+                                "the create's carry raised "
+                                f"{exc.__class__.__name__}, dropped; the tick "
+                                "and the beat carry again")
+
+                    _spawn_usage_header_recorder(_carry)
         except Exception:  # noqa: BLE001 — a bridge must never fail on the pin
             pass
         # VERIFY, BECAUSE THE RETURN CANNOT CARRY IT. `splice_config_identity`
@@ -28695,9 +28710,10 @@ def _note_usage_headers(
 
 
 def _spawn_usage_header_recorder(fn) -> None:
-    """Where `_note_usage_headers` (and `_affinity_kick`) start their detached
-    thread — a seam so a test can run ``fn`` synchronously instead of racing a
-    real one, same idea as `_config_home_for_policy`."""
+    """Where `_note_usage_headers` (and `_affinity_kick`, and the create's
+    carry in `_reassert_pin_identity`) start their detached thread — a seam so
+    a test can run ``fn`` synchronously instead of racing a real one, same idea
+    as `_config_home_for_policy`."""
     threading.Thread(target=fn, daemon=True).start()
 
 
