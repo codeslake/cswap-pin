@@ -32735,6 +32735,94 @@ class TestTheSpliceHoldsTheConfigLock:
         assert leftovers == [], (
             f"a failed carry left a temp file behind: {leftovers}")
 
+    def case_the_carry_never_widens_a_job_record_under_a_022_umask(
+            self, tmp_path, monkeypatch):
+        """T3704: the temp is created 0600, not written then narrowed. A
+        `write_text` temp is 0644 under the usual umask and the rename carries
+        that onto Claude Code's own 0600 `state.json`, which holds
+        bridgeOwnerAccountUuid, resumeSessionId and the session output tail."""
+        import stat
+
+        from cswap_pin import proxy as pin_proxy
+
+        home = tmp_path / "cfg"
+        (home / "jobs" / "j1").mkdir(parents=True)
+        state = home / "jobs" / "j1" / "state.json"
+        state.write_text(json.dumps(
+            {"bridgeSessionId": "cse_X", "bridgeOwnerAccountUuid": "OLD"}))
+        state.chmod(0o600)
+        monkeypatch.setattr(pin_proxy, "_config_home_for_policy", lambda: home)
+        monkeypatch.setattr(pin_proxy, "_live_job_ids", lambda: ["j1"])
+        monkeypatch.setattr(pin_proxy, "_live_session_ids", lambda: {})
+        old_umask = os.umask(0o022)
+        try:
+            assert pin_proxy.carry_live_pointers(("PIN", "ORG")) == 1
+        finally:
+            os.umask(old_umask)
+        assert json.loads(state.read_text())["bridgeOwnerAccountUuid"] == "PIN"
+        mode = stat.S_IMODE(state.stat().st_mode)
+        assert mode == 0o600, f"the carry widened a job record to {oct(mode)}"
+
+    def case_the_clear_never_widens_a_job_record_under_a_022_umask(
+            self, tmp_path, monkeypatch):
+        """T3704: the same widening, in the clear of a corpse's bridge id."""
+        import stat
+        import types as _t
+
+        from cswap_pin import proxy as pin_proxy
+
+        home = tmp_path / "cfg"
+        (home / "jobs" / "j1").mkdir(parents=True)
+        state = home / "jobs" / "j1" / "state.json"
+        state.write_text(json.dumps({"bridgeSessionId": "session_DEAD"}))
+        state.chmod(0o600)
+        monkeypatch.setattr(pin_proxy, "_config_home_for_policy", lambda: home)
+        monkeypatch.setattr(pin_proxy, "_live_job_ids", lambda: ["j1"])
+        old_umask = os.umask(0o022)
+        try:
+            assert pin_proxy.PinProxy.clear_dead_bridge_records(
+                _t.SimpleNamespace(), listed=set()) == 1
+        finally:
+            os.umask(old_umask)
+        assert json.loads(state.read_text())["bridgeSessionId"] == ""
+        mode = stat.S_IMODE(state.stat().st_mode)
+        assert mode == 0o600, f"the clear widened a job record to {oct(mode)}"
+
+    def case_the_clear_writes_a_temp_of_its_own_per_thread_and_leaves_none(
+            self, tmp_path, monkeypatch):
+        """T3704: the clear shared `.state.json.cswap-<pid>` with the carry and
+        left it behind on a failed rename. Same contract as the carry's."""
+        import threading
+        import types as _t
+
+        from cswap_pin import proxy as pin_proxy
+
+        home = tmp_path / "cfg"
+        (home / "jobs" / "j1").mkdir(parents=True)
+        (home / "jobs" / "j1" / "state.json").write_text(
+            json.dumps({"bridgeSessionId": "session_DEAD"}))
+        monkeypatch.setattr(pin_proxy, "_config_home_for_policy", lambda: home)
+        monkeypatch.setattr(pin_proxy, "_live_job_ids", lambda: ["j1"])
+        names = []
+
+        def _boom(self, target):
+            names.append(self.name)
+            raise OSError("EXDEV")
+
+        monkeypatch.setattr(pin_proxy.Path, "replace", _boom)
+        me = _t.SimpleNamespace()
+        pin_proxy.PinProxy.clear_dead_bridge_records(me, listed=set())
+        t = threading.Thread(
+            target=pin_proxy.PinProxy.clear_dead_bridge_records,
+            args=(me,), kwargs={"listed": set()})
+        t.start()
+        t.join()
+        assert len(set(names)) == 2, (
+            "two threads clearing one job shared a temp name: " + repr(names))
+        leftovers = list((home / "jobs" / "j1").glob(".state.json.cswap-*"))
+        assert leftovers == [], (
+            f"a failed clear left a temp file behind: {leftovers}")
+
 
 class TestABlindHolderIsRetiredAndABlindDaemonIsNotReused:
     """The two halves of one measured failure.

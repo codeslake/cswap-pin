@@ -6989,7 +6989,11 @@ def carry_live_pointers(login: "tuple[str, str]") -> int:
         tmp = path.with_name(
             f".state.json.cswap-{os.getpid()}-{threading.get_ident()}")
         try:
-            tmp.write_text(json.dumps(fresh), encoding="utf-8")
+            # 0600 AT CREATION: see `_carry_job_record`. The rename carries
+            # the temp's mode onto CC's own 0600 record.
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(fresh, fh)
             tmp.replace(path)
         except OSError:
             with contextlib.suppress(OSError):
@@ -20425,11 +20429,18 @@ class PinProxy:
             if not isinstance(fresh, dict) or fresh.get("bridgeSessionId") != bid:
                 continue
             fresh["bridgeSessionId"] = ""
-            tmp = path.with_name(f".state.json.cswap-{os.getpid()}")
+            # PER THREAD and 0600 AT CREATION, as `carry_live_pointers` writes
+            # this same record: a shared pid-named temp tore it (a5bfdaa).
+            tmp = path.with_name(
+                f".state.json.cswap-{os.getpid()}-{threading.get_ident()}")
             try:
-                tmp.write_text(json.dumps(fresh), encoding="utf-8")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(fresh, fh)
                 tmp.replace(path)
             except OSError:
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
                 continue
             cleared += 1
         if cleared:
