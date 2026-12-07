@@ -4796,6 +4796,90 @@ class _ProfileTee:
                 remember_pin_profile(self._certdir, buf)
 
 
+# error kind -> (monotonic time of its last lifecycle line, lines folded into the next)
+_stream_logged: dict[str, tuple] = {}
+# the most an SSE frame may hold open in `_SseErrorTap`
+_SSE_TAP_MAX = 65536
+_SSE_EVENT = re.compile(rb"^event:[ \t]*(error|message_stop)[ \t]*$", re.M)
+_ERROR_KIND = re.compile(r"[\w.-]{1,40}")
+
+
+def _error_kind(frame: bytes) -> str:
+    """The `error.type` of an SSE `error` frame, "unknown" when it names none a
+    log line can carry."""
+    try:
+        data = b"".join(l[5:].strip() for l in frame.split(b"\n")
+                        if l.startswith(b"data:"))
+        kind = json.loads(data)["error"]["type"]
+    except (ValueError, KeyError, TypeError):
+        return "unknown"
+    return kind if isinstance(kind, str) and _ERROR_KIND.fullmatch(kind) else "unknown"
+
+
+class _SseErrorTap:
+    """Wraps `_relay_response`'s tee (``inner``, None for most requests) on a
+    2xx `/v1/messages` reply to say in daemon.log what the status line does
+    not: an SSE `error` event under 200 (an overloaded_error mid-stream), or a
+    stream that ended `whole` with no `message_stop`. ``head`` leads the line,
+    ``auth`` and ``body`` are the request's, for the bearer's fingerprint and
+    the model. It holds at most one open frame (`_SSE_TAP_MAX`); a body that
+    does not begin as an event stream (JSON, gzip), a frame past the bound or
+    anything unreadable stands it down, silent. A cut body never reaches
+    `whole`: `_body_cut` is that line. Never raises, changes no byte relayed."""
+
+    def __init__(self, inner, head: str, rid: str, auth: str, body: bytes):
+        self._inner, self._head, self._rid = inner, head, rid
+        self._auth, self._req, self._buf = auth, body, bytearray()
+        self._off = self._seen = self._stopped = False
+
+    def start(self, code: int) -> None:
+        if self._inner is not None:
+            self._inner.start(code)
+
+    def feed(self, data: bytes) -> None:
+        if self._inner is not None:
+            self._inner.feed(data)
+        if self._off:
+            return
+        try:
+            self._buf += data.replace(b"\r", b"")
+            if not self._seen and len(self._buf) >= 6:
+                self._seen = self._buf.startswith((b"event:", b"data:"))
+                self._off = not self._seen
+            while self._seen and not self._off and (end := self._buf.find(b"\n\n")) >= 0:
+                self._frame(bytes(self._buf[:end]))
+                del self._buf[:end + 2]
+            self._off = self._off or len(self._buf) > _SSE_TAP_MAX
+        except Exception:  # noqa: BLE001 (a statistic of the relay, never part of it)
+            self._off = True
+        if self._off:
+            self._buf.clear()
+
+    def _frame(self, frame: bytes) -> None:
+        if m := _SSE_EVENT.search(frame):
+            self._stopped = m[1] == b"message_stop"
+            if not self._stopped:
+                self._off = True  # an error event ends the stream
+                self._say(_error_kind(frame))
+
+    def whole(self) -> None:
+        """The relay's word that the body ended whole, not cut."""
+        if self._seen and not self._off and not self._stopped:
+            with contextlib.suppress(Exception):
+                self._say("no message_stop")
+
+    def _say(self, kind: str) -> None:
+        with _affinity_lock:
+            more = _affinity_due(_stream_logged, kind, time.monotonic())
+        if more is not None:
+            model = _MODEL_FIELD.search(self._req[:65536])
+            _log_lifecycle(
+                f"{self._head}: {kind} rid={self._rid}"
+                f" bearer={_bearer_fp(self._auth)}"
+                f" model={model[1].decode('latin1') if model else '-'}"
+                + (f"; {more} more" if more else ""))
+
+
 def _affinity_capture(certdir, headers, body: bytes, path: str,
                       inject=None) -> bool:
     """Keep ``body`` as its session's last main-thread body when armed and it
@@ -25566,9 +25650,10 @@ class PinProxy:
             # WHICH BEARER, WHICH MODEL, WHICH BETAS, on an inference
             # response line and only while a trace is armed. See
             # `_messages_trace_tags` for where in the line they go and why.
+            _msgs = path.split("?", 1)[0].rstrip("/") == "/v1/messages"
             _tags = (
                 _messages_trace_tags(headers, body)
-                if path.split("?", 1)[0].rstrip("/") == "/v1/messages"
+                if _msgs
                 and (_TRACE is not None
                      or trace_target(getattr(self, "_certdir", None)))
                 else "")
@@ -25766,6 +25851,7 @@ class PinProxy:
                 note_hop=up_host == UPSTREAM_HOST,
                 on_hop_trouble=hop_failed.set,
                 tee=tee,
+                req_body=body if _msgs else None,
             )
             # A 5xx RETIRES THE UPSTREAM IT CAME OVER, once its body is out: a
             # hop that failed inside the tunnel keeps failing on that socket
@@ -27922,6 +28008,13 @@ def _grant_refusal(up, lines: list[bytes], rest: bytes) -> tuple[bytes, bool]:
 _MODEL_FIELD = re.compile(rb'"model"\s*:\s*"([^"\s]{1,60})"')
 
 
+def _bearer_fp(auth: str) -> str:
+    """The 12 hex a log line names an Authorization value's bearer by, "-" for
+    none. Never the token."""
+    token = _bearer(auth)
+    return hashlib.sha256(token.encode()).hexdigest()[:12] if token else "-"
+
+
 def _messages_trace_tags(headers, body: bytes) -> str:
     """` ts= bearer= model= beta=` for a `/v1/messages` response line: when
     the request reached the pin, a fingerprint of the bearer it carried, the
@@ -27936,11 +28029,10 @@ def _messages_trace_tags(headers, body: bytes) -> str:
     while a trace is armed, which is when the fleet is already in trouble.
     """
     h = {k.lower(): v for k, v in headers}
-    token = _bearer(h.get("authorization", ""))
     model = _MODEL_FIELD.search(body[:65536])
     return (
         f"  ts={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}"
-        f" bearer={hashlib.sha256(token.encode()).hexdigest()[:12] if token else '-'}"
+        f" bearer={_bearer_fp(h.get('authorization', ''))}"
         f" model={model[1].decode('latin1') if model else '-'}"
         f" beta={''.join(h.get('anthropic-beta', '').split())[:200] or '-'}")
 
@@ -28769,6 +28861,14 @@ def _overage_in_use_cannot_latch(lines: list[bytes]) -> bool:
             and len(claim) < 2 and claim != [b"seven_day_overage_included"])
 
 
+def _client_left(client) -> bool:
+    """Whether the client's fd says it hung up; False when it cannot be asked."""
+    try:
+        return _client_gone(client.fileno())
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 def _body_cut(client, cid: int, rid: str, relayed: int, e=None) -> bool:
     """Say in daemon.log that the upstream body ended before it was whole, and
     return False for the caller's `return`.
@@ -28783,11 +28883,8 @@ def _body_cut(client, cid: int, rid: str, relayed: int, e=None) -> bool:
     upstream.
     """
     why = "EOF" if e is None else f"{type(e).__name__}: {e}"[:200]
-    try:
-        if _client_gone(client.fileno()):
-            why = "client gone"
-    except (AttributeError, OSError, ValueError):
-        pass
+    if _client_left(client):
+        why = "client gone"
     _log_lifecycle(f"c{cid} upstream body cut: rid={rid} relayed={relayed}B why={why}")
     return False
 
@@ -28811,6 +28908,7 @@ def _relay_response(
     follow: bool = False,
     tee: "_ReplyTee | None" = None,
     ua: str = "",
+    req_body: "bytes | None" = None,
 ) -> bool:
     """Stream one upstream response to the client; return whether the
     connection may be reused for another request.
@@ -28819,6 +28917,10 @@ def _relay_response(
     body is chunked), for `_SseReply`: it learns nothing of a response that was
     taken back above, and what it is handed does not change what the client
     gets.
+
+    ``req_body`` is the `/v1/messages` request's body (None for any other
+    request): a 2xx reply to it is read by `_SseErrorTap`, which names an error
+    event or a missing `message_stop` in daemon.log and changes nothing sent.
 
     ``drop_request_id`` strips the upstream's ``request-id`` header: CC 2.1.304
     stamps a profile answer by it and copies the PINNED account's plan into the
@@ -29249,6 +29351,7 @@ def _relay_response(
                 certdir=certdir, auth=auth, session=session, note_hop=note_hop,
                 on_hop_trouble=on_hop_trouble, affinity=affinity,
                 drop_request_id=drop_request_id, follow=follow, tee=tee, ua=ua,
+                req_body=req_body,
             )
         return _relay_response(
             up, client, cid,
@@ -29257,6 +29360,7 @@ def _relay_response(
             certdir=certdir, auth=auth, session=session, note_hop=note_hop,
             on_hop_trouble=on_hop_trouble, affinity=affinity,
             drop_request_id=drop_request_id, follow=follow, tee=tee, ua=ua,
+            req_body=req_body,
         )
     if bodyless:
         # 204/304 (and 1xx) carry no body by definition and commonly send
@@ -29267,9 +29371,14 @@ def _relay_response(
         _send_head(b"\r\n".join(out) + b"\r\n\r\n" + rest)
         return keep
     _send_head(b"\r\n".join(out) + b"\r\n\r\n" + rest)
+    code = _upstream_status_line[9:12]
+    code = int(code) if code.isdigit() else 0
+    tap = None
+    if req_body is not None and 200 <= code < 300:
+        tee = tap = _SseErrorTap(tee, f"c{cid} {code} stream error", rid,
+                                 auth, req_body)
     if tee is not None:
-        code = _upstream_status_line[9:12]
-        tee.start(int(code) if code.isdigit() else 0)
+        tee.start(code)
         if not chunked:  # a chunked body is `_pipe_chunked`'s, decoded
             tee.feed(rest)
 
@@ -29280,7 +29389,10 @@ def _relay_response(
     # as EOF: False, and the caller closes both legs and pays the debt.
     with _CLIENT_WATCH.over(client, up):
         if chunked:
-            return _pipe_chunked(up, client, bytearray(rest), tee, cid, rid) and keep
+            whole = _pipe_chunked(up, client, bytearray(rest), tee, cid, rid)
+            if whole and tap is not None:
+                tap.whole()
+            return whole and keep
         if length is not None:
             remaining = length - len(rest)
             while remaining > 0:
@@ -29294,6 +29406,8 @@ def _relay_response(
                 if tee is not None:
                     tee.feed(chunk)
                 remaining -= len(chunk)
+            if tap is not None:
+                tap.whole()
             return keep
         # No framing: body runs to EOF (SSE and close-delimited replies).
         relayed = len(rest)
@@ -29308,6 +29422,8 @@ def _relay_response(
             relayed += len(chunk)
             if tee is not None:
                 tee.feed(chunk)
+        if tap is not None and not _client_left(client):  # a hang-up reads as EOF here
+            tap.whole()
         return False
 
 

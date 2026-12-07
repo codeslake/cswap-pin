@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import http.client
 import io
 import json
@@ -16115,6 +16116,239 @@ class TestRelayLogsAnUpstreamCut:
         assert kept is False
         assert cut == ["c7 upstream body cut: rid=req_x relayed=10B "
                        "why=client gone"], cut
+
+
+class TestRelayNamesAStreamThatFailedUnder200:
+    """A 2xx stream whose body failed leaves a line in daemon.log (T3715).
+
+    On 2026-12-07 an upstream overload reached clients as an SSE `error` event
+    inside HTTP 200 streams, and the pin's only record was the status line, so
+    nothing said what happened. The relay now reads the body as it passes (a
+    tap beside the relay's tee, never changing a byte) and names the error
+    event, or a stream that ended whole without `message_stop`, once per kind
+    per `_BUSY_REPORT_COOLDOWN_S`.
+    """
+
+    BODY = b'{"model": "claude-x", "max_tokens": 9, "messages": []}'
+    AUTH = "Bearer tok-secret"
+    FP = hashlib.sha256(b"tok-secret").hexdigest()[:12]
+    TAIL = f" rid=req_x bearer={FP} model=claude-x"
+    FRAMES = ("chunked", "length", "close")
+
+    def test_all(self, request, tmp_path_factory):
+        run_cases(self, request, tmp_path_factory)
+
+    @classmethod
+    def _wire(cls, frame="chunked", **kw):
+        """The API's stream (`_sse`) as an upstream sends it, with a request id."""
+        wire = TestSessionAffinityOnMessages._sse(
+            "msg_1", [{"type": "text", "text": "hello there"}], frame=frame, **kw)
+        return wire.replace(b"\r\n", b"\r\nrequest-id: req_x\r\n", 1)
+
+    @classmethod
+    def _relay(cls, monkeypatch, up, leave=None):
+        """Relay UP as conn 7 on /v1/messages: the lifecycle lines written and
+        the body the client got."""
+        import cswap_pin.proxy as pp
+
+        lines, got = [], []
+        monkeypatch.setattr(pp, "_log_lifecycle", lines.append)
+        cl_a, cl_b = socket.socketpair()
+
+        def read():
+            while chunk := cl_b.recv(65536):
+                got.append(chunk)
+
+        reader = threading.Thread(
+            target=(lambda: leave(cl_b)) if leave else read, daemon=True)
+        reader.start()
+        try:
+            pp._relay_response(up, cl_a, 7, path="/v1/messages",
+                               auth=cls.AUTH, req_body=cls.BODY)
+        finally:
+            cl_a.close()
+        reader.join(5)
+        cl_b.close()
+        return lines, b"".join(got).partition(b"\r\n\r\n")[2]
+
+    @staticmethod
+    def _ended(wire):
+        up, peer = socket.socketpair()
+        peer.sendall(wire)
+        peer.shutdown(socket.SHUT_WR)
+        return up
+
+    @staticmethod
+    def _body(wire):
+        """What the upstream sent as a body, de-chunked as the client reads it."""
+        body = wire.partition(b"\r\n\r\n")[2]
+        if b"Transfer-Encoding: chunked" not in wire:
+            return body
+        out = b""
+        while (size := int(body.partition(b"\r\n")[0], 16)):
+            data = body.partition(b"\r\n")[2]
+            out, body = out + data[:size], data[size + 2:]
+        return out
+
+    def case_an_error_event_is_named_in_every_framing(self, monkeypatch):
+        import cswap_pin.proxy as pp
+
+        for frame in self.FRAMES:
+            pp._stream_logged.clear()
+            wire = self._wire(frame, error=True)
+            lines, body = self._relay(monkeypatch, self._ended(wire))
+            assert lines == ["c7 200 stream error: overloaded_error"
+                             + self.TAIL], (frame, lines)
+            assert "tok-secret" not in lines[0]
+            assert body == wire.partition(b"\r\n\r\n")[2], (
+                frame, "the client's bytes changed")
+
+    def case_a_second_error_inside_the_cooldown_is_folded(self, monkeypatch):
+        import cswap_pin.proxy as pp
+
+        pp._stream_logged.clear()
+        wire = self._wire(error=True)
+        first, _ = self._relay(monkeypatch, self._ended(wire))
+        second, _ = self._relay(monkeypatch, self._ended(wire))
+        assert len(first) == 1 and second == []
+        last, owed = pp._stream_logged["overloaded_error"]
+        assert owed == 1
+        pp._stream_logged["overloaded_error"] = (last - 61, owed)
+        third, _ = self._relay(monkeypatch, self._ended(wire))
+        assert third == ["c7 200 stream error: overloaded_error"
+                         + self.TAIL + "; 1 more"], third
+
+    def case_a_stream_that_ended_whole_with_no_stop_is_named(self, monkeypatch):
+        import cswap_pin.proxy as pp
+
+        for frame in self.FRAMES:
+            pp._stream_logged.clear()
+            lines, _ = self._relay(
+                monkeypatch, self._ended(self._wire(frame, stop=False)))
+            assert lines == ["c7 200 stream error: no message_stop"
+                             + self.TAIL], (frame, lines)
+
+    def case_a_stream_that_stopped_logs_nothing(self, monkeypatch):
+        import cswap_pin.proxy as pp
+
+        for frame in self.FRAMES:
+            pp._stream_logged.clear()
+            lines, _ = self._relay(monkeypatch, self._ended(self._wire(frame)))
+            assert lines == [], (frame, lines)
+
+    def case_a_body_that_is_not_an_event_stream_logs_nothing(self, monkeypatch):
+        """A JSON reply (non-streaming), a gzip body and an empty one stand
+        the tap down: no event frames, so no stream to call unfinished."""
+        import cswap_pin.proxy as pp
+
+        head = b"HTTP/1.1 200 OK\r\nrequest-id: req_x\r\nContent-Length: %d\r\n\r\n"
+        for body in (b'{"type": "message", "content": []}',
+                     b"\x1f\x8b\x08\x00" + bytes(40), b""):
+            pp._stream_logged.clear()
+            lines, got = self._relay(
+                monkeypatch, self._ended(head % len(body) + body))
+            assert lines == [] and got == body, (body, lines)
+
+    def case_a_cut_body_adds_no_line_of_the_taps(self, monkeypatch):
+        """`_body_cut` owns a body that did not end whole: a short
+        Content-Length, a chunked body cut mid-chunk, a recv that raises."""
+        import cswap_pin.proxy as pp
+
+        cut = "upstream body cut"
+        for wire in (self._wire("length", stop=False)[:-30],
+                     self._wire("chunked", stop=False)[:-30]):
+            pp._stream_logged.clear()
+            lines, _ = self._relay(monkeypatch, self._ended(wire))
+            assert len(lines) == 1 and cut in lines[0], lines
+        pp._stream_logged.clear()
+        lines, _ = self._relay(monkeypatch, _UpThatFails(
+            self._wire("close", stop=False), ConnectionResetError("boom")))
+        assert len(lines) == 1 and cut in lines[0], lines
+
+    def case_an_error_event_then_a_cut_is_still_one_line(self, monkeypatch):
+        import cswap_pin.proxy as pp
+
+        pp._stream_logged.clear()
+        wire = self._wire("length", error=True)  # 10 bytes short of what it claims
+        size = len(wire.partition(b"\r\n\r\n")[2])
+        lines, _ = self._relay(monkeypatch, self._ended(wire.replace(
+            b"Content-Length: %d" % size, b"Content-Length: %d" % (size + 10))))
+        assert [l for l in lines if "stream error" in l] == [
+            "c7 200 stream error: overloaded_error" + self.TAIL], lines
+
+    def case_a_client_that_left_is_not_a_stream_that_ended(self, monkeypatch):
+        """`_CLIENT_WATCH` shuts the upstream when the client hangs up, and a
+        close-delimited body reads that as its own end of body."""
+        import cswap_pin.proxy as pp
+
+        pp._stream_logged.clear()
+        up, peer = socket.socketpair()
+        up.settimeout(10)  # a failed watch fails the case, it does not hang it
+        wire = self._wire("close", stop=False)
+        peer.sendall(wire[:wire.index(b"event: content_block_start")])
+        lines, _ = self._relay(
+            monkeypatch, up, leave=lambda s: (s.recv(4096), s.close()))
+        assert lines == [], lines
+
+    def case_a_frame_past_the_bound_stands_the_tap_down(self, monkeypatch):
+        import cswap_pin.proxy as pp
+
+        pp._stream_logged.clear()
+        lines = []
+        monkeypatch.setattr(pp, "_log_lifecycle", lines.append)
+        monkeypatch.setattr(pp, "_SSE_TAP_MAX", 64)
+        err = (b'event: error\r\ndata: {"type": "error", "error": '
+               b'{"type": "overloaded_error"}}\r\n\r\n')
+        tap = pp._SseErrorTap(None, "c7 200 stream error", "req_x",
+                              self.AUTH, self.BODY)
+        tap.start(200)
+        tap.feed(b"event: ping\ndata: " + b"x" * 100)
+        tap.feed(b"\n\n" + err)
+        tap.whole()
+        assert lines == [], lines
+        tap = pp._SseErrorTap(None, "c7 200 stream error", "req_x",
+                              self.AUTH, self.BODY)
+        tap.start(200)
+        tap.feed(err[:20])  # a CRLF frame cut mid-line is read once whole
+        tap.feed(err[20:])
+        assert lines == ["c7 200 stream error: overloaded_error"
+                         + self.TAIL], lines
+
+    def case_through_the_pin_the_client_gets_the_upstreams_bytes(
+            self, certdir, monkeypatch):
+        """End to end: byte-identical body, one line, and the request still
+        goes out with the client's own `Accept-Encoding` (the tap never asks
+        the upstream for anything)."""
+        import cswap_pin.proxy as pp
+        from cswap_pin.proxy import PinProxy
+
+        pp._stream_logged.clear()
+        lines = []
+        monkeypatch.setattr(pp, "_log_lifecycle", lines.append)
+        wire = self._wire("chunked", error=True)
+        upstream = _FakeUpstream(certdir, reply=wire)
+        proxy = PinProxy(certdir=certdir, pin_token_provider=lambda: "PIN",
+                         upstream=("127.0.0.1", upstream.port))
+        body = []
+        proxy.start()
+        try:
+            status = _request_through_proxy(
+                proxy.port, certdir / "ca.pem", "/v1/messages",
+                bearer="tok-secret", body=self.BODY.decode(), body_out=body,
+                extra_headers={"Accept-Encoding": "gzip"})
+            deadline = time.monotonic() + 5
+            while not any("stream error" in l for l in lines):
+                assert time.monotonic() < deadline, lines
+                time.sleep(0.02)
+        finally:
+            proxy.stop()
+            upstream.stop()
+        assert status == 200 and body == [self._body(wire)]
+        named = [l for l in lines if "stream error" in l]
+        assert len(named) == 1 and re.fullmatch(
+            r"c\d+ 200 stream error: overloaded_error" + re.escape(self.TAIL),
+            named[0]), lines
+        assert "accept-encoding: gzip" in upstream.seen_head.lower()
 
 
 class TestTunnelIsOpen:
