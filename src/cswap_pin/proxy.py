@@ -25682,6 +25682,7 @@ class PinProxy:
                 path, _ua, getattr(self, "_pin_token_provider", None))
             out = [f"{method} {path} HTTP/1.1".encode("latin1")]
             sent_host = False
+            sent_ae = False
             # _read_body decoded a chunked body, and the transfer-coding
             # header is dropped just below (hop-by-hop), so the framing has
             # to be re-declared or the upstream reads a bodyless request.
@@ -25707,7 +25708,10 @@ class PinProxy:
                     # decoding gzip or br here would take a codec (br, a
                     # dependency) for a reply of a few KB
                     v = "identity"
+                    sent_ae = True
                 out.append(f"{k}: {v}".encode("latin1"))
+            if nulling and not sent_ae:
+                out.append(b"Accept-Encoding: identity")
             if dechunked:
                 out.append(f"Content-Length: {len(body or b'')}".encode("latin1"))
             if not sent_host:
@@ -27057,28 +27061,34 @@ def _read_body(sock, headers) -> bytes:
 
 def _read_chunked_body(sock) -> bytes:
     """Decode a chunked request body to bytes, trailers discarded."""
+    return _read_chunked(sock)[0]
+
+
+def _read_chunked(sock) -> "tuple[bytes, bool]":
+    """`(decoded body, whether the zero-size chunk and its trailers came)`."""
     body = bytearray()
     while True:
         line = _read_line(sock)
         if line in ("", None):
-            return bytes(body)
+            return bytes(body), False
         try:
             size = int(line.split(";")[0].strip() or "0", 16)
         except ValueError:
-            return bytes(body)
+            return bytes(body), False
         if size == 0:
             # Consume the trailer section so the socket is left at the start
             # of the next request rather than mid-frame.
             while True:
                 t = _read_line(sock)
-                if t in ("", None):
-                    break
-            return bytes(body)
+                if t is None:
+                    return bytes(body), False
+                if t == "":
+                    return bytes(body), True
         need = size
         while need > 0:
             chunk = sock.recv(min(65536, need))
             if not chunk:
-                return bytes(body)
+                return bytes(body), False
             body += chunk
             need -= len(chunk)
         _read_line(sock)  # the CRLF terminating this chunk
@@ -28924,9 +28934,10 @@ def _nulled_bootstrap(up, lines: list[bytes], rest: bytes, length: "int | None",
     caller to re-frame by Content-Length), None when nothing was read and the
     relay carries on as usual. Anything that is not a plain JSON object
     relays unchanged, with one line saying why. ``whole`` is False for a body
-    that ended short (shortcut: a chunked body cut short cannot be told from
-    a whole one, and `_read_chunked_body` has no cap, so one over the cap is
-    read in full before it is given back).
+    that ended short (no zero-size chunk, or fewer bytes than declared): then
+    ``body`` is every byte as the upstream sent it, to go out under the
+    framing it had (shortcut: a chunked body has no cap, so one over the cap
+    is read in full before it is given back).
     """
     enc = next((l.split(b":", 1)[1].strip().lower() for l in lines[1:]
                 if l.lower().startswith(b"content-encoding:")), b"")
@@ -28936,16 +28947,29 @@ def _nulled_bootstrap(up, lines: list[bytes], rest: bytes, length: "int | None",
            if length is None and not chunked
            else "body over the cap" if not chunked and length > _BOOTSTRAP_CAP
            else "")
-    body = b""
+    body = None  # None: nothing was read, the relay carries on as usual
     if not why:
-        src = _Prefixed(up, rest)
+        raw = bytearray()  # every byte as the upstream sent it, framing included
+
+        class _Rec(_Prefixed):
+            def recv(self, n):
+                out = _Prefixed.recv(self, n)
+                raw.extend(out)
+                return out
+
+        src = _Rec(up, rest)
+        raw.extend(rest)
+        whole = True
         try:
-            body = (_read_chunked_body(src) if chunked
-                    else _read_body(src, [("content-length", str(length))]))
+            if chunked:
+                body, whole = _read_chunked(src)
+            else:
+                body = _read_body(src, [("content-length", str(length))])
+                whole = len(body) >= length
         except OSError:
-            return body, False
-        if not chunked and len(body) < length:
-            return body, False
+            whole = False
+        if not whole:  # cut short: the client gets what came, as it came
+            return bytes(raw), False
         try:
             doc = json.loads(body)
             why = ("body over the cap" if len(body) > _BOOTSTRAP_CAP else
@@ -28958,9 +28982,8 @@ def _nulled_bootstrap(up, lines: list[bytes], rest: bytes, length: "int | None",
                 doc["oauth_account"] = None
                 body = json.dumps(doc).encode()
             return body, True
-    if why:
-        _log_lifecycle(f"c{cid} bootstrap oauth_account not nulled: {why}")
-    return (body or None), True
+    _log_lifecycle(f"c{cid} bootstrap oauth_account not nulled: {why}")
+    return body, True
 
 
 def _relay_response(

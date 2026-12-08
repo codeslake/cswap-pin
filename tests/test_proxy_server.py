@@ -908,6 +908,98 @@ class TestPinProxyServer:
                 proxy.stop()
             chain.stop()
 
+    def _bootstrap_on(self, certdir, replies, n_requests, ua="claude-code/2.1.337",
+                      lines=None):
+        """Drive `n_requests` bootstrap GETs down ONE kept client connection;
+        return each answer's raw bytes (read to its Content-Length, or until
+        the connection ends or goes quiet for 1 s)."""
+        import cswap_pin.proxy as pp
+        from cswap_pin.proxy import PinProxy
+
+        upstream = _FakeUpstream(certdir, replies=replies)
+        proxy = PinProxy(certdir=certdir, pin_token_provider=lambda: "PIN-TOKEN",
+                         upstream=("127.0.0.1", upstream.port))
+        proxy.start()
+        real_log = pp._log_lifecycle
+        if lines is not None:
+            pp._log_lifecycle = lines.append
+        answers = []
+        try:
+            tls = _kept_socket(proxy.port, certdir / "ca.pem")
+            tls.settimeout(1)
+            for _ in range(n_requests):
+                tls.sendall(
+                    "GET /api/claude_cli/bootstrap HTTP/1.1\r\n"
+                    f"Host: api.anthropic.com\r\nUser-Agent: {ua}\r\n"
+                    "Authorization: Bearer live\r\n\r\n".encode())
+                got = b""
+                try:
+                    while chunk := tls.recv(4096):
+                        got += chunk
+                        head, sep, body = got.partition(b"\r\n\r\n")
+                        m = re.search(rb"(?i)content-length: (\d+)", head)
+                        if sep and m and len(body) >= int(m.group(1)):
+                            break
+                except (socket.timeout, OSError):
+                    pass
+                answers.append(got)
+            tls.close()
+        finally:
+            pp._log_lifecycle = real_log
+            proxy.stop()
+            upstream.stop()
+        return answers
+
+    def case_a_cut_bootstrap_reaches_the_client_as_a_cut(self, certdir):
+        # I1: an upstream that ends a bootstrap body early is not turned into a
+        # complete, re-framed 200. The client gets the bytes as sent, under the
+        # framing they had, and the connection ends.
+        raw = json.dumps({"organization_uuid": "o",
+                          "oauth_account": {"account_uuid": "a"}}).encode()
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        cut_chunked = (head + b"Transfer-Encoding: chunked\r\n\r\n"
+                       + b"%x\r\n" % 10 + raw[:10] + b"\r\n")
+        cut_length = (head + b"Content-Length: %d\r\n\r\n" % len(raw)
+                      + raw[:10])
+        for reply, framing in ((cut_chunked, b"transfer-encoding: chunked"),
+                               (cut_length, b"content-length: %d" % len(raw))):
+            lines: list[str] = []
+            [got] = self._bootstrap_on(certdir, [reply], 1, lines=lines)
+            assert framing in got.lower(), got
+            assert raw[:10] in got, got
+            assert not got.endswith(b"0\r\n\r\n"), got
+            assert raw[10:] not in got, got
+            assert any("upstream body cut" in l for l in lines), lines
+            assert not any("not JSON" in l for l in lines), lines
+
+    def case_a_reframed_bootstrap_leaves_the_client_connection_reusable(
+        self, certdir
+    ):
+        doc = json.dumps({"oauth_account": {"account_uuid": "a"}}).encode()
+        first = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 + b"%x\r\n" % len(doc) + doc + b"\r\n0\r\n\r\n")
+        second = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n{ok}"
+        a1, a2 = self._bootstrap_on(certdir, [first, second], 2)
+        assert json.loads(a1.partition(b"\r\n\r\n")[2]) == {"oauth_account": None}
+        assert a2.endswith(b"\r\n\r\n{ok}"), a2
+
+    def case_a_pass_through_bootstrap_says_why_it_was_not_nulled(self, certdir):
+        import gzip
+
+        gz = gzip.compress(json.dumps({"oauth_account": {"a": 1}}).encode())
+        big = b'{"pad": "' + b"x" * (300 * 1024) + b'"}'
+        for reply, why in (
+            (b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n"
+             b"Content-Length: %d\r\n\r\n" % len(gz) + gz,
+             "Content-Encoding gzip"),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(big) + big,
+             "body over the cap"),
+        ):
+            lines: list[str] = []
+            self._bootstrap_on(certdir, [reply], 1, lines=lines)
+            assert any(l.endswith(f"bootstrap oauth_account not nulled: {why}")
+                       for l in lines), (why, lines)
+
     def case_inference_route_keeps_original_bearer(self, certdir):
         from cswap_pin.proxy import PinProxy
 

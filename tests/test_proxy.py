@@ -7834,23 +7834,32 @@ class TestPeekStatusHandsBackEveryByteItTook:
 
 
 def _name_source_verdict(blob: bytes) -> str:
-    import re
-
+    # SKIP ONLY ON A POSITIVE SIGN OF A BYTECODE-ONLY BUILD: the readable app
+    # source's `process.env.CLAUDE_CODE_` form. Measured 2026-12-08: 174
+    # (2.1.332), 176 (2.1.335), 177 (2.1.336), 176 (2.1.337), 0 (2.1.339,
+    # bytecode-only); delimited `nameSource` 51/51/52/52/0. "Only undelimited
+    # nameSource" is no such sign: `renameSource` or `nameSources` in a
+    # readable bundle that lost the field would skip instead of fail.
     if b"nameSource" not in blob:
         return "fail"
-    if not re.search(rb'(?<![A-Za-z0-9_$])nameSource(?![A-Za-z0-9_$])', blob):
+    if b"process.env.CLAUDE_CODE_" not in blob:
         return "skip"
     return "check"
 
 
 class TestTheNameSourceVerdict:
     def test_three_branches(self):
-        readable = (b'x.nameSource==="user";y.nameSource==="peer";'
+        app = b'process.env.CLAUDE_CODE_X;'
+        readable = (app + b'x.nameSource==="user";y.nameSource==="peer";'
                     b'source === "derived" ? "derived" : void 0')
         compiled = b"...rejectTornLiveRecordnameSourceForCreatepeerProtocol..."
         assert _name_source_verdict(readable) == "check"
         assert _name_source_verdict(compiled) == "skip"
         assert _name_source_verdict(b"nothing here") == "fail"
+        assert _name_source_verdict(app + b"nothing here") == "fail"
+        # a readable bundle whose writer and field are gone, with look-alikes
+        lost = app + b"renameSource(a);filenameSource;nameSources"
+        assert _name_source_verdict(lost) == "check"
 
 
 class TestTheGuardsOnlyInputStillExists:
@@ -7901,8 +7910,8 @@ class TestTheGuardsOnlyInputStillExists:
 
         # 2.1.339 dropped the bundle's JS source (bytecode-only bun build), so
         # the regexes below cannot tell a compiled writer from a removed one.
-        # Skip visibly instead of reddening a healthy host; a delimited copy
-        # in a string table still errs to the loud side.
+        # Skip visibly instead of reddening a healthy host, but only when the
+        # readable-source landmark is absent (see `_name_source_verdict`).
         verdict = _name_source_verdict(blob)
         if verdict == "fail":
             pytest.fail(
