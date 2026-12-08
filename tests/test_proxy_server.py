@@ -176,11 +176,16 @@ class _FakeUpstream:
                     )
                     tls.close()
                     continue
-                tls.sendall((self.replies.pop(0) if self.replies else None)
-                            or self.reply or (
+                out = ((self.replies.pop(0) if self.replies else None)
+                       or self.reply or (
                     b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
                     b"Content-Type: application/json\r\n\r\n{}"
                 ))
+                # a tuple is several writes, so a reply can arrive in pieces
+                for piece in (out if isinstance(out, tuple) else (out,)):
+                    tls.sendall(piece)
+                    if isinstance(out, tuple):
+                        time.sleep(0.2)
                 time.sleep(self.linger)
                 tls.close()
             except Exception:
@@ -781,6 +786,265 @@ class TestPinProxyServer:
             if proxy:
                 proxy.stop()
             chain.stop()
+
+    def case_bootstrap_oauth_account_is_nulled_for_claude_code(self, certdir):
+        # The bootstrap relays the PAYING login's `oauth_account`, which CC
+        # stamps as the session's account. Only that key becomes null, and
+        # only for CC's own UA while the pin is not standing down.
+        import gzip
+        from cswap_pin.proxy import PinProxy
+
+        doc = {
+            "client_data": {"a": 1}, "model_access": ["x", "y"],
+            "organization_uuid": "org-top", "organization_type": "team",
+            "narrowed": False,
+            "oauth_account": {
+                "account_uuid": "acct-pay", "account_email": "pay@example.com",
+                "organization_uuid": "org-pay", "organization_name": "Pay",
+                "organization_type": "team", "rate_tier": "t5",
+                "seat_tier": "premium"},
+        }
+        raw = json.dumps(doc).encode()
+        want = dict(doc, oauth_account=None)
+
+        def whole(body, extra=b""):
+            return (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    + extra + b"Content-Length: %d\r\n\r\n" % len(body) + body)
+
+        chunked = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                   b"Transfer-Encoding: chunked\r\n\r\n"
+                   + b"%x\r\n" % 100 + raw[:100] + b"\r\n"
+                   + b"%x\r\n" % (len(raw) - 100) + raw[100:] + b"\r\n0\r\n\r\n")
+        big = b'{"pad": "' + b"x" * (300 * 1024) + b'", "oauth_account": {"a": 1}}'
+        gz = gzip.compress(raw)
+        path = "/api/claude_cli/bootstrap"
+        cc = "claude-code/2.1.337"
+
+        class _Down:
+            def __call__(self):
+                return "PIN-TOKEN"
+
+            def pin_stands_down(self):
+                return True
+
+        # (reply, path, ua, provider, armed, expected body when not nulled)
+        for reply, p, ua, provider, nulled, expect in (
+            (whole(raw), path, cc, None, True, None),
+            (whole(raw), path + "?x=1", "axios/1.7.4", None, True, None),
+            (chunked, path, cc, None, True, None),
+            (whole(raw), path, "claude-swap/1.0", None, False, raw),
+            (whole(raw), path, "python-urllib/3.12", None, False, raw),
+            (whole(raw), path, cc, _Down(), False, raw),
+            (whole(raw), path + "X", cc, None, False, raw),
+            (whole(gz, b"Content-Encoding: gzip\r\n"), path, cc, None, False, gz),
+            (whole(b"not json"), path, cc, None, False, b"not json"),
+            (whole(b"[1]"), path, cc, None, False, b"[1]"),
+            (whole(big), path, cc, None, False, big),
+        ):
+            upstream = _FakeUpstream(certdir, reply=reply)
+            proxy = PinProxy(
+                certdir=certdir, pin_token_provider=provider or (lambda: "PIN-TOKEN"),
+                upstream=("127.0.0.1", upstream.port))
+            proxy.start()
+            try:
+                got: dict[str, str] = {}
+                out: list = []
+                status = _request_through_proxy(
+                    proxy.port, certdir / "ca.pem", p, bearer="live", ua=ua,
+                    method="GET", body="", headers_out=got, body_out=out,
+                    extra_headers={"Accept-Encoding": "gzip"})
+                tag = (p, ua, reply[:60])
+                assert status == 200, tag
+                body = out[0]
+                if nulled:
+                    assert json.loads(body) == want, tag
+                else:
+                    assert body == expect, tag
+                assert ("accept-encoding: identity"
+                        in upstream.seen_head.lower()) is (
+                    nulled or (p == path and provider is None and ua == cc)), tag
+                assert int(got["content-length"]) == len(body), tag
+                assert "transfer-encoding" not in got or not nulled, tag
+            finally:
+                proxy.stop()
+                upstream.stop()
+
+    def case_an_absolute_form_bootstrap_oauth_account_is_nulled(self, certdir):
+        from cswap_pin.proxy import PinProxy, write_upstream_hint
+
+        doc = {"organization_uuid": "o", "narrowed": True,
+               "oauth_account": {"account_uuid": "acct-pay"}}
+        raw = json.dumps(doc).encode()
+        chain = _RecordingChain(lambda req: (
+            b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(raw) + raw))
+        proxy = None
+        try:
+            write_upstream_hint(certdir, f"http://127.0.0.1:{chain.port}")
+            proxy = PinProxy(certdir=certdir,
+                             pin_token_provider=lambda: "PINTOKEN",
+                             rediscover_chain=True)
+            proxy.start()
+            for ua, nulled in (("claude-code/2.1.337", True),
+                               ("claude-swap/1.0", False)):
+                c = socket.create_connection(("127.0.0.1", proxy.port),
+                                             timeout=10)
+                try:
+                    c.sendall(
+                        "GET https://api.anthropic.com/api/claude_cli/bootstrap "
+                        "HTTP/1.1\r\nHost: api.anthropic.com\r\n"
+                        f"User-Agent: {ua}\r\nConnection: close\r\n"
+                        "Accept-Encoding: gzip\r\n"
+                        "Authorization: Bearer ACTIVE\r\n\r\n".encode())
+                    answer = b""
+                    while chunk := c.recv(4096):
+                        answer += chunk
+                finally:
+                    c.close()
+                head, _, body = answer.partition(b"\r\n\r\n")
+                if nulled:
+                    assert json.loads(body) == dict(doc, oauth_account=None), answer
+                else:
+                    assert body == raw, answer
+                assert f"Content-Length: {len(body)}".encode() in head, head
+                sent = chain.seen[-1].lower()
+                assert (b"accept-encoding: identity" in sent) is nulled, sent
+        finally:
+            if proxy:
+                proxy.stop()
+            chain.stop()
+
+    def case_an_absolute_form_cut_bootstrap_reaches_the_client_as_sent(
+        self, certdir
+    ):
+        from cswap_pin.proxy import PinProxy, write_upstream_hint
+
+        raw = json.dumps({"organization_uuid": "o",
+                          "oauth_account": {"account_uuid": "acct-pay"}}).encode()
+        cut = raw[:len(raw) * 3 // 4]  # over half: a doubled `rest` fakes a whole body
+        chain = _RecordingChain(lambda req: (
+            b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(raw) + cut))
+        proxy = None
+        try:
+            write_upstream_hint(certdir, f"http://127.0.0.1:{chain.port}")
+            proxy = PinProxy(certdir=certdir,
+                             pin_token_provider=lambda: "PINTOKEN",
+                             rediscover_chain=True)
+            proxy.start()
+            c = socket.create_connection(("127.0.0.1", proxy.port), timeout=10)
+            try:
+                c.sendall(
+                    b"GET https://api.anthropic.com/api/claude_cli/bootstrap "
+                    b"HTTP/1.1\r\nHost: api.anthropic.com\r\n"
+                    b"User-Agent: claude-code/2.1.337\r\nConnection: close\r\n"
+                    b"Authorization: Bearer ACTIVE\r\n\r\n")
+                answer = b""
+                while chunk := c.recv(4096):
+                    answer += chunk
+            finally:
+                c.close()
+            assert answer.partition(b"\r\n\r\n")[2] == cut, answer
+        finally:
+            if proxy:
+                proxy.stop()
+            chain.stop()
+
+    def _bootstrap_on(self, certdir, replies, n_requests, ua="claude-code/2.1.337",
+                      lines=None):
+        """Drive `n_requests` bootstrap GETs down ONE kept client connection;
+        return each answer's raw bytes (read to its Content-Length, or until
+        the connection ends or goes quiet for 1 s)."""
+        import cswap_pin.proxy as pp
+        from cswap_pin.proxy import PinProxy
+
+        upstream = _FakeUpstream(certdir, replies=replies)
+        proxy = PinProxy(certdir=certdir, pin_token_provider=lambda: "PIN-TOKEN",
+                         upstream=("127.0.0.1", upstream.port))
+        proxy.start()
+        real_log = pp._log_lifecycle
+        if lines is not None:
+            pp._log_lifecycle = lines.append
+        answers = []
+        try:
+            tls = _kept_socket(proxy.port, certdir / "ca.pem")
+            tls.settimeout(1)
+            for _ in range(n_requests):
+                tls.sendall(
+                    "GET /api/claude_cli/bootstrap HTTP/1.1\r\n"
+                    f"Host: api.anthropic.com\r\nUser-Agent: {ua}\r\n"
+                    "Authorization: Bearer live\r\n\r\n".encode())
+                got = b""
+                try:
+                    while chunk := tls.recv(4096):
+                        got += chunk
+                        head, sep, body = got.partition(b"\r\n\r\n")
+                        m = re.search(rb"(?i)content-length: (\d+)", head)
+                        if sep and m and len(body) >= int(m.group(1)):
+                            break
+                except (socket.timeout, OSError):
+                    pass
+                answers.append(got)
+            tls.close()
+        finally:
+            pp._log_lifecycle = real_log
+            proxy.stop()
+            upstream.stop()
+        return answers
+
+    def case_a_cut_bootstrap_reaches_the_client_as_a_cut(self, certdir):
+        # I1: an upstream that ends a bootstrap body early is not turned into a
+        # complete, re-framed 200. The client gets the bytes as sent, under the
+        # framing they had, and the connection ends.
+        raw = json.dumps({"organization_uuid": "o",
+                          "oauth_account": {"account_uuid": "a"}}).encode()
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        # The head and the first body bytes arrive in one write, the rest of
+        # the cut body in a second: `rest` is then only part of what came.
+        chunked_body = b"%x\r\n" % 10 + raw[:10] + b"\r\n"
+        cut_chunked = (head + b"Transfer-Encoding: chunked\r\n\r\n"
+                       + chunked_body[:5], chunked_body[5:])
+        cut_length = (head + b"Content-Length: %d\r\n\r\n" % len(raw)
+                      + raw[:6], raw[6:30])
+        for reply, framing in ((cut_chunked, b"transfer-encoding: chunked"),
+                               (cut_length, b"content-length: %d" % len(raw))):
+            lines: list[str] = []
+            [got] = self._bootstrap_on(certdir, [reply], 1, lines=lines)
+            assert framing in got.lower(), got
+            sent = b"".join(reply).partition(b"\r\n\r\n")[2]
+            assert got.partition(b"\r\n\r\n")[2] == sent, (got, sent)
+            assert not got.endswith(b"0\r\n\r\n"), got
+            assert raw[30:] not in got, got
+            assert any("upstream body cut" in l for l in lines), lines
+            assert not any("not JSON" in l for l in lines), lines
+
+    def case_a_reframed_bootstrap_leaves_the_client_connection_reusable(
+        self, certdir
+    ):
+        doc = json.dumps({"oauth_account": {"account_uuid": "a"}}).encode()
+        first = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 + b"%x\r\n" % len(doc) + doc + b"\r\n0\r\n\r\n")
+        second = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n{ok}"
+        a1, a2 = self._bootstrap_on(certdir, [first, second], 2)
+        h1, _, b1 = a1.partition(b"\r\n\r\n")
+        assert json.loads(b1) == {"oauth_account": None}
+        assert int(re.search(rb"(?i)content-length: (\d+)", h1)[1]) == len(b1)
+        assert a2.startswith(b"HTTP/1.1 ") and a2.endswith(b"\r\n\r\n{ok}"), a2
+
+    def case_a_pass_through_bootstrap_says_why_it_was_not_nulled(self, certdir):
+        import gzip
+
+        gz = gzip.compress(json.dumps({"oauth_account": {"a": 1}}).encode())
+        big = b'{"pad": "' + b"x" * (300 * 1024) + b'"}'
+        for reply, why in (
+            (b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n"
+             b"Content-Length: %d\r\n\r\n" % len(gz) + gz,
+             "Content-Encoding gzip"),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(big) + big,
+             "body over the cap"),
+        ):
+            lines: list[str] = []
+            self._bootstrap_on(certdir, [reply], 1, lines=lines)
+            assert any(l.endswith(f"bootstrap oauth_account not nulled: {why}")
+                       for l in lines), (why, lines)
 
     def case_inference_route_keeps_original_bearer(self, certdir):
         from cswap_pin.proxy import PinProxy
