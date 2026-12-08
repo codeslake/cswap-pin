@@ -7833,6 +7833,26 @@ class TestPeekStatusHandsBackEveryByteItTook:
         assert _peek_status(self.Sock(b"")) == (None, b"")
 
 
+def _name_source_verdict(blob: bytes) -> str:
+    import re
+
+    if b"nameSource" not in blob:
+        return "fail"
+    if not re.search(rb'(?<![A-Za-z0-9_$])nameSource(?![A-Za-z0-9_$])', blob):
+        return "skip"
+    return "check"
+
+
+class TestTheNameSourceVerdict:
+    def test_three_branches(self):
+        readable = (b'x.nameSource==="user";y.nameSource==="peer";'
+                    b'source === "derived" ? "derived" : void 0')
+        compiled = b"...rejectTornLiveRecordnameSourceForCreatepeerProtocol..."
+        assert _name_source_verdict(readable) == "check"
+        assert _name_source_verdict(compiled) == "skip"
+        assert _name_source_verdict(b"nothing here") == "fail"
+
+
 class TestTheGuardsOnlyInputStillExists:
     """`nameSource` IS A THIRD-PARTY FIELD AND THE GUARD HAS NO OTHER INPUT.
 
@@ -7878,6 +7898,24 @@ class TestTheGuardsOnlyInputStillExists:
             pytest.skip(
                 f"{binary.name} is not the Claude bundle ({len(blob)} bytes) "
                 "-- a launcher shim or another bun program, not the seam")
+
+        # 2.1.339 dropped the bundle's JS source (bytecode-only bun build), so
+        # the regexes below cannot tell a compiled writer from a removed one.
+        # Skip visibly instead of reddening a healthy host; a delimited copy
+        # in a string table still errs to the loud side.
+        verdict = _name_source_verdict(blob)
+        if verdict == "fail":
+            pytest.fail(
+                f"{binary.name} carries no `nameSource` at all: the field the "
+                "title-restore provenance guard reads is gone, so the guard "
+                "is a silent no-op and will overwrite names people typed.")
+        if verdict == "skip":
+            pytest.skip(
+                f"{binary.name} ships compiled bytecode with no readable "
+                "source for the registry writer; check the seam by reading a "
+                "live session record that version wrote for `nameSource` "
+                '(2.1.339 records carry `nameSource: "peer"`, measured '
+                "2026-12-08)")
 
         # THE REGISTRY WRITER, NOT MERELY THE IDENTIFIER. `nameSource` occurs
         # 45 times across the job-state zod schema, the spawn paths, a log
