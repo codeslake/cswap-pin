@@ -28957,8 +28957,7 @@ def _nulled_bootstrap(up, lines: list[bytes], rest: bytes, length: "int | None",
                 raw.extend(out)
                 return out
 
-        src = _Rec(up, rest)
-        raw.extend(rest)
+        src = _Rec(up, rest)  # `rest` reaches `raw` when `_Rec` hands it out
         whole = True
         try:
             if chunked:

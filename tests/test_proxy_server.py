@@ -176,11 +176,16 @@ class _FakeUpstream:
                     )
                     tls.close()
                     continue
-                tls.sendall((self.replies.pop(0) if self.replies else None)
-                            or self.reply or (
+                out = ((self.replies.pop(0) if self.replies else None)
+                       or self.reply or (
                     b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
                     b"Content-Type: application/json\r\n\r\n{}"
                 ))
+                # a tuple is several writes, so a reply can arrive in pieces
+                for piece in (out if isinstance(out, tuple) else (out,)):
+                    tls.sendall(piece)
+                    if isinstance(out, tuple):
+                        time.sleep(0.2)
                 time.sleep(self.linger)
                 tls.close()
             except Exception:
@@ -908,6 +913,41 @@ class TestPinProxyServer:
                 proxy.stop()
             chain.stop()
 
+    def case_an_absolute_form_cut_bootstrap_reaches_the_client_as_sent(
+        self, certdir
+    ):
+        from cswap_pin.proxy import PinProxy, write_upstream_hint
+
+        raw = json.dumps({"organization_uuid": "o",
+                          "oauth_account": {"account_uuid": "acct-pay"}}).encode()
+        cut = raw[:len(raw) * 3 // 4]  # over half: a doubled `rest` fakes a whole body
+        chain = _RecordingChain(lambda req: (
+            b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(raw) + cut))
+        proxy = None
+        try:
+            write_upstream_hint(certdir, f"http://127.0.0.1:{chain.port}")
+            proxy = PinProxy(certdir=certdir,
+                             pin_token_provider=lambda: "PINTOKEN",
+                             rediscover_chain=True)
+            proxy.start()
+            c = socket.create_connection(("127.0.0.1", proxy.port), timeout=10)
+            try:
+                c.sendall(
+                    b"GET https://api.anthropic.com/api/claude_cli/bootstrap "
+                    b"HTTP/1.1\r\nHost: api.anthropic.com\r\n"
+                    b"User-Agent: claude-code/2.1.337\r\nConnection: close\r\n"
+                    b"Authorization: Bearer ACTIVE\r\n\r\n")
+                answer = b""
+                while chunk := c.recv(4096):
+                    answer += chunk
+            finally:
+                c.close()
+            assert answer.partition(b"\r\n\r\n")[2] == cut, answer
+        finally:
+            if proxy:
+                proxy.stop()
+            chain.stop()
+
     def _bootstrap_on(self, certdir, replies, n_requests, ua="claude-code/2.1.337",
                       lines=None):
         """Drive `n_requests` bootstrap GETs down ONE kept client connection;
@@ -957,18 +997,22 @@ class TestPinProxyServer:
         raw = json.dumps({"organization_uuid": "o",
                           "oauth_account": {"account_uuid": "a"}}).encode()
         head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        # The head and the first body bytes arrive in one write, the rest of
+        # the cut body in a second: `rest` is then only part of what came.
+        chunked_body = b"%x\r\n" % 10 + raw[:10] + b"\r\n"
         cut_chunked = (head + b"Transfer-Encoding: chunked\r\n\r\n"
-                       + b"%x\r\n" % 10 + raw[:10] + b"\r\n")
+                       + chunked_body[:5], chunked_body[5:])
         cut_length = (head + b"Content-Length: %d\r\n\r\n" % len(raw)
-                      + raw[:10])
+                      + raw[:6], raw[6:30])
         for reply, framing in ((cut_chunked, b"transfer-encoding: chunked"),
                                (cut_length, b"content-length: %d" % len(raw))):
             lines: list[str] = []
             [got] = self._bootstrap_on(certdir, [reply], 1, lines=lines)
             assert framing in got.lower(), got
-            assert raw[:10] in got, got
+            sent = b"".join(reply).partition(b"\r\n\r\n")[2]
+            assert got.partition(b"\r\n\r\n")[2] == sent, (got, sent)
             assert not got.endswith(b"0\r\n\r\n"), got
-            assert raw[10:] not in got, got
+            assert raw[30:] not in got, got
             assert any("upstream body cut" in l for l in lines), lines
             assert not any("not JSON" in l for l in lines), lines
 
@@ -980,8 +1024,10 @@ class TestPinProxyServer:
                  + b"%x\r\n" % len(doc) + doc + b"\r\n0\r\n\r\n")
         second = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n{ok}"
         a1, a2 = self._bootstrap_on(certdir, [first, second], 2)
-        assert json.loads(a1.partition(b"\r\n\r\n")[2]) == {"oauth_account": None}
-        assert a2.endswith(b"\r\n\r\n{ok}"), a2
+        h1, _, b1 = a1.partition(b"\r\n\r\n")
+        assert json.loads(b1) == {"oauth_account": None}
+        assert int(re.search(rb"(?i)content-length: (\d+)", h1)[1]) == len(b1)
+        assert a2.startswith(b"HTTP/1.1 ") and a2.endswith(b"\r\n\r\n{ok}"), a2
 
     def case_a_pass_through_bootstrap_says_why_it_was_not_nulled(self, certdir):
         import gzip
