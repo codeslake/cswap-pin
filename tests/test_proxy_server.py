@@ -782,6 +782,132 @@ class TestPinProxyServer:
                 proxy.stop()
             chain.stop()
 
+    def case_bootstrap_oauth_account_is_nulled_for_claude_code(self, certdir):
+        # The bootstrap relays the PAYING login's `oauth_account`, which CC
+        # stamps as the session's account. Only that key becomes null, and
+        # only for CC's own UA while the pin is not standing down.
+        import gzip
+        from cswap_pin.proxy import PinProxy
+
+        doc = {
+            "client_data": {"a": 1}, "model_access": ["x", "y"],
+            "organization_uuid": "org-top", "organization_type": "team",
+            "narrowed": False,
+            "oauth_account": {
+                "account_uuid": "acct-pay", "account_email": "pay@example.com",
+                "organization_uuid": "org-pay", "organization_name": "Pay",
+                "organization_type": "team", "rate_tier": "t5",
+                "seat_tier": "premium"},
+        }
+        raw = json.dumps(doc).encode()
+        want = dict(doc, oauth_account=None)
+
+        def whole(body, extra=b""):
+            return (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    + extra + b"Content-Length: %d\r\n\r\n" % len(body) + body)
+
+        chunked = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                   b"Transfer-Encoding: chunked\r\n\r\n"
+                   + b"%x\r\n" % 100 + raw[:100] + b"\r\n"
+                   + b"%x\r\n" % (len(raw) - 100) + raw[100:] + b"\r\n0\r\n\r\n")
+        big = b'{"pad": "' + b"x" * (300 * 1024) + b'", "oauth_account": {"a": 1}}'
+        gz = gzip.compress(raw)
+        path = "/api/claude_cli/bootstrap"
+        cc = "claude-code/2.1.337"
+
+        class _Down:
+            def __call__(self):
+                return "PIN-TOKEN"
+
+            def pin_stands_down(self):
+                return True
+
+        # (reply, path, ua, provider, armed, expected body when not nulled)
+        for reply, p, ua, provider, nulled, expect in (
+            (whole(raw), path, cc, None, True, None),
+            (whole(raw), path + "?x=1", "axios/1.7.4", None, True, None),
+            (chunked, path, cc, None, True, None),
+            (whole(raw), path, "claude-swap/1.0", None, False, raw),
+            (whole(raw), path, "python-urllib/3.12", None, False, raw),
+            (whole(raw), path, cc, _Down(), False, raw),
+            (whole(raw), path + "X", cc, None, False, raw),
+            (whole(gz, b"Content-Encoding: gzip\r\n"), path, cc, None, False, gz),
+            (whole(b"not json"), path, cc, None, False, b"not json"),
+            (whole(b"[1]"), path, cc, None, False, b"[1]"),
+            (whole(big), path, cc, None, False, big),
+        ):
+            upstream = _FakeUpstream(certdir, reply=reply)
+            proxy = PinProxy(
+                certdir=certdir, pin_token_provider=provider or (lambda: "PIN-TOKEN"),
+                upstream=("127.0.0.1", upstream.port))
+            proxy.start()
+            try:
+                got: dict[str, str] = {}
+                out: list = []
+                status = _request_through_proxy(
+                    proxy.port, certdir / "ca.pem", p, bearer="live", ua=ua,
+                    method="GET", body="", headers_out=got, body_out=out,
+                    extra_headers={"Accept-Encoding": "gzip"})
+                tag = (p, ua, reply[:60])
+                assert status == 200, tag
+                body = out[0]
+                if nulled:
+                    assert json.loads(body) == want, tag
+                else:
+                    assert body == expect, tag
+                assert ("accept-encoding: identity"
+                        in upstream.seen_head.lower()) is (
+                    nulled or (p == path and provider is None and ua == cc)), tag
+                assert int(got["content-length"]) == len(body), tag
+                assert "transfer-encoding" not in got or not nulled, tag
+            finally:
+                proxy.stop()
+                upstream.stop()
+
+    def case_an_absolute_form_bootstrap_oauth_account_is_nulled(self, certdir):
+        from cswap_pin.proxy import PinProxy, write_upstream_hint
+
+        doc = {"organization_uuid": "o", "narrowed": True,
+               "oauth_account": {"account_uuid": "acct-pay"}}
+        raw = json.dumps(doc).encode()
+        chain = _RecordingChain(lambda req: (
+            b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(raw) + raw))
+        proxy = None
+        try:
+            write_upstream_hint(certdir, f"http://127.0.0.1:{chain.port}")
+            proxy = PinProxy(certdir=certdir,
+                             pin_token_provider=lambda: "PINTOKEN",
+                             rediscover_chain=True)
+            proxy.start()
+            for ua, nulled in (("claude-code/2.1.337", True),
+                               ("claude-swap/1.0", False)):
+                c = socket.create_connection(("127.0.0.1", proxy.port),
+                                             timeout=10)
+                try:
+                    c.sendall(
+                        "GET https://api.anthropic.com/api/claude_cli/bootstrap "
+                        "HTTP/1.1\r\nHost: api.anthropic.com\r\n"
+                        f"User-Agent: {ua}\r\nConnection: close\r\n"
+                        "Accept-Encoding: gzip\r\n"
+                        "Authorization: Bearer ACTIVE\r\n\r\n".encode())
+                    answer = b""
+                    while chunk := c.recv(4096):
+                        answer += chunk
+                finally:
+                    c.close()
+                head, _, body = answer.partition(b"\r\n\r\n")
+                if nulled:
+                    assert json.loads(body) == dict(doc, oauth_account=None), answer
+                else:
+                    assert body == raw, answer
+                assert f"Content-Length: {len(body)}".encode() in head, head
+                sent = chain.seen[-1].lower()
+                assert (b"accept-encoding: identity" in sent) is nulled, sent
+        finally:
+            if proxy:
+                proxy.stop()
+            chain.stop()
+
     def case_inference_route_keeps_original_bearer(self, certdir):
         from cswap_pin.proxy import PinProxy
 

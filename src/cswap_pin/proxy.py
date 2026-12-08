@@ -5457,6 +5457,15 @@ def _is_profile_route(path: str) -> bool:
     return path.split("?", 1)[0].rstrip("/") == "/api/oauth/profile"
 
 
+def _nulls_bootstrap_account(path: str, ua: str, provider) -> bool:
+    """Whether a bootstrap reply is to lose its `oauth_account` (T3753): CC's
+    own client, while the pin stands for an account other than the live login
+    (a pin that stands down already makes the bootstrap name the pin)."""
+    return (path.split("?", 1)[0].rstrip("/") == "/api/claude_cli/bootstrap"
+            and (_is_claude_code_ua(ua) or _is_cc_axios_ua(ua))
+            and not _pin_stands_down(provider))
+
+
 def _is_settings_route(path: str) -> bool:
     """CC's managed-settings fetch, bare or with a query."""
     return path.split("?", 1)[0].rstrip("/") == "/api/claude_code/settings"
@@ -24442,6 +24451,12 @@ class PinProxy:
             ua = next((h.split(":", 1)[1].strip() for h in headers
                        if h.split(":", 1)[0].strip().lower() == "user-agent"),
                       "")
+            nulling = _nulls_bootstrap_account(
+                rel, ua, self._pin_token_provider)
+            if nulling:  # the relay reads this reply's body, so it must be plain
+                headers = [h for h in headers if h.split(":", 1)[0]
+                           .strip().lower() != "accept-encoding"
+                           ] + ["Accept-Encoding: identity"]
             connector = is_connector_route(rel) and connectors_follow_pin(
                 self._certdir)
             if connector or is_pinned_route(rel, ua):
@@ -24800,6 +24815,8 @@ class PinProxy:
                         reject_on_auth_error=retry,
                         drop_request_id=retry and _is_profile_route(rel),
                         tee=ptee,
+                        null_oauth_account=(host == UPSTREAM_HOST and secure
+                                            and nulling),
                         method=method,
                         path=rel if _is_settings_route(rel) else None,
                         on_status=lambda st: (
@@ -25660,6 +25677,9 @@ class PinProxy:
             tee = (_ProfileTee(getattr(self, "_certdir", None))
                    if swapped and _is_profile_route(path)
                    else _reply_tee(headers, body, path))
+            # T3753: the relay reads this reply's body, so it must be plain.
+            nulling = _nulls_bootstrap_account(
+                path, _ua, getattr(self, "_pin_token_provider", None))
             out = [f"{method} {path} HTTP/1.1".encode("latin1")]
             sent_host = False
             # _read_body decoded a chunked body, and the transfer-coding
@@ -25682,7 +25702,7 @@ class PinProxy:
                 if kl == "host":
                     v = up_host
                     sent_host = True
-                if kl == "accept-encoding" and tee is not None:
+                if kl == "accept-encoding" and (tee is not None or nulling):
                     # identity: the tee (held or full) reads plain SSE, and
                     # decoding gzip or br here would take a codec (br, a
                     # dependency) for a reply of a few KB
@@ -25782,6 +25802,7 @@ class PinProxy:
                 reject_on_auth_error=swapped,
                 drop_request_id=swapped and _is_profile_route(path),
                 affinity=affinity, follow=follow, ua=_ua,
+                null_oauth_account=nulling,
                 # THE RELAY SEES THE STATUS AND THE CALLER SEES THE ROUTE, and
                 # a spurious stream 404 needs both to be recognised.
                 path=path,
@@ -28889,6 +28910,59 @@ def _body_cut(client, cid: int, rid: str, relayed: int, e=None) -> bool:
     return False
 
 
+#: A real bootstrap body is 3.9-4.7 KB; past this it is relayed as it came.
+_BOOTSTRAP_CAP = 256 * 1024
+
+
+def _nulled_bootstrap(up, lines: list[bytes], rest: bytes, length: "int | None",
+                      chunked: bool, cid: int) -> "tuple[bytes | None, bool]":
+    """Read a bootstrap 200's body and set its `oauth_account` to null: CC
+    stamps that key as the session's account, and it names the paying login.
+    Every other key is as the API sent it.
+
+    Returns ``(body, whole)``. ``body`` is what to send (decoded, for the
+    caller to re-frame by Content-Length), None when nothing was read and the
+    relay carries on as usual. Anything that is not a plain JSON object
+    relays unchanged, with one line saying why. ``whole`` is False for a body
+    that ended short (shortcut: a chunked body cut short cannot be told from
+    a whole one, and `_read_chunked_body` has no cap, so one over the cap is
+    read in full before it is given back).
+    """
+    enc = next((l.split(b":", 1)[1].strip().lower() for l in lines[1:]
+                if l.lower().startswith(b"content-encoding:")), b"")
+    why = ("Content-Encoding " + enc.decode("latin1", "replace")[:20]
+           if enc not in (b"", b"identity")
+           else "no Content-Length or chunked framing"
+           if length is None and not chunked
+           else "body over the cap" if not chunked and length > _BOOTSTRAP_CAP
+           else "")
+    body = b""
+    if not why:
+        src = _Prefixed(up, rest)
+        try:
+            body = (_read_chunked_body(src) if chunked
+                    else _read_body(src, [("content-length", str(length))]))
+        except OSError:
+            return body, False
+        if not chunked and len(body) < length:
+            return body, False
+        try:
+            doc = json.loads(body)
+            why = ("body over the cap" if len(body) > _BOOTSTRAP_CAP else
+                   "body is not a JSON object" if not isinstance(doc, dict)
+                   else "")
+        except (ValueError, RecursionError):
+            why = "body is not JSON"
+        if not why:
+            if doc.get("oauth_account") is not None:
+                doc["oauth_account"] = None
+                body = json.dumps(doc).encode()
+            return body, True
+    if why:
+        _log_lifecycle(f"c{cid} bootstrap oauth_account not nulled: {why}")
+    return (body or None), True
+
+
 def _relay_response(
     up: ssl.SSLSocket,
     client: ssl.SSLSocket,
@@ -28909,9 +28983,14 @@ def _relay_response(
     tee: "_ReplyTee | None" = None,
     ua: str = "",
     req_body: "bytes | None" = None,
+    null_oauth_account: bool = False,
 ) -> bool:
     """Stream one upstream response to the client; return whether the
     connection may be reused for another request.
+
+    ``null_oauth_account`` arms `_nulled_bootstrap` for a 200 bootstrap reply:
+    its body is read whole before the head goes out and re-framed by
+    Content-Length.
 
     ``tee`` is handed the status and every body byte relayed (decoded, if the
     body is chunked), for `_SseReply`: it learns nothing of a response that was
@@ -29351,7 +29430,7 @@ def _relay_response(
                 certdir=certdir, auth=auth, session=session, note_hop=note_hop,
                 on_hop_trouble=on_hop_trouble, affinity=affinity,
                 drop_request_id=drop_request_id, follow=follow, tee=tee, ua=ua,
-                req_body=req_body,
+                req_body=req_body, null_oauth_account=null_oauth_account,
             )
         return _relay_response(
             up, client, cid,
@@ -29360,7 +29439,7 @@ def _relay_response(
             certdir=certdir, auth=auth, session=session, note_hop=note_hop,
             on_hop_trouble=on_hop_trouble, affinity=affinity,
             drop_request_id=drop_request_id, follow=follow, tee=tee, ua=ua,
-            req_body=req_body,
+            req_body=req_body, null_oauth_account=null_oauth_account,
         )
     if bodyless:
         # 204/304 (and 1xx) carry no body by definition and commonly send
@@ -29370,6 +29449,18 @@ def _relay_response(
         # client's request just hangs.
         _send_head(b"\r\n".join(out) + b"\r\n\r\n" + rest)
         return keep
+    if null_oauth_account and status_line.startswith(b"HTTP/1.1 200"):
+        with _CLIENT_WATCH.over(client, up):
+            new, whole = _nulled_bootstrap(up, lines, rest, length, chunked, cid)
+        if new is not None:
+            if not whole:  # cut short: what came, under the framing it had
+                _send_head(b"\r\n".join(out) + b"\r\n\r\n" + new)
+                return _body_cut(client, cid, rid, len(new))
+            out = [l for l in out if not l.lower().startswith(b"content-length:")
+                   and l != b"Transfer-Encoding: chunked"]
+            out.append(b"Content-Length: %d" % len(new))
+            _send_head(b"\r\n".join(out) + b"\r\n\r\n" + new)
+            return keep
     _send_head(b"\r\n".join(out) + b"\r\n\r\n" + rest)
     code = _upstream_status_line[9:12]
     code = int(code) if code.isdigit() else 0
