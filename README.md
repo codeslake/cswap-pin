@@ -1580,6 +1580,22 @@ When Claude Code's own `disableClaudeAiConnectors` setting is true (or
 `ENABLE_CLAUDEAI_MCP_SERVERS` is off) Claude Code never asks for the list or
 calls mcp-proxy, so the switch has nothing to act on.
 
+## Gzipped request bodies
+
+A `/v1/messages` body of 4 KiB or more that names no `Content-Encoding` goes
+upstream gzipped (level 6), with `Content-Encoding: gzip` and the new
+`Content-Length`; capture, trace and retries keep the plaintext. A request that
+names any encoding passes through byte for byte.
+
+```bash
+CSWAP_PIN_GZIP_REQUEST_BODIES=auto   # on, off or auto (default; anything else is auto)
+```
+
+`auto` gzips only when no CCF hop follows: CCF decodes, fixes and re-encodes the
+body itself, so there only CCF compresses. `on` always gzips, `off` never. The
+variable wins over cswap's `pin.gzipRequestBodies` setting (re-read every 2
+seconds).
+
 ## Falling through a dead hop
 
 The pin dials through whatever egress proxy the machine already has, and that
