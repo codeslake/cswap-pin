@@ -1594,7 +1594,9 @@ CSWAP_PIN_GZIP_REQUEST_BODIES=auto   # on, off or auto (default; anything else i
 `auto` gzips only when no CCF hop follows: CCF decodes, fixes and re-encodes the
 body itself, so there only CCF compresses. `on` always gzips, `off` never. The
 variable wins over cswap's `pin.gzipRequestBodies` setting (re-read every 2
-seconds).
+seconds). cswap has no `config set` key for it yet: edit cswap's `settings.json`
+by hand (`{"pin": {"gzipRequestBodies": ...}}`) until cswap knows the key. It
+takes `true`/`false`, `"on"`/`"off"`/`"auto"`, and absent means auto.
 
 ## Falling through a dead hop
 

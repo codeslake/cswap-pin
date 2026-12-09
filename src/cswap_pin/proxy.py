@@ -5222,9 +5222,10 @@ def _gzip_request_mode(certdir) -> str:
     """``on``, ``off`` or ``auto``: whether /v1/messages bodies go out gzipped.
 
     ``CSWAP_PIN_GZIP_REQUEST_BODIES`` wins, else cswap's ``pin.gzipRequestBodies``
-    (cached like `connectors_follow_pin`); anything but on/off is auto. Auto
-    gzips only when no CCF hop follows: CCF decodes, fixes and re-encodes the
-    body itself and is the last body-editing hop, so there only CCF compresses.
+    (cached like `connectors_follow_pin`; a JSON true/false is on/off); anything
+    but on/off is auto. Auto gzips only when no CCF hop follows: CCF decodes,
+    fixes and re-encodes the body itself and is the last body-editing hop, so
+    there only CCF compresses.
     """
     env = os.environ.get("CSWAP_PIN_GZIP_REQUEST_BODIES")
     if env is None and certdir is not None:
@@ -5239,6 +5240,8 @@ def _gzip_request_mode(certdir) -> str:
             except Exception:  # noqa: BLE001, a switch must not cost a request
                 env = None
             _GZIP_REQ_CACHE[key] = (time.time(), env)
+    if isinstance(env, bool):
+        env = "on" if env else "off"
     mode = env.strip().lower() if isinstance(env, str) else "auto"
     return mode if mode in ("on", "off") else "auto"
 
