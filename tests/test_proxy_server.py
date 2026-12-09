@@ -15336,6 +15336,7 @@ class TestDrainReportsWhatItCut:
         old_pump = pp._PUMP
         _Chatty.released = []
         pp._PUMP = _Chatty("bridge")
+        old_beat, pp._DRAINING_BEAT_SECONDS = pp._DRAINING_BEAT_SECONDS, 0.05
         try:
             th = threading.Thread(target=proxy.await_inflight,
                                   args=(float("inf"),), daemon=True)
@@ -15344,6 +15345,11 @@ class TestDrainReportsWhatItCut:
             still_waiting = th.is_alive()
         finally:
             pp._PUMP = old_pump
+            # THE DRAIN THREAD ENDS WITHIN THIS CASE, not one 15 s beat later:
+            # it announces a drain and logs `drained clean` into whichever
+            # later test is running by then.
+            th.join(timeout=5.0)
+            pp._DRAINING_BEAT_SECONDS = old_beat
         assert still_waiting, (
             "the drain stopped waiting on a bridge whose peer is still "
             "talking — the only thing that ends this wait must be the stream "
@@ -15374,6 +15380,7 @@ class TestDrainReportsWhatItCut:
         _Chatty.released = []
         pp._PUMP = _Chatty("tunnel")        # a bulk transfer, not a bridge
         pp._TUNNEL_DRAIN_SECONDS = 0.0      # the deadline is already past
+        old_beat, pp._DRAINING_BEAT_SECONDS = pp._DRAINING_BEAT_SECONDS, 0.05
         try:
             t0 = time.monotonic()
             # It must NOT return on the clock. The bound that applies here is
@@ -15388,6 +15395,8 @@ class TestDrainReportsWhatItCut:
             waited = time.monotonic() - t0
         finally:
             pp._PUMP, pp._TUNNEL_DRAIN_SECONDS = old_pump, old_cap
+            th.join(timeout=5.0)  # see the bridge case above
+            pp._DRAINING_BEAT_SECONDS = old_beat
         assert still_waiting, (
             "the drain gave up on a bulk tunnel after %.1fs; a transfer still "
             "moving bytes is real work and only silence may end this wait"
