@@ -32,6 +32,7 @@ import os
 import warnings
 import re
 import selectors
+import gzip
 import select
 import signal
 import socket
@@ -5211,6 +5212,56 @@ def connectors_follow_pin(certdir) -> bool:
         value = False
     _CONNECTORS_CACHE[key] = (now, value)
     return value
+
+
+_GZIP_REQ_CACHE: dict = {}
+_GZIP_REQ_MIN = 4096
+
+
+def _gzip_request_mode(certdir) -> str:
+    """``on``, ``off`` or ``auto``: whether /v1/messages bodies go out gzipped.
+
+    ``CSWAP_PIN_GZIP_REQUEST_BODIES`` wins, else cswap's ``pin.gzipRequestBodies``
+    (cached like `connectors_follow_pin`); anything but on/off is auto. Auto
+    gzips only when no CCF hop follows: CCF decodes, fixes and re-encodes the
+    body itself and is the last body-editing hop, so there only CCF compresses.
+    """
+    env = os.environ.get("CSWAP_PIN_GZIP_REQUEST_BODIES")
+    if env is None and certdir is not None:
+        key = str(certdir)
+        seen, env = _GZIP_REQ_CACHE.get(key, (0.0, None))
+        if time.time() - seen >= _TRACE_RECHECK_S:
+            try:
+                _settings = require("settings")
+                pin = _settings._read_raw(
+                    _settings.settings_path(Path(certdir).parent)).get("pin")
+                env = pin.get("gzipRequestBodies") if isinstance(pin, dict) else None
+            except Exception:  # noqa: BLE001, a switch must not cost a request
+                env = None
+            _GZIP_REQ_CACHE[key] = (time.time(), env)
+    mode = env.strip().lower() if isinstance(env, str) else "auto"
+    return mode if mode in ("on", "off") else "auto"
+
+
+def _gzip_request(certdir, path, headers, body) -> "bytes | None":
+    """The gzipped wire form of a /v1/messages body, or None to send it as is.
+
+    A request naming any Content-Encoding, or under 4 KiB, passes through
+    byte for byte. The caller keeps the plaintext for capture, tee, trace and
+    retries, and sets Content-Encoding and Content-Length itself.
+    """
+    if (not body or len(body) < _GZIP_REQ_MIN
+            or path.split("?", 1)[0].rstrip("/") != "/v1/messages"
+            or any(k.lower() == "content-encoding" for k, _ in headers)):
+        return None
+    mode = _gzip_request_mode(certdir)
+    if mode == "off":
+        return None
+    if mode == "auto" and certdir is not None:
+        cache = _read_upstream(certdir, "cache")
+        if cache and cache == _hop_address(_read_upstream(certdir, "proxy")):
+            return None
+    return gzip.compress(body, 6, mtime=0)
 
 
 def ua_entrypoint(ua: str) -> "str | None":
@@ -25690,6 +25741,9 @@ class PinProxy:
                 k.lower() == "transfer-encoding" and "chunked" in v.lower()
                 for k, v in headers
             )
+            gz = _gzip_request(getattr(self, "_certdir", None), path, headers, body)
+            wire = body or b"" if gz is None else gz
+            dechunked = dechunked or gz is not None
             for k, v in headers:
                 kl = k.lower()
                 if kl.startswith("proxy-"):
@@ -25713,10 +25767,12 @@ class PinProxy:
             if nulling and not sent_ae:
                 out.append(b"Accept-Encoding: identity")
             if dechunked:
-                out.append(f"Content-Length: {len(body or b'')}".encode("latin1"))
+                out.append(f"Content-Length: {len(wire)}".encode("latin1"))
+            if gz is not None:
+                out.append(b"Content-Encoding: gzip")
             if not sent_host:
                 out.append(f"Host: {up_host}".encode("latin1"))
-            up.sendall(b"\r\n".join(out) + b"\r\n\r\n" + (body or b""))
+            up.sendall(b"\r\n".join(out) + b"\r\n\r\n" + wire)
             # THE INSTANT THE SERVER OWNS IT. Everything after this and before
             # the status line is the server's; everything before it is ours.
             # Cleared first so a request that takes the retry path cannot be
@@ -26112,9 +26168,13 @@ class PinProxy:
                               "authorization", "x-api-key"}
         # ONE credential: a stored `x-api-key` names the token the request was
         # captured on, which the slot may have moved off since
+        gz = _gzip_request(getattr(self, "_certdir", None), path, headers, body)
+        if gz is not None:
+            body = gz
         lines = [f"POST {path} HTTP/1.1", f"Host: {UPSTREAM_HOST}",
                  f"Authorization: Bearer {token}", "Accept-Encoding: identity",
                  "Connection: close", f"Content-Length: {len(body)}",
+                 *(["Content-Encoding: gzip"] if gz is not None else []),
                  *(f"x-api-key: {token}" for k, _ in headers
                    if k.lower() == "x-api-key"),
                  *(f"{k}: {v}" for k, v in headers

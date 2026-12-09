@@ -8,6 +8,7 @@ original on everything else.
 from __future__ import annotations
 
 import contextlib
+import gzip
 import errno
 import hashlib
 import http.client
@@ -96,6 +97,7 @@ class _FakeUpstream:
         self.auths_seen: list[str] = []
         self.bodies_seen: list[bytes] = []
         self.heads_seen: list[str] = []  # every request head, in order
+        self.raw_bodies_seen: list[bytes] = []  # wire bytes, undecoded
         self._two_credentials = reject_two_credentials
         self.seen_path: str | None = None
         self.seen_body: bytes = b""
@@ -140,6 +142,11 @@ class _FakeUpstream:
                     if not chunk:
                         break
                     rest += chunk
+                # the raw wire bytes stay in raw_bodies_seen; the body readers
+                # see the plaintext, as the origin does after decoding
+                self.raw_bodies_seen.append(bytes(rest))
+                if "content-encoding: gzip" in head.lower():
+                    rest = gzip.decompress(rest)
                 self.seen_body = bytes(rest)
                 self.seen_head = head
                 lines = head.split("\r\n")
@@ -28984,6 +28991,15 @@ class TestSessionAffinityOnMessages:
         assert pp._affinity_last["S"][5] == 0, (
             "a real request did not reset the pings sent since the last one")
 
+    def case_the_kept_body_is_the_plaintext_when_the_wire_copy_is_gzipped(
+            self, monkeypatch, certdir):
+        from cswap_pin import proxy as pp
+        self._wire(monkeypatch, certdir)
+        body = self._body(pad=5000)
+        self._send(certdir, [self._call("S")], body=body)
+        assert "content-encoding: gzip" in self.heads[0].lower(), self.heads
+        assert pp._affinity_last["S"][1] == body.encode(), "capture is plaintext"
+
     def case_only_a_main_thread_1h_request_replaces_the_body(
             self, monkeypatch, certdir):
         """A subagent (CC names it in `x-claude-code-agent-id`, and
@@ -32985,3 +33001,76 @@ class TestAClientIsToldItsCreditBillingOnlyWhereItCannotLatch:
                     b"anthropic-ratelimit-unified-representative-claim: "
                     b"seven_day_overage_included"):
             assert f(lines + [dup]) is False, dup
+
+
+def _gzip_round(certdir, body, extra_headers=None, path="/v1/messages"):
+    """One request through a real proxy; the fake upstream's wire bytes, head."""
+    from cswap_pin.proxy import PinProxy
+
+    upstream = _FakeUpstream(certdir)
+    proxy = PinProxy(certdir=certdir, pin_token_provider=lambda: "PIN-TOKEN",
+                     upstream=("127.0.0.1", upstream.port))
+    proxy.start()
+    try:
+        _request_through_proxy(proxy.port, certdir / "ca.pem", path,
+                               bearer="tok-A", body=body,
+                               extra_headers=extra_headers)
+    finally:
+        proxy.stop()
+        upstream.stop()
+    return upstream.raw_bodies_seen[0], upstream.heads_seen[0].lower()
+
+
+def test_a_big_messages_body_goes_upstream_gzipped(certdir):
+    body = json.dumps({"m": "x" * 5000}).encode()
+    raw, head = _gzip_round(certdir, body)
+    assert "content-encoding: gzip" in head, head
+    assert f"content-length: {len(raw)}" in head, head
+    assert gzip.decompress(raw) == body
+
+
+def test_a_body_that_names_an_encoding_passes_through_byte_for_byte(certdir):
+    body = gzip.compress(json.dumps({"m": "x" * 5000}).encode())
+    raw, head = _gzip_round(certdir, body, {"Content-Encoding": "gzip"})
+    assert raw == body
+    assert head.count("content-encoding") == 1, head
+
+
+def test_a_small_body_is_untouched(certdir):
+    body = json.dumps({"m": "x" * 100}).encode()
+    raw, head = _gzip_round(certdir, body)
+    assert raw == body and "content-encoding" not in head, head
+
+
+def test_another_path_is_untouched(certdir):
+    body = json.dumps({"m": "x" * 5000}).encode()
+    raw, head = _gzip_round(certdir, body, path="/v1/other")
+    assert raw == body and "content-encoding" not in head, head
+
+
+def _record_ccf_hop(monkeypatch):
+    """A CCF hop recorded for the proxy in use, without a chain to dial."""
+    from cswap_pin import proxy as pp
+
+    real = pp._read_upstream
+    monkeypatch.setattr(pp, "_read_upstream", lambda c, k: (
+        "hop:1" if k == "cache" else real(c, k)))
+    monkeypatch.setattr(pp, "_hop_address", lambda v: "hop:1")
+
+
+def test_auto_passes_through_when_a_ccf_hop_is_recorded(certdir, monkeypatch):
+    _record_ccf_hop(monkeypatch)
+    body = json.dumps({"m": "x" * 5000}).encode()
+    raw, head = _gzip_round(certdir, body)
+    assert raw == body and "content-encoding" not in head, head
+
+
+def test_off_is_untouched_and_on_gzips_even_with_a_ccf_hop(certdir, monkeypatch):
+    _record_ccf_hop(monkeypatch)
+    body = json.dumps({"m": "x" * 5000}).encode()
+    monkeypatch.setenv("CSWAP_PIN_GZIP_REQUEST_BODIES", "off")
+    raw, head = _gzip_round(certdir, body)
+    assert raw == body and "content-encoding" not in head, head
+    monkeypatch.setenv("CSWAP_PIN_GZIP_REQUEST_BODIES", "ON")
+    raw, head = _gzip_round(certdir, body)
+    assert gzip.decompress(raw) == body
