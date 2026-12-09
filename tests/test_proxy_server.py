@@ -33083,3 +33083,23 @@ def test_off_is_untouched_and_on_gzips_even_with_a_ccf_hop(certdir, monkeypatch)
     monkeypatch.setenv("CSWAP_PIN_GZIP_REQUEST_BODIES", "ON")
     raw, head = _gzip_round(certdir, body)
     assert gzip.decompress(raw) == body
+
+
+@pytest.mark.parametrize("setting,env,want", [
+    (..., None, "auto"), ("auto", None, "auto"), (True, None, "on"),
+    (False, None, "off"), ("on", None, "on"), ("off", None, "off"),
+    (False, "on", "on"), (True, "off", "off"), (1, None, "auto"),
+    (None, None, "auto"),
+])
+def test_gzip_request_mode_reads_a_json_bool_and_the_env_wins(
+        tmp_path, monkeypatch, setting, env, want):
+    import cswap_pin.proxy as pp
+
+    # settings.json sits beside `pin-proxy/`: one per case, never shared
+    certdir = _make_certdir(_mkdir(tmp_path / "pin-proxy"))
+    pp._GZIP_REQ_CACHE.clear()
+    pin = {} if setting is ... else {"gzipRequestBodies": setting}
+    (certdir.parent / "settings.json").write_text(json.dumps({"pin": pin}))
+    if env is not None:
+        monkeypatch.setenv("CSWAP_PIN_GZIP_REQUEST_BODIES", env)
+    assert pp._gzip_request_mode(certdir) == want
