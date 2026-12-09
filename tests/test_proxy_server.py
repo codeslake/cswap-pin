@@ -29296,8 +29296,8 @@ class TestSessionAffinityOnMessages:
         assert low.count("anthropic-beta: oauth-2025-04-20,x-1") == 1, head
         assert "x-claude-code-session-id: s" in low, head
         assert "accept-encoding: identity" in low and not any(
-            "gzip" in l for l in low), head
-        assert f"content-length: {len(up.seen_body)}" in low, head
+            "gzip" in l for l in low if "content-encoding" not in l), head
+        assert f"content-length: {len(up.raw_bodies_seen[-1])}" in low, head
         assert "connection: close" in low, head
         assert pp._affinity_pings == {"sent": 1, "hit": 1, "refused": {}}, (
             "an idle that is not long enough yet is the normal state, "
