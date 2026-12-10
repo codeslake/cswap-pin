@@ -8014,6 +8014,81 @@ class TestARenameIsRespectedWhereverItWasMade:
         assert titles_to_restore(self._sessions("a-title-somebody-typed"),
                                  self.NAMES) == []
 
+    def _plant_transcript(self, tmp_path, titles, sid="s1", bridge="b1",
+                          reg_sid=None):
+        """A live registry record for `bridge` plus a transcript for `sid`
+        whose custom-title records are `titles` in order (None: no file)."""
+        home = tmp_path / "claude-home"
+        (home / "sessions").mkdir(parents=True, exist_ok=True)
+        (home / "sessions" / f"{os.getpid()}.json").write_text(json.dumps(
+            {"pid": os.getpid(), "sessionId": reg_sid or sid,
+             "bridgeSessionId": bridge, "name": "dotfiles-80",
+             "nameSource": "user"}))
+        if titles is not None:
+            tx = home / "projects" / "p" / f"{sid}.jsonl"
+            tx.parent.mkdir(parents=True, exist_ok=True)
+            tx.write_text("".join(
+                json.dumps({"type": "custom-title", "customTitle": t}) + "\n"
+                for t in titles) + json.dumps({"type": "user"}) + "\n")
+
+    def _ledger_moved(self, tmp_path):
+        d = tmp_path / "data-home" / "claude-swap" / "pin-proxy"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "titles-written.json").write_text(json.dumps({"b1": "dotfiles-80"}))
+
+    def case_a_CLI_auto_title_is_restored_when_the_transcript_ends_on_our_name(
+        self, tmp_path
+    ):
+        """RED: the CLI's own auto-title PUT moved the title off our ledger
+        entry, but no rename ever reached the session (no custom-title)."""
+        from cswap_pin.proxy import titles_to_restore
+
+        self._ledger_moved(tmp_path)
+        self._plant_transcript(tmp_path, ["dotfiles-80"])
+        assert titles_to_restore(self._sessions("Fix the flaky login test"),
+                                 self.NAMES) == [("b1", "dotfiles-80")]
+
+    def case_CONTROL_a_rename_that_reached_the_CLI_stands(self, tmp_path):
+        from cswap_pin.proxy import titles_to_restore
+
+        self._ledger_moved(tmp_path)
+        self._plant_transcript(tmp_path, ["dotfiles-80", "typed-on-phone"])
+        assert titles_to_restore(self._sessions("typed-on-phone"),
+                                 self.NAMES) == []
+
+    def case_CONTROL_no_custom_title_or_no_transcript_still_skips(self, tmp_path):
+        from cswap_pin.proxy import titles_to_restore
+
+        self._ledger_moved(tmp_path)
+        self._plant_transcript(tmp_path, [])
+        assert titles_to_restore(self._sessions("some sentence"),
+                                 self.NAMES) == []
+        self._plant_transcript(tmp_path, None)
+        assert titles_to_restore(self._sessions("some sentence"),
+                                 self.NAMES) == []
+
+    def case_the_bridge_maps_through_the_CURRENT_sessionId_both_spellings(
+        self, tmp_path
+    ):
+        """After a /clear the old transcript still ends on our name but the
+        registry's current one carries a rename: the current one decides."""
+        from cswap_pin.proxy import titles_to_restore
+
+        d = tmp_path / "data-home" / "claude-swap" / "pin-proxy"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "titles-written.json").write_text(
+            json.dumps({"cse_b1": "dotfiles-80"}))
+        sess = [{"id": "cse_b1", "title": "typed"}]
+        names = {"cse_b1": "dotfiles-80"}
+        self._plant_transcript(tmp_path, ["dotfiles-80"], sid="old",
+                               bridge="session_b1", reg_sid="new")
+        self._plant_transcript(tmp_path, ["dotfiles-80", "typed"], sid="new",
+                               bridge="session_b1")
+        assert titles_to_restore(sess, names) == []
+        self._plant_transcript(tmp_path, ["typed", "dotfiles-80"], sid="new",
+                               bridge="session_b1")
+        assert titles_to_restore(sess, names) == [("cse_b1", "dotfiles-80")]
+
     def case_CONTROL_the_two_arg_caller_still_restores(self, tmp_path):
         """Without this the two cases above pass on a default that refuses
         every restore. Nothing planted, so the bridge is unknown to both

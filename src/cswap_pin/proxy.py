@@ -6505,9 +6505,14 @@ def _live_bridge_records() -> list[tuple[str, str | None, str | None]]:
     SORTED, because a resume leaves the old registry record beside the new one
     and the join can make both resolve to one bridge.
     """
+    return [row[:3] for row in _live_bridge_rows()]
+
+
+def _live_bridge_rows() -> list[tuple[str, str | None, str | None, str | None]]:
+    """`_live_bridge_records`' rows plus the registry's CURRENT sessionId."""
     get_claude_config_home = require("paths").get_claude_config_home
 
-    out: list[tuple[str, str | None, str | None]] = []
+    out: list[tuple[str, str | None, str | None, str | None]] = []
     try:
         entries = sorted((get_claude_config_home() / "sessions").glob("*.json"))
     except OSError:
@@ -6543,7 +6548,8 @@ def _live_bridge_records() -> list[tuple[str, str | None, str | None]]:
         name = rec.get("name")
         source = rec.get("nameSource")
         out.append((str(bridge), str(name) if name else None,
-                    str(source) if source else None))
+                    str(source) if source else None,
+                    str(rec["sessionId"]) if rec.get("sessionId") else None))
     return out
 
 
@@ -7906,6 +7912,23 @@ def _last_custom_title(path: Path) -> str | None:
     return None
 
 
+def _transcript_title_is(bridge: str, want: str) -> bool:
+    """True when the session holding ``bridge`` has ``want`` as the newest
+    ``custom-title`` in its transcript.
+
+    A rename from claude.ai or `/rename` reaches the CLI and is appended there;
+    an auto-title never is. So ``want`` being newest means no rename to any
+    other title reached this session. After a /clear the registry's CURRENT
+    sessionId names the transcript. Unknown or unreadable reads False.
+    """
+    home = require("paths").get_claude_config_home()
+    for b, _n, _s, sid in _live_bridge_rows():
+        if sid and _both_spellings(b)[1] == _both_spellings(bridge)[1]:
+            for tx in (home / "projects").glob(f"*/{sid}.jsonl"):
+                return _last_custom_title(tx) == want
+    return False
+
+
 def adopt_renamed_sessions() -> int:
     """Carry a rename the session registry never heard about into its record.
 
@@ -8399,12 +8422,15 @@ def titles_to_restore(
         # a bridge we have never named is the population the feature exists
         # for, and refusing it there would disarm the whole thing.
         #
-        # ponytail: one-shot per bridge. A drift the SERVER caused after our
-        # write reads identically to a person's rename, and reverting a person
-        # is the worse of the two errors. Upgrade path, if the slug ever comes
-        # back on a named bridge: drop its entry when this proxy sees that
-        # bridge's own reconnect go by.
-        if ours is not None and sid in ours and current != (ours[sid] or "").strip():
+        # ponytail: a move off our last write is a person's rename UNLESS the
+        # session's transcript still ends on our name: a rename reaches the CLI
+        # as a custom-title record, the CLI's own auto-title never does. Ceiling:
+        # a browser rename whose mirror never reached the CLI (offline then)
+        # reads as an auto-title and is reverted; and the CLI may re-auto-title
+        # after an archive/re-register, costing one restore PUT each time.
+        if (ours is not None and sid in ours
+                and current != (ours[sid] or "").strip()
+                and not _transcript_title_is(sid, want.strip())):
             continue
         # A NAME NOBODY CHOSE MUST NOT OVERWRITE ONE SOMEBODY TYPED. The ledger
         # above only protects the window between a rename and the next restore:
