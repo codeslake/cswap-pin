@@ -20044,6 +20044,17 @@ class PinProxy:
     #: How often the wait checks `live_bridge_names()` for a rename made since the wait began.
     _RENAME_CHECK_S = 10.0
 
+    #: A 2xx title PUT through the relay (the CLI auto-titling a named session
+    #: on a user message) arms an early sweep this far ahead. The settle lets
+    #: a local /rename's transcript append and registry update land first, so
+    #: the sweep's own predicate sees the new name and does not revert it.
+    _TITLE_PUT_SETTLE_S = 5.0
+
+    #: `time.monotonic()` deadline of the armed early sweep; 0.0 is unarmed.
+    #: Not `_sweep_wake`: that is the join wake, and a set-and-never-cleared
+    #: one spun to the wire (e8a6331).
+    _title_put_due = 0.0
+
     def _title_sweep_loop(self) -> None:
         """Re-check cloud titles on a cadence, because the connect hook cannot.
 
@@ -20092,6 +20103,11 @@ class PinProxy:
                 waited += 0.5
                 if this_process_is_draining():
                     continue
+                # THE CLI'S OWN TITLE PUT, settled: sweep now, not at the
+                # next beat. Every sweep guard below the loop still applies.
+                if self._title_put_due and time.monotonic() >= self._title_put_due:
+                    self._title_put_due = 0.0
+                    break
                 # THE LOGIN CAN MOVE INSIDE THE BEAT. Claude Code watches
                 # ~/.claude.json and tears a bridge off the moment the account
                 # it names stops matching the pointer; this sweep is 300s
@@ -21915,6 +21931,9 @@ class PinProxy:
             parts = status_line.split(b" ")
             code = parts[1].decode("latin1", "replace") if len(parts) > 1 else "?"
             ok = code.startswith("2")
+            if ok:
+                # BEFORE the unchanged-state return below, or it arms once.
+                self._title_put_due = time.monotonic() + self._TITLE_PUT_SETTLE_S
             state = "ok" if ok else code
             if state == getattr(self, "_last_rename", None):
                 return
