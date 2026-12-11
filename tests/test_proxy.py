@@ -3812,6 +3812,7 @@ class TestLiveRemoteControlSessions:
         monkeypatch.setattr(pin_proxy.PinProxy, "_TITLE_SWEEP_S", 600.0)
         monkeypatch.setattr(pin_proxy.PinProxy, "_TITLE_SWEEP_FIRST_S", 0.0)
         monkeypatch.setattr(pin_proxy.PinProxy, "_TITLE_PUT_SETTLE_S", 0.2)
+        monkeypatch.setattr(pin_proxy.PinProxy, "_TITLE_PUT_MIN_GAP_S", 0.0)
         monkeypatch.setattr(pin_proxy, "_login_identity", lambda: None)
         monkeypatch.setattr(pin_proxy, "this_process_is_draining",
                             lambda: draining)
@@ -3829,7 +3830,7 @@ class TestLiveRemoteControlSessions:
             daemon.ticks.clear()
             for _ in range(n_puts):
                 daemon._note_rename("PUT", path, status)
-                time.sleep(wait if n_puts == 1 else 0.9)
+                time.sleep(wait if n_puts == 1 else 1.6)
         finally:
             daemon._stop = True
         return list(daemon.ticks)
@@ -3849,6 +3850,45 @@ class TestLiveRemoteControlSessions:
                               n_puts=2)
         assert got == ["titles", "titles"], got
 
+    def case_a_second_put_inside_the_gap_waits_for_the_gap(self, monkeypatch):
+        """At most one early listing per gap, whatever the PUT rate."""
+        from cswap_pin import proxy as pin_proxy
+        d = self._early_title_daemon(monkeypatch)
+        monkeypatch.setattr(pin_proxy.PinProxy, "_TITLE_PUT_MIN_GAP_S", 4.0)
+        d._start_accept_loop()
+        try:
+            for _ in range(400):
+                if d.ticks:
+                    break
+                time.sleep(0.01)
+            d.ticks.clear()
+            path = "/v1/code/sessions/cse_A"
+            d._note_rename("PUT", path, b"HTTP/1.1 200 OK")
+            for _ in range(400):
+                if d.ticks:
+                    break
+                time.sleep(0.01)
+            assert d.ticks == ["titles"], d.ticks
+            d._note_rename("PUT", path, b"HTTP/1.1 200 OK")
+            time.sleep(1.5)
+            assert d.ticks == ["titles"], (
+                "a second early pass ran inside the gap", d.ticks)
+            for _ in range(800):
+                if len(d.ticks) == 2:
+                    break
+                time.sleep(0.01)
+            assert d.ticks == ["titles", "titles"], d.ticks
+        finally:
+            d._stop = True
+
+    def case_the_early_pass_runs_the_title_sweep_only(self, monkeypatch):
+        d = self._early_title_daemon(monkeypatch)
+        d.sweep_policy_once = lambda: d.ticks.append("policy")
+        d.carry_live_pointers = lambda login: d.ticks.append("pointers")
+        d._freshen_pin_identity = lambda: d.ticks.append("freshen")
+        got = self._run_early(d, b"HTTP/1.1 200 OK", "/v1/code/sessions/cse_A")
+        assert got == ["titles"], got
+
     def case_a_worker_put_does_not_arm_the_early_sweep(self, monkeypatch):
         d = self._early_title_daemon(monkeypatch)
         got = self._run_early(d, b"HTTP/1.1 200 OK",
@@ -3866,20 +3906,6 @@ class TestLiveRemoteControlSessions:
         d = self._early_title_daemon(monkeypatch, draining=True)
         got = self._run_early(d, b"HTTP/1.1 200 OK", "/v1/code/sessions/cse_A")
         assert got == [], got
-
-    def case_the_early_pass_keeps_a_newer_local_rename(self, monkeypatch,
-                                                         tmp_path):
-        """The early pass is the ordinary `sweep_titles_once`: a transcript
-        whose newest custom-title is a NEW name (a `/rename`) is not
-        reverted by it. The predicate lives in `titles_to_restore`; this
-        pins that the early deadline reaches it and no other path."""
-        import inspect
-        from cswap_pin import proxy as pin_proxy
-        src = inspect.getsource(pin_proxy.PinProxy._title_sweep_loop)
-        assert "_title_put_due" in src and "sweep_titles_once" in src
-        assert "_sweep_wake.set" not in src
-        assert "titles_to_restore" in inspect.getsource(
-            pin_proxy.PinProxy._restore_bridge_titles)
 
     def case_a_draining_daemon_runs_no_beat(self, monkeypatch):
         """After a handover the successor owns the config, the pointers and
