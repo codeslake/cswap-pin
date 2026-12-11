@@ -3794,6 +3794,119 @@ class TestLiveRemoteControlSessions:
             "org-policy answer keeps refusing Remote Control machine-wide "
             "with nothing running to correct it")
 
+    def _early_title_daemon(self, monkeypatch, draining=False):
+        """A daemon whose NEXT regular beat is 600 s away, so any sweep seen
+        inside the test came from the early deadline."""
+        import threading
+        from cswap_pin import proxy as pin_proxy
+        daemon = pin_proxy.PinProxy.__new__(pin_proxy.PinProxy)
+        daemon._stop = False
+        daemon._sweep_wake = threading.Event()
+        daemon._trace_tick_stop = threading.Event()
+        daemon._accept_loop = lambda: None
+        daemon.ticks = []
+        daemon.sweep_titles_once = lambda: daemon.ticks.append("titles")
+        daemon.sweep_policy_once = lambda: None
+        daemon.carry_live_pointers = lambda login: None
+        daemon._carry_on_login_change = lambda: None
+        monkeypatch.setattr(pin_proxy.PinProxy, "_TITLE_SWEEP_S", 600.0)
+        monkeypatch.setattr(pin_proxy.PinProxy, "_TITLE_SWEEP_FIRST_S", 0.0)
+        monkeypatch.setattr(pin_proxy.PinProxy, "_TITLE_PUT_SETTLE_S", 0.2)
+        monkeypatch.setattr(pin_proxy.PinProxy, "_TITLE_PUT_MIN_GAP_S", 0.0)
+        monkeypatch.setattr(pin_proxy, "_login_identity", lambda: None)
+        monkeypatch.setattr(pin_proxy, "this_process_is_draining",
+                            lambda: draining)
+        return daemon
+
+    def _run_early(self, daemon, status, path, n_puts=1, wait=1.6):
+        """Let the first (zero-delay) beat pass, PUT, and return the sweeps
+        that ran after it."""
+        daemon._start_accept_loop()
+        try:
+            for _ in range(400):
+                if daemon.ticks:
+                    break
+                time.sleep(0.01)
+            daemon.ticks.clear()
+            for _ in range(n_puts):
+                daemon._note_rename("PUT", path, status)
+                time.sleep(wait if n_puts == 1 else 1.6)
+        finally:
+            daemon._stop = True
+        return list(daemon.ticks)
+
+    def case_a_title_put_sweeps_within_the_settle_not_the_beat(
+            self, monkeypatch):
+        """T3859: the CLI auto-titles a named session with a PUT, and the
+        restore waited for the next 300 s beat."""
+        d = self._early_title_daemon(monkeypatch)
+        got = self._run_early(d, b"HTTP/1.1 200 OK", "/v1/code/sessions/cse_A")
+        assert got == ["titles"], got
+
+    def case_a_second_title_put_arms_again(self, monkeypatch):
+        """The `_last_rename` early return must not swallow the arm."""
+        d = self._early_title_daemon(monkeypatch)
+        got = self._run_early(d, b"HTTP/1.1 200 OK", "/v1/code/sessions/cse_A",
+                              n_puts=2)
+        assert got == ["titles", "titles"], got
+
+    def case_a_second_put_inside_the_gap_waits_for_the_gap(self, monkeypatch):
+        """At most one early listing per gap, whatever the PUT rate."""
+        from cswap_pin import proxy as pin_proxy
+        d = self._early_title_daemon(monkeypatch)
+        monkeypatch.setattr(pin_proxy.PinProxy, "_TITLE_PUT_MIN_GAP_S", 4.0)
+        d._start_accept_loop()
+        try:
+            for _ in range(400):
+                if d.ticks:
+                    break
+                time.sleep(0.01)
+            d.ticks.clear()
+            path = "/v1/code/sessions/cse_A"
+            d._note_rename("PUT", path, b"HTTP/1.1 200 OK")
+            for _ in range(400):
+                if d.ticks:
+                    break
+                time.sleep(0.01)
+            assert d.ticks == ["titles"], d.ticks
+            d._note_rename("PUT", path, b"HTTP/1.1 200 OK")
+            time.sleep(1.5)
+            assert d.ticks == ["titles"], (
+                "a second early pass ran inside the gap", d.ticks)
+            for _ in range(800):
+                if len(d.ticks) == 2:
+                    break
+                time.sleep(0.01)
+            assert d.ticks == ["titles", "titles"], d.ticks
+        finally:
+            d._stop = True
+
+    def case_the_early_pass_runs_the_title_sweep_only(self, monkeypatch):
+        d = self._early_title_daemon(monkeypatch)
+        d.sweep_policy_once = lambda: d.ticks.append("policy")
+        d.carry_live_pointers = lambda login: d.ticks.append("pointers")
+        d._freshen_pin_identity = lambda: d.ticks.append("freshen")
+        got = self._run_early(d, b"HTTP/1.1 200 OK", "/v1/code/sessions/cse_A")
+        assert got == ["titles"], got
+
+    def case_a_worker_put_does_not_arm_the_early_sweep(self, monkeypatch):
+        d = self._early_title_daemon(monkeypatch)
+        got = self._run_early(d, b"HTTP/1.1 200 OK",
+                              "/v1/code/sessions/cse_A/worker")
+        assert got == [], got
+
+    def case_a_refused_title_put_does_not_arm_the_early_sweep(
+            self, monkeypatch):
+        d = self._early_title_daemon(monkeypatch)
+        got = self._run_early(d, b"HTTP/1.1 403 Forbidden",
+                              "/v1/code/sessions/cse_A")
+        assert got == [], got
+
+    def case_a_draining_daemon_does_not_sweep_early(self, monkeypatch):
+        d = self._early_title_daemon(monkeypatch, draining=True)
+        got = self._run_early(d, b"HTTP/1.1 200 OK", "/v1/code/sessions/cse_A")
+        assert got == [], got
+
     def case_a_draining_daemon_runs_no_beat(self, monkeypatch):
         """After a handover the successor owns the config, the pointers and
         the titles; a drainer that kept beating was a second writer on the
