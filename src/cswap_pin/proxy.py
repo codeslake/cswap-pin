@@ -1780,8 +1780,10 @@ def heal(backup_root: Path, identity: dict | None = None,
     when they can have something to do: the live one when the splice wrote or no
     current daemon is serving, the ended one unless a current daemon serves, the
     splice wrote nothing, the config names the pin, and the last completed sweep
-    ran under that login and config home. The rc hook backgrounds this call, so a launch waits
-    on none of it.
+    ran under that login and config home. A call that cannot get the sweep lock
+    (at once with no current daemon, else within its wait) leaves the ended
+    sweep to the holder. The rc hook backgrounds this call, so a launch waits on
+    none of it.
 
     WHO CALLS IT, stated because the previous answer here was wrong and cost 22
     hours. This used to say "callable from anything that already runs
@@ -1992,7 +1994,10 @@ def heal(backup_root: Path, identity: dict | None = None,
         if alive is None or wrote or not _history_carried_as_pin(certdir, want):
             # A splice write never skips: a sweep claimed before it does not
             # cover what was stamped under the drifted login.
-            _carry_history_pointers(certdir, None if wrote else want)
+            # No wait with no daemon: the respawn below is what is late.
+            _carry_history_pointers(
+                certdir, None if wrote else want,
+                0 if alive is None else _HISTORY_LOCK_WAIT_S)
         # AND THE LIVE ONES, in the same act as the splice above. The two ends
         # of CC's comparison are `bridgeOwnerAccountUuid` and this config's
         # `oauthAccount`, read at different times: the pointer is stamped when
@@ -7199,7 +7204,8 @@ def carry_live_pointers(login: "tuple[str, str]") -> int:
 #: splice wrote nothing": a sweep run while the config named account A leaves A
 #: on ended pointers after a daemon has put the pin back.
 _HISTORY_CARRY_NAME = "history-carry.json"
-#: `heal` is backgrounded by the rc hook, so queueing behind a sweep is free.
+#: `heal` is backgrounded by the rc hook, so with a daemon serving, queueing
+#: behind a sweep is free.
 _HISTORY_LOCK_WAIT_S = 60.0
 
 
@@ -7222,7 +7228,11 @@ def _history_carried_as_pin(certdir: Path, pin: "dict | None") -> bool:
 def _carry_history_pointers(certdir: Path, pin: "dict | None" = None,
                             wait: "float | None" = None) -> int:
     """One sweep at a time: two overlapping under different logins leave the
-    wrong one behind. One that cannot wait sweeps anyway and claims nothing.
+    wrong one behind.
+
+    ``wait=None``: cannot wait, so a busy lock sweeps anyway and claims
+    nothing. A number: wait that long, then leave the sweep to the holder, or
+    the unlocked sweep removes the holder's claim.
 
     ``pin``: skip if the sweep this call queued behind claimed under it, or a
     burst of heals sweeps once each."""
@@ -7231,13 +7241,15 @@ def _carry_history_pointers(certdir: Path, pin: "dict | None" = None,
             with _spawn_lock(certdir, ".history-carry.lock", timeout=0):
                 return _sweep_history_pointers(certdir, locked=True)
         except SpawnLockBusy:
-            with _spawn_lock(certdir, ".history-carry.lock",
-                             timeout=_HISTORY_LOCK_WAIT_S if wait is None
-                             else wait):
+            if wait is None:
+                return _sweep_history_pointers(certdir, locked=False)
+            with _spawn_lock(certdir, ".history-carry.lock", timeout=wait):
                 if _history_carried_as_pin(certdir, pin):
                     return 0
                 return _sweep_history_pointers(certdir, locked=True)
-    except (SpawnLockBusy, OSError):  # the sweep itself never raises
+    except SpawnLockBusy:
+        return 0
+    except OSError:  # no lock can exist, so nobody else would ever sweep
         return _sweep_history_pointers(certdir, locked=False)
 
 
@@ -7291,7 +7303,8 @@ def _sweep_history_pointers(certdir: Path, locked: bool) -> int:
         token = {"sweeping": os.urandom(8).hex()}
         if not write_carry_file(certdir, _HISTORY_CARRY_NAME,
                                 token if locked else None):
-            (certdir / _HISTORY_CARRY_NAME).unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                (certdir / _HISTORY_CARRY_NAME).unlink(missing_ok=True)
         failed = False
         for sid, job in _carry_candidates():
             # BOTH STORES, NOT WHICHEVER ONE ANSWERED FIRST. Writing both costs
@@ -11233,7 +11246,7 @@ def ensure_proxy(switcher) -> tuple[int, Path] | None:
     # The second of the sweep's two hooks; `heal` carries the other, and the
     # README's table says which sessions each one reaches. This one is
     # synchronous before `execvpe`, so it never queues on the history lock.
-    _carry_history_pointers(certdir, wait=0)
+    _carry_history_pointers(certdir)
 
     # Re-stamp the egress proxy on EVERY launch, before any reuse decision.
     # This is what makes the daemon follow the environment instead of the
