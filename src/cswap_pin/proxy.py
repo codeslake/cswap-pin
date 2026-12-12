@@ -1995,9 +1995,8 @@ def heal(backup_root: Path, identity: dict | None = None,
             # A splice write never skips: a sweep claimed before it does not
             # cover what was stamped under the drifted login.
             # No wait with no daemon: the respawn below is what is late.
-            _carry_history_pointers(
-                certdir, None if wrote else want,
-                0 if alive is None else _HISTORY_LOCK_WAIT_S)
+            wait = 0 if alive is None else _HISTORY_LOCK_WAIT_S
+            _carry_history_pointers(certdir, None if wrote else want, wait)
         # AND THE LIVE ONES, in the same act as the splice above. The two ends
         # of CC's comparison are `bridgeOwnerAccountUuid` and this config's
         # `oauthAccount`, read at different times: the pointer is stamped when
