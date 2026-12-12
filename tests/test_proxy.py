@@ -677,6 +677,132 @@ class TestHistoryCarriesAcrossASwitch:
             monkeypatch.setattr(Path, name, counted)
         return pp.carry_live_pointers, scans
 
+    # --- `--ensure` on a healthy pin: no sessions/ or projects/ scan ----------
+
+    PIN = {"emailAddress": "a@example.com", "accountUuid": "uuid-pin",
+           "organizationUuid": "org-1"}
+
+    def _healthy_pin(self, tmp_path, monkeypatch):
+        """A pinned, wired, serving machine with one live and one ended session.
+        Returns ``(heal, scans, home, root, cfg, alive)``: `heal` runs as a
+        one-shot process (empty transcript cache), `scans` names each listing
+        or record read of ``sessions/`` and ``projects/``, `alive` is mutable."""
+        import cswap_pin.proxy as pp
+
+        real_login = pp._login_identity
+        home = self._fleet(tmp_path, monkeypatch, alive=(111,))
+        monkeypatch.setattr(pp, "_login_identity", real_login)
+        root = tmp_path / "backup"
+        (root / "pin-proxy").mkdir(parents=True)
+        pp.save_pin(root, "a@example.com", "org-1")
+        (root / "sequence.json").write_text(json.dumps(
+            {"accounts": {"1": {"email": "a@example.com"}}}))
+        cfg = tmp_path / ".claude.json"
+        cfg.write_text(json.dumps({"oauthAccount": self.PIN}))
+        monkeypatch.setattr("claude_swap.paths.get_global_config_path", lambda: cfg)
+        alive = [4100]
+        monkeypatch.setattr(pp, "_read_alive_port", lambda *a, **k: alive[0])
+        monkeypatch.setattr(pp, "_spawn_daemon", lambda *a, **k: 4100)
+        self._session(home, "live", pid=111)
+        self._session(home, "dead", pid=999)
+
+        watched = (home / "sessions", home / "projects")
+        scans: list[str] = []
+        for name in ("glob", "iterdir"):
+            def counted(self, *a, _real=getattr(Path, name), **k):
+                if self in watched:
+                    scans.append(self.name)
+                return _real(self, *a, **k)
+            monkeypatch.setattr(Path, name, counted)
+        real_read = pp._read_json
+
+        def read(path):
+            if Path(path).parent == home / "sessions":
+                scans.append("record")
+            return real_read(path)
+        monkeypatch.setattr(pp, "_read_json", read)
+
+        def heal():
+            monkeypatch.setattr(pp, "_transcript_seen", {})
+            del scans[:]
+            return pp.heal(root, identity=dict(self.PIN))
+        return heal, scans, home, root, cfg, alive
+
+    def _marker(self, root):
+        path = root / "pin-proxy" / "history-carry.json"
+        return json.loads(path.read_text())["login"] if path.exists() else None
+
+    def case_a_healthy_ensure_scans_no_sessions_or_projects(
+            self, tmp_path, monkeypatch):
+        """179 cold transcript globs over 22,890 project dirs and ~100k session
+        records, 40 s, on every `--ensure` that had nothing to carry."""
+        heal, scans, _home, root, _cfg, _alive = self._healthy_pin(
+            tmp_path, monkeypatch)
+        heal()
+        assert self._marker(root) == ["uuid-pin", "org-1"]
+
+        assert heal() is False
+        assert scans == [], f"a healthy pin still scanned: {scans}"
+        marker = root / "pin-proxy" / "history-carry.json"
+        assert marker.stat().st_mode & 0o777 == 0o600
+
+    def case_CONTROL_a_drifted_login_is_spliced_and_both_sweeps_run(
+            self, tmp_path, monkeypatch):
+        heal, scans, _home, _root, cfg, _alive = self._healthy_pin(
+            tmp_path, monkeypatch)
+        heal()
+        cfg.write_text(json.dumps({
+            **json.loads(cfg.read_text()),
+            "oauthAccount": {"emailAddress": "b@else.com",
+                             "accountUuid": "uuid-b"}}))
+        heal()
+        assert "projects" in scans and "record" in scans, scans
+
+    def case_CONTROL_a_dead_daemon_runs_both_sweeps(self, tmp_path, monkeypatch):
+        import cswap_pin.proxy as pp
+
+        heal, _scans, _home, _root, _cfg, alive = self._healthy_pin(
+            tmp_path, monkeypatch)
+        heal()
+        ran = []
+        for name in ("_carry_history_pointers", "carry_live_pointers"):
+            monkeypatch.setattr(pp, name, lambda *a, _n=name: ran.append(_n))
+        alive[0] = None
+        heal()
+        assert ran == ["_carry_history_pointers", "carry_live_pointers"]
+
+    def case_a_sweep_recorded_under_another_login_runs_again(
+            self, tmp_path, monkeypatch):
+        """A heal that stamped ended sessions to account A, then a daemon
+        re-splice to the pin: the next heal sees no write, but A's stamps are
+        still there."""
+        heal, _scans, home, root, _cfg, _alive = self._healthy_pin(
+            tmp_path, monkeypatch)
+        heal()
+        (root / "pin-proxy" / "history-carry.json").write_text(
+            json.dumps({"login": ["uuid-a", "org-a"]}))
+        ended = self._job(home, "j1", "gone", owner="uuid-a")
+
+        heal()
+        assert json.loads(ended.read_text())["bridgeOwnerAccountUuid"] == "uuid-pin"
+        assert self._marker(root) == ["uuid-pin", "org-1"]
+
+    def case_a_sweep_that_stopped_early_leaves_no_marker(
+            self, tmp_path, monkeypatch):
+        import cswap_pin.proxy as pp
+
+        heal, _scans, _home, root, _cfg, alive = self._healthy_pin(
+            tmp_path, monkeypatch)
+        heal()
+        assert self._marker(root), "CONTROL: a first run writes the marker"
+
+        def boom():
+            raise ValueError("listing failed")
+        monkeypatch.setattr(pp, "_carry_candidates", boom)
+        alive[0] = None
+        heal()
+        assert self._marker(root) is None
+
     def case_a_second_carry_scans_no_project_dir_for_a_session_it_has_seen(
             self, tmp_path, monkeypatch):
         """EVERY CREATE RAN THIS FOR EVERY LIVE SESSION. Measured on a host
