@@ -841,7 +841,6 @@ class TestHistoryCarriesAcrossASwitch:
         home = self._fleet(tmp_path, monkeypatch)
         ended = self._job(home, "j1", "gone", owner="uuid-a")
         marker = home / "history-carry.json"
-        monkeypatch.setattr(pp, "_HISTORY_LOCK_WAIT_S", 0.0, raising=False)
         real = pp._carry_candidates
 
         def the_holder_claims_meanwhile():
@@ -862,7 +861,6 @@ class TestHistoryCarriesAcrossASwitch:
 
         home = self._fleet(tmp_path, monkeypatch)
         self._job(home, "j1", "gone", owner="uuid-a")
-        monkeypatch.setattr(pp, "_HISTORY_LOCK_WAIT_S", 0.0, raising=False)
         real = pp._carry_candidates
         overlapped = []
 
@@ -945,6 +943,75 @@ class TestHistoryCarriesAcrossASwitch:
         assert sweeps == [True], sweeps
         assert self._marker(root) == ["uuid-pin", "org-1"]
 
+    def case_a_burst_after_a_failed_claim_yields_one_sweep(
+            self, tmp_path, monkeypatch):
+        """A waiter that timed out used to sweep unlocked, deleting the
+        holder's token, so under steady launches no sweep ever claimed."""
+        import cswap_pin.proxy as pp
+
+        home = self._fleet(tmp_path, monkeypatch)
+        self._job(home, "j1", "gone", owner="uuid-a")
+        holding, release = threading.Event(), threading.Event()
+        sweeps, real_sweep = [], pp._sweep_history_pointers
+
+        def sweep(certdir, locked):
+            sweeps.append(locked)
+            if len(sweeps) == 1:
+                holding.set()
+                release.wait(5)
+            return real_sweep(certdir, locked)
+        monkeypatch.setattr(pp, "_sweep_history_pointers", sweep)
+        holder = threading.Thread(target=pp._carry_history_pointers, args=(home,))
+        holder.start()
+        assert holding.wait(5)
+        for _ in range(3):
+            pp._carry_history_pointers(home, None, 0.0)
+        release.set()
+        holder.join(20)
+        assert sweeps == [True], sweeps
+        assert self._claimed(home / "history-carry.json")
+
+    def case_a_heal_with_no_daemon_does_not_wait_for_the_history_lock(
+            self, tmp_path, monkeypatch):
+        """The wait sits before the respawn, inside a deploy's time limit."""
+        import cswap_pin.proxy as pp
+
+        heal, _scans, _home, root, _cfg, alive = self._healthy_pin(
+            tmp_path, monkeypatch)
+        alive[0] = None
+        spawned, waits, real_lock = [], [], pp._spawn_lock
+        monkeypatch.setattr(pp, "_spawn_daemon",
+                            lambda *a, **k: spawned.append(1) or 4100)
+
+        def lock(certdir, name=".spawn.lock", timeout=None):
+            if name == ".history-carry.lock":
+                waits.append(timeout)
+                timeout = 0
+            return real_lock(certdir, name, timeout)
+        monkeypatch.setattr(pp, "_spawn_lock", lock)
+        with real_lock(root / "pin-proxy", ".history-carry.lock"):
+            heal()
+        assert waits and set(waits) == {0}, waits
+        assert spawned
+
+    def case_a_token_that_cannot_be_written_or_removed_does_not_stop_the_sweep(
+            self, tmp_path, monkeypatch):
+        import cswap_pin.proxy as pp
+
+        home = self._fleet(tmp_path, monkeypatch)
+        ended = self._job(home, "j1", "gone", owner="uuid-a")
+        monkeypatch.setattr(pp, "write_carry_file", lambda *a, **k: False)
+        real_unlink = Path.unlink
+
+        def unlink(self, *a, **k):
+            if self.name == "history-carry.json":
+                raise OSError("read-only")
+            return real_unlink(self, *a, **k)
+        monkeypatch.setattr(Path, "unlink", unlink)
+        assert pp._carry_history_pointers(home) == 1
+        assert (json.loads(ended.read_text())["bridgeOwnerAccountUuid"]
+                == self.LOGIN[0])
+
     def case_an_unlocked_sweep_that_raises_leaves_no_marker(
             self, tmp_path, monkeypatch):
         """Or a locked sweep claims over the other login's stamps."""
@@ -953,7 +1020,6 @@ class TestHistoryCarriesAcrossASwitch:
         home = self._fleet(tmp_path, monkeypatch)
         self._job(home, "j1", "gone", owner="uuid-a")
         marker = home / "history-carry.json"
-        monkeypatch.setattr(pp, "_HISTORY_LOCK_WAIT_S", 0.0)
         real = pp._carry_candidates
 
         def stamp_then_raise():

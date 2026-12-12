@@ -21433,7 +21433,8 @@ class TestAHandoverMidDrainDropsTheClock:
         clock, pump, out, _ = self._drain_for_a_successor(
             tmp_path, monkeypatch, holder=lambda t: False)
         assert pump.polls == 0 and pump.released == 1, (pump.polls, out)
-        assert pp._SPAWN_WAIT_S <= clock < pp._SPAWN_WAIT_S + 1.0, clock
+        # Real time counts toward the drain's deadline, so the fake clock may trail.
+        assert pp._SPAWN_WAIT_S - 1.0 <= clock < pp._SPAWN_WAIT_S + 1.0, clock
 
     def test_CONTROL_a_port_that_answers_without_a_holder_is_no_successor(
             self, tmp_path, monkeypatch):
@@ -21448,7 +21449,8 @@ class TestAHandoverMidDrainDropsTheClock:
             tmp_path, monkeypatch, holder=lambda t: False,
             port=lambda t: True)
         assert pump.polls == 0 and pump.released == 1, (pump.polls, out)
-        assert pp._SPAWN_WAIT_S <= clock < pp._SPAWN_WAIT_S + 1.0, clock
+        # Real time counts toward the drain's deadline, so the fake clock may trail.
+        assert pp._SPAWN_WAIT_S - 1.0 <= clock < pp._SPAWN_WAIT_S + 1.0, clock
 
     def test_CONTROL_a_holder_that_dies_releases_the_tunnels(
             self, tmp_path, monkeypatch):
