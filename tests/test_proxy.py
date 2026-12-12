@@ -730,7 +730,8 @@ class TestHistoryCarriesAcrossASwitch:
 
     def _marker(self, root):
         path = root / "pin-proxy" / "history-carry.json"
-        return json.loads(path.read_text())["login"] if path.exists() else None
+        return (json.loads(path.read_text()).get("login")
+                if path.exists() else None)
 
     def case_a_healthy_ensure_scans_no_sessions_or_projects(
             self, tmp_path, monkeypatch):
@@ -796,7 +797,7 @@ class TestHistoryCarriesAcrossASwitch:
             tmp_path, monkeypatch)
         heal()
         (root / "pin-proxy" / "history-carry.json").write_text(
-            json.dumps({"login": ["uuid-a", "org-a"]}))
+            json.dumps({"login": ["uuid-a", "org-a"], "home": str(home)}))
         ended = self._job(home, "j1", "gone", owner="uuid-a")
 
         heal()
@@ -818,6 +819,90 @@ class TestHistoryCarriesAcrossASwitch:
         alive[0] = None
         heal()
         assert self._marker(root) is None
+
+    def case_a_sweep_recorded_under_another_config_home_runs_again(
+            self, tmp_path, monkeypatch):
+        """A pin sweep under `CLAUDE_CONFIG_DIR=X` walked X, not this profile."""
+        heal, scans, _home, root, _cfg, _alive = self._healthy_pin(
+            tmp_path, monkeypatch)
+        heal()
+        (root / "pin-proxy" / "history-carry.json").write_text(json.dumps(
+            {"login": ["uuid-pin", "org-1"], "home": "/elsewhere"}))
+        heal()
+        assert "projects" in scans, scans
+
+    def case_a_sweep_that_cannot_take_the_lock_leaves_no_marker(
+            self, tmp_path, monkeypatch):
+        """The holder is still stamping, so nothing this sweep wrote is known
+        to be what the records say. A claim the holder writes meanwhile is
+        withdrawn too."""
+        import cswap_pin.proxy as pp
+
+        home = self._fleet(tmp_path, monkeypatch)
+        ended = self._job(home, "j1", "gone", owner="uuid-a")
+        marker = home / "history-carry.json"
+        monkeypatch.setattr(pp, "_HISTORY_LOCK_WAIT_S", 0.0, raising=False)
+        real = pp._carry_candidates
+
+        def the_holder_claims_meanwhile():
+            marker.write_text(json.dumps({"login": list(self.LOGIN)}))
+            return real()
+        monkeypatch.setattr(pp, "_carry_candidates", the_holder_claims_meanwhile)
+        with pp._spawn_lock(home, ".history-carry.lock"):
+            assert pp._carry_history_pointers(home) == 1
+        assert (json.loads(ended.read_text())["bridgeOwnerAccountUuid"]
+                == self.LOGIN[0])
+        assert not marker.exists()
+
+    def case_a_sweep_overlapped_by_an_unlocked_one_claims_nothing(
+            self, tmp_path, monkeypatch):
+        """The overlapping sweep may run under another login and stamp records
+        this one has already passed."""
+        import cswap_pin.proxy as pp
+
+        home = self._fleet(tmp_path, monkeypatch)
+        self._job(home, "j1", "gone", owner="uuid-a")
+        monkeypatch.setattr(pp, "_HISTORY_LOCK_WAIT_S", 0.0, raising=False)
+        real = pp._carry_candidates
+        overlapped = []
+
+        def overlap():
+            if not overlapped:
+                overlapped.append(True)
+                pp._carry_history_pointers(home)
+            return real()
+        monkeypatch.setattr(pp, "_carry_candidates", overlap)
+        pp._carry_history_pointers(home)
+        assert overlapped and not self._claimed(home / "history-carry.json")
+
+    def case_a_failed_record_write_leaves_no_marker(
+            self, tmp_path, monkeypatch):
+        """Or the next `--ensure` skips the record that was never stamped."""
+        import cswap_pin.proxy as pp
+
+        home = self._fleet(tmp_path, monkeypatch)
+        marker = home / "history-carry.json"
+        ended = self._job(home, "j1", "gone", owner="uuid-a")
+        ended.parent.chmod(0o500)
+        try:
+            pp._carry_history_pointers(home)
+        finally:
+            ended.parent.chmod(0o700)
+        assert not self._claimed(marker), "job record"
+
+        path = self._session(home, "dead", pid=999)
+        path.chmod(0o400)
+        try:
+            pp._carry_history_pointers(home)
+        finally:
+            path.chmod(0o600)
+        assert not self._claimed(marker), "transcript"
+
+        pp._carry_history_pointers(home)
+        assert self._claimed(marker), "CONTROL: a clean sweep claims"
+
+    def _claimed(self, marker):
+        return marker.exists() and "login" in json.loads(marker.read_text())
 
     def case_a_second_carry_scans_no_project_dir_for_a_session_it_has_seen(
             self, tmp_path, monkeypatch):
