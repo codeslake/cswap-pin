@@ -904,6 +904,117 @@ class TestHistoryCarriesAcrossASwitch:
     def _claimed(self, marker):
         return marker.exists() and "login" in json.loads(marker.read_text())
 
+    def case_a_burst_of_heals_behind_one_sweep_sweeps_once(
+            self, tmp_path, monkeypatch):
+        """Each used to give up after 5 s, sweep unlocked and delete the claim,
+        so while heals kept arriving no sweep ever claimed."""
+        import cswap_pin.proxy as pp
+
+        heal, _scans, _home, root, _cfg, _alive = self._healthy_pin(
+            tmp_path, monkeypatch)
+        heal()
+        (root / "pin-proxy" / "history-carry.json").unlink()
+        holding, queued, release = (threading.Event() for _ in range(3))
+        sweeps, asked = [], []
+        real_sweep, real_lock = pp._sweep_history_pointers, pp._spawn_lock
+
+        def sweep(certdir, locked):
+            sweeps.append(locked)
+            holding.set()
+            release.wait(5)
+            return real_sweep(certdir, locked)
+
+        def lock(certdir, name=".spawn.lock", timeout=None):
+            if name == ".history-carry.lock" and timeout:
+                asked.append(timeout)
+                if len(asked) == 3:
+                    queued.set()
+            return real_lock(certdir, name, timeout)
+        monkeypatch.setattr(pp, "_sweep_history_pointers", sweep)
+        monkeypatch.setattr(pp, "_spawn_lock", lock)
+        run = lambda: pp.heal(root, identity=dict(self.PIN))  # noqa: E731
+        threads = [threading.Thread(target=run) for _ in range(4)]
+        threads[0].start()
+        assert holding.wait(5)
+        for t in threads[1:]:
+            t.start()
+        queued.wait(2)
+        release.set()
+        for t in threads:
+            t.join(20)
+        assert sweeps == [True], sweeps
+        assert self._marker(root) == ["uuid-pin", "org-1"]
+
+    def case_an_unlocked_sweep_that_raises_leaves_no_marker(
+            self, tmp_path, monkeypatch):
+        """Or a locked sweep claims over the other login's stamps."""
+        import cswap_pin.proxy as pp
+
+        home = self._fleet(tmp_path, monkeypatch)
+        self._job(home, "j1", "gone", owner="uuid-a")
+        marker = home / "history-carry.json"
+        monkeypatch.setattr(pp, "_HISTORY_LOCK_WAIT_S", 0.0)
+        real = pp._carry_candidates
+
+        def stamp_then_raise():
+            marker.write_text(json.dumps({"login": list(self.LOGIN)}))
+            yield from real()
+            raise ValueError("listing failed")
+        monkeypatch.setattr(pp, "_carry_candidates", stamp_then_raise)
+        with pp._spawn_lock(home, ".history-carry.lock"):
+            assert pp._carry_history_pointers(home) == 1
+        assert not marker.exists()
+
+    def case_a_failed_token_write_leaves_no_older_claim(
+            self, tmp_path, monkeypatch):
+        import cswap_pin.proxy as pp
+
+        home = self._fleet(tmp_path, monkeypatch)
+        marker = home / "history-carry.json"
+        marker.write_text(json.dumps({"login": ["uuid-a", "org-a"]}))
+        real = pp.write_carry_file
+
+        def full_disk(certdir, name, rec, **k):
+            if rec and "sweeping" in rec:
+                return False
+            return real(certdir, name, rec, **k)
+        monkeypatch.setattr(pp, "write_carry_file", full_disk)
+        pp._carry_history_pointers(home)
+        assert not marker.exists()
+
+    def case_ensure_proxy_does_not_wait_on_a_held_history_lock(
+            self, tmp_path, monkeypatch):
+        """It runs before `execvpe` and gains nothing from waiting."""
+        import cswap_pin.proxy as pp
+
+        home = self._fleet(tmp_path, monkeypatch)
+        monkeypatch.setattr(pp, "load_pin", lambda _bd: ("a@b.c", "org-1"))
+        waits, real_lock = [], pp._spawn_lock
+
+        def lock(certdir, name=".spawn.lock", timeout=None):
+            if name == ".history-carry.lock":
+                waits.append(timeout)
+            return real_lock(certdir, name, 0)
+        monkeypatch.setattr(pp, "_spawn_lock", lock)
+
+        class Stop(Exception):
+            pass
+
+        def stop(**_k):
+            raise Stop
+        monkeypatch.setattr(pp, "_ambient_chain", stop)
+
+        class Switcher:
+            backup_dir = home
+
+            def resolve_account(self, email):
+                return "1", email, None
+
+        with real_lock(home / "pin-proxy", ".history-carry.lock"):
+            with pytest.raises(Stop):
+                pp.ensure_proxy(Switcher())
+        assert waits and set(waits) == {0}, waits
+
     def case_a_second_carry_scans_no_project_dir_for_a_session_it_has_seen(
             self, tmp_path, monkeypatch):
         """EVERY CREATE RAN THIS FOR EVERY LIVE SESSION. Measured on a host
@@ -33796,7 +33907,7 @@ class TestAHandoverIsNotAFailure:
                 return "1", email, None
 
         monkeypatch.setattr(pin_proxy, "load_pin", lambda _bd: ("a@b.c", ""))
-        monkeypatch.setattr(pin_proxy, "_carry_history_pointers", lambda _cd: None)
+        monkeypatch.setattr(pin_proxy, "_carry_history_pointers", lambda *_a, **_k: None)
         monkeypatch.setattr(pin_proxy, "_ambient_chain",
                             lambda certdir=None: (None, None))
         monkeypatch.setattr(pin_proxy, "_probe_next_hop", lambda *_a, **_k: None)

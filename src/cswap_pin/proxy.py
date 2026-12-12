@@ -1988,9 +1988,11 @@ def heal(backup_root: Path, identity: dict | None = None,
     # BOTH SWEEPS ARE SKIPPED ON A HEALTHY PIN (see the docstring): this
     # process starts with an empty transcript cache, so each one is a full scan.
     if account_num:
-        if (alive is None or wrote or not _history_carried_as_pin(
-                certdir, identity or remembered_pin_identity(certdir))):
-            _carry_history_pointers(certdir)
+        want = identity or remembered_pin_identity(certdir)
+        if alive is None or wrote or not _history_carried_as_pin(certdir, want):
+            # A splice write never skips: a sweep claimed before it does not
+            # cover what was stamped under the drifted login.
+            _carry_history_pointers(certdir, None if wrote else want)
         # AND THE LIVE ONES, in the same act as the splice above. The two ends
         # of CC's comparison are `bridgeOwnerAccountUuid` and this config's
         # `oauthAccount`, read at different times: the pointer is stamped when
@@ -7197,7 +7199,8 @@ def carry_live_pointers(login: "tuple[str, str]") -> int:
 #: splice wrote nothing": a sweep run while the config named account A leaves A
 #: on ended pointers after a daemon has put the pin back.
 _HISTORY_CARRY_NAME = "history-carry.json"
-_HISTORY_LOCK_WAIT_S = 5.0
+#: `heal` is backgrounded by the rc hook, so queueing behind a sweep is free.
+_HISTORY_LOCK_WAIT_S = 60.0
 
 
 def _history_carried_as_pin(certdir: Path, pin: "dict | None") -> bool:
@@ -7216,13 +7219,24 @@ def _history_carried_as_pin(certdir: Path, pin: "dict | None") -> bool:
         return False
 
 
-def _carry_history_pointers(certdir: Path) -> int:
+def _carry_history_pointers(certdir: Path, pin: "dict | None" = None,
+                            wait: "float | None" = None) -> int:
     """One sweep at a time: two overlapping under different logins leave the
-    wrong one behind. One that cannot wait sweeps anyway and claims nothing."""
+    wrong one behind. One that cannot wait sweeps anyway and claims nothing.
+
+    ``pin``: skip if the sweep this call queued behind claimed under it, or a
+    burst of heals sweeps once each."""
     try:
-        with _spawn_lock(certdir, ".history-carry.lock",
-                         timeout=_HISTORY_LOCK_WAIT_S):
-            return _sweep_history_pointers(certdir, locked=True)
+        try:
+            with _spawn_lock(certdir, ".history-carry.lock", timeout=0):
+                return _sweep_history_pointers(certdir, locked=True)
+        except SpawnLockBusy:
+            with _spawn_lock(certdir, ".history-carry.lock",
+                             timeout=_HISTORY_LOCK_WAIT_S if wait is None
+                             else wait):
+                if _history_carried_as_pin(certdir, pin):
+                    return 0
+                return _sweep_history_pointers(certdir, locked=True)
     except (SpawnLockBusy, OSError):  # the sweep itself never raises
         return _sweep_history_pointers(certdir, locked=False)
 
@@ -7275,7 +7289,9 @@ def _sweep_history_pointers(certdir: Path, locked: bool) -> int:
         # removed this token meanwhile. The token replaces an older claim, so a
         # sweep that stops half way leaves none.
         token = {"sweeping": os.urandom(8).hex()}
-        write_carry_file(certdir, _HISTORY_CARRY_NAME, token if locked else None)
+        if not write_carry_file(certdir, _HISTORY_CARRY_NAME,
+                                token if locked else None):
+            (certdir / _HISTORY_CARRY_NAME).unlink(missing_ok=True)
         failed = False
         for sid, job in _carry_candidates():
             # BOTH STORES, NOT WHICHEVER ONE ANSWERED FIRST. Writing both costs
@@ -7309,10 +7325,8 @@ def _sweep_history_pointers(certdir: Path, locked: bool) -> int:
             carried.append(sid[:8])
         # ponytail: read-then-write, so an unlocked sweep ending between the two
         # is missed. Closing it needs a second lock.
-        if not locked:
-            write_carry_file(certdir, _HISTORY_CARRY_NAME, None)
-        elif (not failed
-              and _read_json(certdir / _HISTORY_CARRY_NAME) == token):
+        if (locked and not failed
+                and _read_json(certdir / _HISTORY_CARRY_NAME) == token):
             write_carry_file(certdir, _HISTORY_CARRY_NAME, {
                 "login": list(login),
                 "home": str(require("paths").get_claude_config_home())},
@@ -7320,6 +7334,9 @@ def _sweep_history_pointers(certdir: Path, locked: bool) -> int:
     except Exception:  # noqa: BLE001 — see the docstring: a raise unpins the box
         _log_carry(certdir, "the bridge-pointer carry stopped early after "
                             f"{len(carried)} record(s)")
+    finally:
+        if not locked:
+            write_carry_file(certdir, _HISTORY_CARRY_NAME, None)
     if carried:
         # WRITING INTO CLAUDE CODE'S OWN FILES LEAVES NO OTHER TRACE. The
         # appended line is deliberately shaped like one CC writes, so without
@@ -11215,8 +11232,8 @@ def ensure_proxy(switcher) -> tuple[int, Path] | None:
 
     # The second of the sweep's two hooks; `heal` carries the other, and the
     # README's table says which sessions each one reaches. This one is
-    # synchronous before `execvpe`, so a `cswap run` launch never races it.
-    _carry_history_pointers(certdir)
+    # synchronous before `execvpe`, so it never queues on the history lock.
+    _carry_history_pointers(certdir, wait=0)
 
     # Re-stamp the egress proxy on EVERY launch, before any reuse decision.
     # This is what makes the daemon follow the environment instead of the
