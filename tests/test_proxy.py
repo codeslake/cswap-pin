@@ -758,6 +758,22 @@ class TestHistoryCarriesAcrossASwitch:
         heal()
         assert "projects" in scans and "record" in scans, scans
 
+    def case_a_splice_write_runs_the_history_sweep_despite_a_matching_marker(
+            self, tmp_path, monkeypatch):
+        import cswap_pin.proxy as pp
+
+        heal, _scans, _home, root, cfg, _alive = self._healthy_pin(
+            tmp_path, monkeypatch)
+        heal()
+        assert self._marker(root) == ["uuid-pin", "org-1"]
+        ran = []
+        for name in ("_carry_history_pointers", "carry_live_pointers"):
+            monkeypatch.setattr(pp, name, lambda *a, _n=name: ran.append(_n))
+        cfg.write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "b@else.com", "accountUuid": "uuid-b"}}))
+        heal()
+        assert ran == ["_carry_history_pointers", "carry_live_pointers"]
+
     def case_CONTROL_a_dead_daemon_runs_both_sweeps(self, tmp_path, monkeypatch):
         import cswap_pin.proxy as pp
 
