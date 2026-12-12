@@ -677,6 +677,344 @@ class TestHistoryCarriesAcrossASwitch:
             monkeypatch.setattr(Path, name, counted)
         return pp.carry_live_pointers, scans
 
+    # --- `--ensure` on a healthy pin: no sessions/ or projects/ scan ----------
+
+    PIN = {"emailAddress": "a@example.com", "accountUuid": "uuid-pin",
+           "organizationUuid": "org-1"}
+
+    def _healthy_pin(self, tmp_path, monkeypatch):
+        """A pinned, wired, serving machine with one live and one ended session.
+        Returns ``(heal, scans, home, root, cfg, alive)``: `heal` runs as a
+        one-shot process (empty transcript cache), `scans` names each listing
+        or record read of ``sessions/`` and ``projects/``, `alive` is mutable."""
+        import cswap_pin.proxy as pp
+
+        real_login = pp._login_identity
+        home = self._fleet(tmp_path, monkeypatch, alive=(111,))
+        monkeypatch.setattr(pp, "_login_identity", real_login)
+        root = tmp_path / "backup"
+        (root / "pin-proxy").mkdir(parents=True)
+        pp.save_pin(root, "a@example.com", "org-1")
+        (root / "sequence.json").write_text(json.dumps(
+            {"accounts": {"1": {"email": "a@example.com"}}}))
+        cfg = tmp_path / ".claude.json"
+        cfg.write_text(json.dumps({"oauthAccount": self.PIN}))
+        monkeypatch.setattr("claude_swap.paths.get_global_config_path", lambda: cfg)
+        alive = [4100]
+        monkeypatch.setattr(pp, "_read_alive_port", lambda *a, **k: alive[0])
+        monkeypatch.setattr(pp, "_spawn_daemon", lambda *a, **k: 4100)
+        self._session(home, "live", pid=111)
+        self._session(home, "dead", pid=999)
+
+        watched = (home / "sessions", home / "projects")
+        scans: list[str] = []
+        for name in ("glob", "iterdir"):
+            def counted(self, *a, _real=getattr(Path, name), **k):
+                if self in watched:
+                    scans.append(self.name)
+                return _real(self, *a, **k)
+            monkeypatch.setattr(Path, name, counted)
+        real_read = pp._read_json
+
+        def read(path):
+            if Path(path).parent == home / "sessions":
+                scans.append("record")
+            return real_read(path)
+        monkeypatch.setattr(pp, "_read_json", read)
+
+        def heal():
+            monkeypatch.setattr(pp, "_transcript_seen", {})
+            del scans[:]
+            return pp.heal(root, identity=dict(self.PIN))
+        return heal, scans, home, root, cfg, alive
+
+    def _marker(self, root):
+        path = root / "pin-proxy" / "history-carry.json"
+        return (json.loads(path.read_text()).get("login")
+                if path.exists() else None)
+
+    def case_a_healthy_ensure_scans_no_sessions_or_projects(
+            self, tmp_path, monkeypatch):
+        """179 cold transcript globs over 22,890 project dirs and ~100k session
+        records, 40 s, on every `--ensure` that had nothing to carry."""
+        heal, scans, _home, root, _cfg, _alive = self._healthy_pin(
+            tmp_path, monkeypatch)
+        heal()
+        assert self._marker(root) == ["uuid-pin", "org-1"]
+
+        assert heal() is False
+        assert scans == [], f"a healthy pin still scanned: {scans}"
+        marker = root / "pin-proxy" / "history-carry.json"
+        assert marker.stat().st_mode & 0o777 == 0o600
+
+    def case_CONTROL_a_drifted_login_is_spliced_and_both_sweeps_run(
+            self, tmp_path, monkeypatch):
+        heal, scans, _home, _root, cfg, _alive = self._healthy_pin(
+            tmp_path, monkeypatch)
+        heal()
+        cfg.write_text(json.dumps({
+            **json.loads(cfg.read_text()),
+            "oauthAccount": {"emailAddress": "b@else.com",
+                             "accountUuid": "uuid-b"}}))
+        heal()
+        assert "projects" in scans and "record" in scans, scans
+
+    def case_a_splice_write_runs_the_history_sweep_despite_a_matching_marker(
+            self, tmp_path, monkeypatch):
+        import cswap_pin.proxy as pp
+
+        heal, _scans, _home, root, cfg, _alive = self._healthy_pin(
+            tmp_path, monkeypatch)
+        heal()
+        assert self._marker(root) == ["uuid-pin", "org-1"]
+        ran = []
+        for name in ("_carry_history_pointers", "carry_live_pointers"):
+            monkeypatch.setattr(pp, name, lambda *a, _n=name: ran.append(_n))
+        cfg.write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "b@else.com", "accountUuid": "uuid-b"}}))
+        heal()
+        assert ran == ["_carry_history_pointers", "carry_live_pointers"]
+
+    def case_CONTROL_a_dead_daemon_runs_both_sweeps(self, tmp_path, monkeypatch):
+        import cswap_pin.proxy as pp
+
+        heal, _scans, _home, _root, _cfg, alive = self._healthy_pin(
+            tmp_path, monkeypatch)
+        heal()
+        ran = []
+        for name in ("_carry_history_pointers", "carry_live_pointers"):
+            monkeypatch.setattr(pp, name, lambda *a, _n=name: ran.append(_n))
+        alive[0] = None
+        heal()
+        assert ran == ["_carry_history_pointers", "carry_live_pointers"]
+
+    def case_a_sweep_recorded_under_another_login_runs_again(
+            self, tmp_path, monkeypatch):
+        """A heal that stamped ended sessions to account A, then a daemon
+        re-splice to the pin: the next heal sees no write, but A's stamps are
+        still there."""
+        heal, _scans, home, root, _cfg, _alive = self._healthy_pin(
+            tmp_path, monkeypatch)
+        heal()
+        (root / "pin-proxy" / "history-carry.json").write_text(
+            json.dumps({"login": ["uuid-a", "org-a"], "home": str(home)}))
+        ended = self._job(home, "j1", "gone", owner="uuid-a")
+
+        heal()
+        assert json.loads(ended.read_text())["bridgeOwnerAccountUuid"] == "uuid-pin"
+        assert self._marker(root) == ["uuid-pin", "org-1"]
+
+    def case_a_sweep_that_stopped_early_leaves_no_marker(
+            self, tmp_path, monkeypatch):
+        import cswap_pin.proxy as pp
+
+        heal, _scans, _home, root, _cfg, alive = self._healthy_pin(
+            tmp_path, monkeypatch)
+        heal()
+        assert self._marker(root), "CONTROL: a first run writes the marker"
+
+        def boom():
+            raise ValueError("listing failed")
+        monkeypatch.setattr(pp, "_carry_candidates", boom)
+        alive[0] = None
+        heal()
+        assert self._marker(root) is None
+
+    def case_a_sweep_recorded_under_another_config_home_runs_again(
+            self, tmp_path, monkeypatch):
+        """A pin sweep under `CLAUDE_CONFIG_DIR=X` walked X, not this profile."""
+        heal, scans, _home, root, _cfg, _alive = self._healthy_pin(
+            tmp_path, monkeypatch)
+        heal()
+        (root / "pin-proxy" / "history-carry.json").write_text(json.dumps(
+            {"login": ["uuid-pin", "org-1"], "home": "/elsewhere"}))
+        heal()
+        assert "projects" in scans, scans
+
+    def case_a_sweep_that_cannot_take_the_lock_leaves_no_marker(
+            self, tmp_path, monkeypatch):
+        """The holder is still stamping, so nothing this sweep wrote is known
+        to be what the records say. A claim the holder writes meanwhile is
+        withdrawn too."""
+        import cswap_pin.proxy as pp
+
+        home = self._fleet(tmp_path, monkeypatch)
+        ended = self._job(home, "j1", "gone", owner="uuid-a")
+        marker = home / "history-carry.json"
+        monkeypatch.setattr(pp, "_HISTORY_LOCK_WAIT_S", 0.0, raising=False)
+        real = pp._carry_candidates
+
+        def the_holder_claims_meanwhile():
+            marker.write_text(json.dumps({"login": list(self.LOGIN)}))
+            return real()
+        monkeypatch.setattr(pp, "_carry_candidates", the_holder_claims_meanwhile)
+        with pp._spawn_lock(home, ".history-carry.lock"):
+            assert pp._carry_history_pointers(home) == 1
+        assert (json.loads(ended.read_text())["bridgeOwnerAccountUuid"]
+                == self.LOGIN[0])
+        assert not marker.exists()
+
+    def case_a_sweep_overlapped_by_an_unlocked_one_claims_nothing(
+            self, tmp_path, monkeypatch):
+        """The overlapping sweep may run under another login and stamp records
+        this one has already passed."""
+        import cswap_pin.proxy as pp
+
+        home = self._fleet(tmp_path, monkeypatch)
+        self._job(home, "j1", "gone", owner="uuid-a")
+        monkeypatch.setattr(pp, "_HISTORY_LOCK_WAIT_S", 0.0, raising=False)
+        real = pp._carry_candidates
+        overlapped = []
+
+        def overlap():
+            if not overlapped:
+                overlapped.append(True)
+                pp._carry_history_pointers(home)
+            return real()
+        monkeypatch.setattr(pp, "_carry_candidates", overlap)
+        pp._carry_history_pointers(home)
+        assert overlapped and not self._claimed(home / "history-carry.json")
+
+    def case_a_failed_record_write_leaves_no_marker(
+            self, tmp_path, monkeypatch):
+        """Or the next `--ensure` skips the record that was never stamped."""
+        import cswap_pin.proxy as pp
+
+        home = self._fleet(tmp_path, monkeypatch)
+        marker = home / "history-carry.json"
+        ended = self._job(home, "j1", "gone", owner="uuid-a")
+        ended.parent.chmod(0o500)
+        try:
+            pp._carry_history_pointers(home)
+        finally:
+            ended.parent.chmod(0o700)
+        assert not self._claimed(marker), "job record"
+
+        path = self._session(home, "dead", pid=999)
+        path.chmod(0o400)
+        try:
+            pp._carry_history_pointers(home)
+        finally:
+            path.chmod(0o600)
+        assert not self._claimed(marker), "transcript"
+
+        pp._carry_history_pointers(home)
+        assert self._claimed(marker), "CONTROL: a clean sweep claims"
+
+    def _claimed(self, marker):
+        return marker.exists() and "login" in json.loads(marker.read_text())
+
+    def case_a_burst_of_heals_behind_one_sweep_sweeps_once(
+            self, tmp_path, monkeypatch):
+        """Each used to give up after 5 s, sweep unlocked and delete the claim,
+        so while heals kept arriving no sweep ever claimed."""
+        import cswap_pin.proxy as pp
+
+        heal, _scans, _home, root, _cfg, _alive = self._healthy_pin(
+            tmp_path, monkeypatch)
+        heal()
+        (root / "pin-proxy" / "history-carry.json").unlink()
+        holding, queued, release = (threading.Event() for _ in range(3))
+        sweeps, asked = [], []
+        real_sweep, real_lock = pp._sweep_history_pointers, pp._spawn_lock
+
+        def sweep(certdir, locked):
+            sweeps.append(locked)
+            holding.set()
+            release.wait(5)
+            return real_sweep(certdir, locked)
+
+        def lock(certdir, name=".spawn.lock", timeout=None):
+            if name == ".history-carry.lock" and timeout:
+                asked.append(timeout)
+                if len(asked) == 3:
+                    queued.set()
+            return real_lock(certdir, name, timeout)
+        monkeypatch.setattr(pp, "_sweep_history_pointers", sweep)
+        monkeypatch.setattr(pp, "_spawn_lock", lock)
+        run = lambda: pp.heal(root, identity=dict(self.PIN))  # noqa: E731
+        threads = [threading.Thread(target=run) for _ in range(4)]
+        threads[0].start()
+        assert holding.wait(5)
+        for t in threads[1:]:
+            t.start()
+        queued.wait(2)
+        release.set()
+        for t in threads:
+            t.join(20)
+        assert sweeps == [True], sweeps
+        assert self._marker(root) == ["uuid-pin", "org-1"]
+
+    def case_an_unlocked_sweep_that_raises_leaves_no_marker(
+            self, tmp_path, monkeypatch):
+        """Or a locked sweep claims over the other login's stamps."""
+        import cswap_pin.proxy as pp
+
+        home = self._fleet(tmp_path, monkeypatch)
+        self._job(home, "j1", "gone", owner="uuid-a")
+        marker = home / "history-carry.json"
+        monkeypatch.setattr(pp, "_HISTORY_LOCK_WAIT_S", 0.0)
+        real = pp._carry_candidates
+
+        def stamp_then_raise():
+            marker.write_text(json.dumps({"login": list(self.LOGIN)}))
+            yield from real()
+            raise ValueError("listing failed")
+        monkeypatch.setattr(pp, "_carry_candidates", stamp_then_raise)
+        with pp._spawn_lock(home, ".history-carry.lock"):
+            assert pp._carry_history_pointers(home) == 1
+        assert not marker.exists()
+
+    def case_a_failed_token_write_leaves_no_older_claim(
+            self, tmp_path, monkeypatch):
+        import cswap_pin.proxy as pp
+
+        home = self._fleet(tmp_path, monkeypatch)
+        marker = home / "history-carry.json"
+        marker.write_text(json.dumps({"login": ["uuid-a", "org-a"]}))
+        real = pp.write_carry_file
+
+        def full_disk(certdir, name, rec, **k):
+            if rec and "sweeping" in rec:
+                return False
+            return real(certdir, name, rec, **k)
+        monkeypatch.setattr(pp, "write_carry_file", full_disk)
+        pp._carry_history_pointers(home)
+        assert not marker.exists()
+
+    def case_ensure_proxy_does_not_wait_on_a_held_history_lock(
+            self, tmp_path, monkeypatch):
+        """It runs before `execvpe` and gains nothing from waiting."""
+        import cswap_pin.proxy as pp
+
+        home = self._fleet(tmp_path, monkeypatch)
+        monkeypatch.setattr(pp, "load_pin", lambda _bd: ("a@b.c", "org-1"))
+        waits, real_lock = [], pp._spawn_lock
+
+        def lock(certdir, name=".spawn.lock", timeout=None):
+            if name == ".history-carry.lock":
+                waits.append(timeout)
+            return real_lock(certdir, name, 0)
+        monkeypatch.setattr(pp, "_spawn_lock", lock)
+
+        class Stop(Exception):
+            pass
+
+        def stop(**_k):
+            raise Stop
+        monkeypatch.setattr(pp, "_ambient_chain", stop)
+
+        class Switcher:
+            backup_dir = home
+
+            def resolve_account(self, email):
+                return "1", email, None
+
+        with real_lock(home / "pin-proxy", ".history-carry.lock"):
+            with pytest.raises(Stop):
+                pp.ensure_proxy(Switcher())
+        assert waits and set(waits) == {0}, waits
+
     def case_a_second_carry_scans_no_project_dir_for_a_session_it_has_seen(
             self, tmp_path, monkeypatch):
         """EVERY CREATE RAN THIS FOR EVERY LIVE SESSION. Measured on a host
@@ -33569,7 +33907,7 @@ class TestAHandoverIsNotAFailure:
                 return "1", email, None
 
         monkeypatch.setattr(pin_proxy, "load_pin", lambda _bd: ("a@b.c", ""))
-        monkeypatch.setattr(pin_proxy, "_carry_history_pointers", lambda _cd: None)
+        monkeypatch.setattr(pin_proxy, "_carry_history_pointers", lambda *_a, **_k: None)
         monkeypatch.setattr(pin_proxy, "_ambient_chain",
                             lambda certdir=None: (None, None))
         monkeypatch.setattr(pin_proxy, "_probe_next_hop", lambda *_a, **_k: None)

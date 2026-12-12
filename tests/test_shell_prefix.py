@@ -778,7 +778,7 @@ def _ensure_proxy(tmp_path, monkeypatch):
             return "1", email, None
 
     monkeypatch.setattr(pin_proxy, "load_pin", lambda _b: ("a@example.com", ""))
-    monkeypatch.setattr(pin_proxy, "_carry_history_pointers", lambda _c: None)
+    monkeypatch.setattr(pin_proxy, "_carry_history_pointers", lambda *_a, **_k: None)
     monkeypatch.setattr(pin_proxy, "daemon_fingerprint", lambda *_a: "FP")
     monkeypatch.setattr(pin_proxy, "ensure_ca", lambda *_a: None)
     monkeypatch.setattr(pin_proxy, "publish_ca", lambda _p: None)

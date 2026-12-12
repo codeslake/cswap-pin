@@ -3927,7 +3927,7 @@ def _launch_from(shell_proxy, tmp_path, monkeypatch):
     monkeypatch.setenv("HTTPS_PROXY", shell_proxy)
     for name, fake in (
         ("load_pin", lambda _bd: ("a@b.c", "")),
-        ("_carry_history_pointers", lambda _cd: None),
+        ("_carry_history_pointers", lambda *_a, **_k: None),
         ("daemon_fingerprint", lambda *_a: "FP"),
         ("ensure_ca", lambda *_a: None),
         ("publish_ca", lambda _p: None),
@@ -8009,7 +8009,7 @@ class TestChainRediscovery:
             exported = f"http://127.0.0.1:{srv.getsockname()[1]}"
             monkeypatch.setenv("HTTPS_PROXY", exported)
             monkeypatch.setattr(pp, "load_pin", lambda _bd: ("a@b.c", ""))
-            monkeypatch.setattr(pp, "_carry_history_pointers", lambda _cd: None)
+            monkeypatch.setattr(pp, "_carry_history_pointers", lambda *_a, **_k: None)
             monkeypatch.setattr(pp, "daemon_fingerprint", lambda *_a: "FP")
             monkeypatch.setattr(pp, "ensure_ca", lambda *_a: None)
             monkeypatch.setattr(pp, "publish_ca", lambda _p: None)
@@ -8185,7 +8185,7 @@ class TestChainRediscovery:
             # documentation-only address (RFC 5737), never dialed here.
             monkeypatch.setenv("HTTPS_PROXY", "http://192.0.2.1:3128")
             monkeypatch.setattr(pp, "load_pin", lambda _bd: ("a@b.c", ""))
-            monkeypatch.setattr(pp, "_carry_history_pointers", lambda _cd: None)
+            monkeypatch.setattr(pp, "_carry_history_pointers", lambda *_a, **_k: None)
             monkeypatch.setattr(pp, "daemon_fingerprint", lambda *_a: "FP")
             monkeypatch.setattr(pp, "ensure_ca", lambda *_a: None)
             monkeypatch.setattr(pp, "publish_ca", lambda _p: None)
@@ -14693,7 +14693,7 @@ class TestDrainReportsWhatItCut:
         import cswap_pin.proxy as pp
 
         src = inspect.getsource(pp.heal)
-        between = src[src.index("_carry_history_pointers(certdir)"):
+        between = src[src.index("_carry_history_pointers(certdir"):
                       src.index("carry_live_pointers(")]
         assert "if identity:" in between, (
             "the live carry in `heal` is not guarded on `identity`, so the "

@@ -1775,14 +1775,13 @@ def heal(backup_root: Path, identity: dict | None = None,
     before this function reads it, which makes `heal` a WRITER of
     settings.json too, not only a reader. The repair itself is
     cheap when healthy — a state read plus one loopback connect, and it returns
-    immediately — but this is no longer the whole cost: since 0.1.81 the bridge
-    pointer sweep runs first on every call. It always reads the registry and
-    every job record (13 and 12 on this machine), and then one glob plus a
-    64 KiB tail read PER CANDIDATE — up to two per job, since a resumed job
-    offers both of its session ids. Candidates are sessions that ended and have
-    not been restamped yet, so the steady state is zero and the worst case is
-    bounded by how many sessions the machine runs. The rc hook backgrounds this
-    call, so a launch waits on none of it.
+    immediately. The bridge pointer sweeps are not cheap (they read every
+    session record and glob ``projects/`` once per session), so they run only
+    when they can have something to do: the live one when the splice wrote or no
+    current daemon is serving, the ended one unless a current daemon serves, the
+    splice wrote nothing, the config names the pin, and the last completed sweep
+    ran under that login and config home. The rc hook backgrounds this call, so a launch waits
+    on none of it.
 
     WHO CALLS IT, stated because the previous answer here was wrong and cost 22
     hours. This used to say "callable from anything that already runs
@@ -1929,6 +1928,7 @@ def heal(backup_root: Path, identity: dict | None = None,
     # and "already correct", so an `except` around it guards a case that
     # cannot arrive. Re-read instead: a field that still does not name the pin
     # after a splice that claimed nothing to do is a config we cannot write.
+    wrote = False
     if identity and account_num:
         # THE FRESHER COPY WINS, and it is remembered BEFORE the splice so the
         # splice writes it: the host's identity is the pinned slot's stored
@@ -1983,10 +1983,16 @@ def heal(backup_root: Path, identity: dict | None = None,
     # placement is safe because of the code, not because of that test. The rc
     # hook backgrounds this (`&!`), so it can lose the race against the launch
     # it precedes. That costs the CURRENT launch, never correctness: a pointer
-    # this pass misses is fixed by the next launch on the machine, and
-    # `ensure_proxy` runs the same sweep synchronously before `execvpe`.
+    # this pass misses is fixed by a later launch that sweeps, and
+    # `ensure_proxy` runs the history sweep synchronously before `execvpe`.
+    # BOTH SWEEPS ARE SKIPPED ON A HEALTHY PIN (see the docstring): this
+    # process starts with an empty transcript cache, so each one is a full scan.
     if account_num:
-        _carry_history_pointers(certdir)
+        want = identity or remembered_pin_identity(certdir)
+        if alive is None or wrote or not _history_carried_as_pin(certdir, want):
+            # A splice write never skips: a sweep claimed before it does not
+            # cover what was stamped under the drifted login.
+            _carry_history_pointers(certdir, None if wrote else want)
         # AND THE LIVE ONES, in the same act as the splice above. The two ends
         # of CC's comparison are `bridgeOwnerAccountUuid` and this config's
         # `oauthAccount`, read at different times: the pointer is stamped when
@@ -2008,9 +2014,12 @@ def heal(backup_root: Path, identity: dict | None = None,
         # and this would restamp every LIVE session onto an account that does
         # not own their bridges. Handing Claude Code a bridge it cannot use is
         # a 500; a lost history is survivable.
+        # AND ONLY WHEN THE FIELD MOVED, as on the create (T3209), or when
+        # this call is repairing a daemon.
         if identity:
             try:
-                _live = _pointer_owner(backup_root / "pin-proxy")
+                _live = ((wrote or alive is None)
+                         and _pointer_owner(backup_root / "pin-proxy"))
                 if _live:
                     carry_live_pointers(_live)
             except Exception:  # noqa: BLE001 — a launch must not fail on the pin
@@ -6887,8 +6896,9 @@ def _carry_candidates() -> list[tuple[str, str | None]]:
     return list(found.items())
 
 
-def _carry_job_record(job_id: str, login: tuple[str, str]) -> bool:
-    """Restamp a background session's job record. True when it changed.
+def _carry_job_record(job_id: str, login: tuple[str, str]) -> "bool | None":
+    """Restamp a background session's job record. True when it changed, None
+    when the write failed.
 
     The store Claude Code uses whenever ``CLAUDE_JOB_DIR`` is set, which here is
     12 of 13 live Remote Control sessions. Rewritten whole rather than appended
@@ -6936,7 +6946,7 @@ def _carry_job_record(job_id: str, login: tuple[str, str]) -> bool:
             tmp.unlink(missing_ok=True)
         except OSError:
             pass  # a temp we cannot remove must not abort the whole sweep
-        return False
+        return None
     return True
 
 
@@ -7184,7 +7194,54 @@ def carry_live_pointers(login: "tuple[str, str]") -> int:
             f"account that owns them")
     return carried
 
-def _carry_history_pointers(certdir: Path) -> int:
+#: The login and config home the last COMPLETED ended-session sweep stamped
+#: under. Not "the
+#: splice wrote nothing": a sweep run while the config named account A leaves A
+#: on ended pointers after a daemon has put the pin back.
+_HISTORY_CARRY_NAME = "history-carry.json"
+#: `heal` is backgrounded by the rc hook, so queueing behind a sweep is free.
+_HISTORY_LOCK_WAIT_S = 60.0
+
+
+def _history_carried_as_pin(certdir: Path, pin: "dict | None") -> bool:
+    """Is the login the pin, and did the last completed sweep run under it?"""
+    try:
+        login = _login_identity()
+        done = _read_json(certdir / _HISTORY_CARRY_NAME) or {}
+        return bool(
+            pin and login
+            and login == (pin.get("accountUuid"),
+                          pin.get("organizationUuid") or "")
+            and done.get("login") == list(login)
+            and done.get("home")
+            == str(require("paths").get_claude_config_home()))
+    except Exception:  # noqa: BLE001 (unknown means sweep; a launch must not fail)
+        return False
+
+
+def _carry_history_pointers(certdir: Path, pin: "dict | None" = None,
+                            wait: "float | None" = None) -> int:
+    """One sweep at a time: two overlapping under different logins leave the
+    wrong one behind. One that cannot wait sweeps anyway and claims nothing.
+
+    ``pin``: skip if the sweep this call queued behind claimed under it, or a
+    burst of heals sweeps once each."""
+    try:
+        try:
+            with _spawn_lock(certdir, ".history-carry.lock", timeout=0):
+                return _sweep_history_pointers(certdir, locked=True)
+        except SpawnLockBusy:
+            with _spawn_lock(certdir, ".history-carry.lock",
+                             timeout=_HISTORY_LOCK_WAIT_S if wait is None
+                             else wait):
+                if _history_carried_as_pin(certdir, pin):
+                    return 0
+                return _sweep_history_pointers(certdir, locked=True)
+    except (SpawnLockBusy, OSError):  # the sweep itself never raises
+        return _sweep_history_pointers(certdir, locked=False)
+
+
+def _sweep_history_pointers(certdir: Path, locked: bool) -> int:
     """Let sessions that are not running keep their bridge across a rotation.
 
     See :func:`_carry_pointer` for what the stamp does and why matching beats
@@ -7194,8 +7251,9 @@ def _carry_history_pointers(certdir: Path) -> int:
 
     IT IS GLOBAL, not scoped to the session being launched: every idle
     session's pointer is set to whatever account is live at this launch. That
-    is self-correcting for anything started through cswap, since the next
-    launch restamps again, and background respawns read the job record this
+    is self-correcting for anything started through cswap, since a later
+    launch restamps unless the last completed sweep already ran under this
+    login and config home, and background respawns read the job record this
     just fixed. It is NOT self-correcting for a bare ``claude --resume`` or an
     IDE integration that never runs this hook — those get whatever the last
     cswap launch left, which is still strictly better than the veto.
@@ -7227,11 +7285,21 @@ def _carry_history_pointers(certdir: Path) -> int:
         pin = load_pin(Path(certdir).parent)
         if pin and pin[1] and pin[1] != login[1]:
             return 0
+        # CLAIMED ONLY AFTER THE LAST STAMP, and only if no unlocked sweep
+        # removed this token meanwhile. The token replaces an older claim, so a
+        # sweep that stops half way leaves none.
+        token = {"sweeping": os.urandom(8).hex()}
+        if not write_carry_file(certdir, _HISTORY_CARRY_NAME,
+                                token if locked else None):
+            (certdir / _HISTORY_CARRY_NAME).unlink(missing_ok=True)
+        failed = False
         for sid, job in _carry_candidates():
             # BOTH STORES, NOT WHICHEVER ONE ANSWERED FIRST. Writing both costs
             # nothing — a record that already agrees returns None and is not
             # rewritten.
-            if job and _carry_job_record(job, login):
+            changed = _carry_job_record(job, login) if job else False
+            failed = failed or changed is None
+            if changed:
                 carried.append(f"{job}(job)")
             found = _last_pointer(sid)
             if not found:
@@ -7252,11 +7320,23 @@ def _carry_history_pointers(certdir: Path) -> int:
                         fh.write(b"\n")
                     fh.write(json.dumps(out).encode("utf-8") + b"\n")
             except OSError:
+                failed = True
                 continue
             carried.append(sid[:8])
+        # ponytail: read-then-write, so an unlocked sweep ending between the two
+        # is missed. Closing it needs a second lock.
+        if (locked and not failed
+                and _read_json(certdir / _HISTORY_CARRY_NAME) == token):
+            write_carry_file(certdir, _HISTORY_CARRY_NAME, {
+                "login": list(login),
+                "home": str(require("paths").get_claude_config_home())},
+                mode=0o600)
     except Exception:  # noqa: BLE001 — see the docstring: a raise unpins the box
         _log_carry(certdir, "the bridge-pointer carry stopped early after "
                             f"{len(carried)} record(s)")
+    finally:
+        if not locked:
+            write_carry_file(certdir, _HISTORY_CARRY_NAME, None)
     if carried:
         # WRITING INTO CLAUDE CODE'S OWN FILES LEAVES NO OTHER TRACE. The
         # appended line is deliberately shaped like one CC writes, so without
@@ -11152,8 +11232,8 @@ def ensure_proxy(switcher) -> tuple[int, Path] | None:
 
     # The second of the sweep's two hooks; `heal` carries the other, and the
     # README's table says which sessions each one reaches. This one is
-    # synchronous before `execvpe`, so a `cswap run` launch never races it.
-    _carry_history_pointers(certdir)
+    # synchronous before `execvpe`, so it never queues on the history lock.
+    _carry_history_pointers(certdir, wait=0)
 
     # Re-stamp the egress proxy on EVERY launch, before any reuse decision.
     # This is what makes the daemon follow the environment instead of the
@@ -13854,7 +13934,8 @@ def write_blind_reason(certdir: Path, rec: dict | None) -> bool:
     return write_carry_file(certdir, _BLIND_REASON_FILE, rec)
 
 
-def write_carry_file(certdir: Path, name: str, rec: dict | None) -> bool:
+def write_carry_file(certdir: Path, name: str, rec: dict | None,
+                     mode: int = 0o666) -> bool:
     """`write_blind_reason`'s write, for any record a successor reads."""
     import json
 
@@ -13868,7 +13949,9 @@ def write_carry_file(certdir: Path, name: str, rec: dict | None) -> bool:
         if rec is None:
             path.unlink(missing_ok=True)
             return True
-        tmp.write_text(json.dumps(rec))
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                               mode), "w") as fh:
+            fh.write(json.dumps(rec))
         os.replace(tmp, path)
         return True
     except OSError:
