@@ -2014,9 +2014,10 @@ def heal(backup_root: Path, identity: dict | None = None,
         # a 500; a lost history is survivable.
         # AND ONLY WHEN THE FIELD MOVED, as on the create (T3209), or when
         # this call is repairing a daemon.
-        if identity and (wrote or alive is None):
+        if identity:
             try:
-                _live = _pointer_owner(backup_root / "pin-proxy")
+                _live = ((wrote or alive is None)
+                         and _pointer_owner(backup_root / "pin-proxy"))
                 if _live:
                     carry_live_pointers(_live)
             except Exception:  # noqa: BLE001 — a launch must not fail on the pin
