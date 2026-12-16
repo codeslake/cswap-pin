@@ -18940,7 +18940,7 @@ def daemon_main(account_num: str, email: str, certdir: Path) -> None:
         rediscover_chain=True,
     )
     # The host's refresh POST is a context-less urlopen: route it by the hop.
-    urllib.request.install_opener(_HopOpener(proxy))
+    _install_hop_opener(proxy)
     # BORN BEATING. `/health` publishes this as `code_watch_age_s`, and the
     # watchdog thread stamps it only once it starts, after `ensure_wired_to`
     # (seconds): a concurrent launch that found this daemon through the record
@@ -19414,6 +19414,13 @@ class _HopProxyHandler(urllib.request.ProxyHandler):
             req.add_header("Proxy-authorization", self._hop.auth)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuses a redirect: the 3xx is the caller's ``HTTPError``."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 class _HopOpener(urllib.request.OpenerDirector):
     """The daemon's global urllib opener: a context-less ``urlopen`` goes out
     through the pin's own recorded hop, not the proxy env its spawner had.
@@ -19438,9 +19445,10 @@ class _HopOpener(urllib.request.OpenerDirector):
     invalid_grants a live slot.
     """
 
-    def __init__(self, daemon: "PinProxy") -> None:
+    def __init__(self, daemon: "PinProxy", no_redirect: bool = False) -> None:
         super().__init__()
         self._daemon = daemon
+        self._extra = (_NoRedirectHandler,) if no_redirect else ()
 
     def open(self, fullurl, *args, **kwargs):
         # shortcut: urllib CONNECTs in the clear, so an https:// hop is
@@ -19449,11 +19457,12 @@ class _HopOpener(urllib.request.OpenerDirector):
         hops = [h for h in _chain_hops(self._daemon._certdir)
                 if not h.tls and not self._daemon._is_me(h)]
         if not hops:
-            return urllib.request.build_opener().open(fullurl, *args, **kwargs)
+            return urllib.request.build_opener(*self._extra).open(fullurl, *args, **kwargs)
         ctx = _verifying_context(self._daemon._certdir)
         for i, hop in enumerate(hops, 1):
             opener = urllib.request.build_opener(
-                _HopProxyHandler(hop), urllib.request.HTTPSHandler(context=ctx))
+                _HopProxyHandler(hop), urllib.request.HTTPSHandler(context=ctx),
+                *self._extra)
             try:
                 # A COPY: the attempt rewrites the request's host, tunnel and
                 # Proxy-Authorization, which the next hop must not inherit.
@@ -19462,6 +19471,19 @@ class _HopOpener(urllib.request.OpenerDirector):
                 if (i == len(hops)
                         or not isinstance(exc.reason, ConnectionRefusedError)):
                     raise
+
+
+def _install_hop_opener(daemon: "PinProxy") -> None:
+    """Route the host's context-less refresh POST by the recorded hop.
+
+    claude-swap 1.7.0 sends a token-carrying request through its own
+    ``_no_redirect_opener`` instead of the global opener, so that second seam
+    gets a no-redirect `_HopOpener` too; 1.6.0 has none and only the global
+    opener is installed.
+    """
+    urllib.request.install_opener(_HopOpener(daemon))
+    if hasattr(oauth, "_no_redirect_opener"):
+        oauth._no_redirect_opener = lambda: _HopOpener(daemon, no_redirect=True)
 
 
 def policy_limits_for(token: "str | None") -> "dict | None":

@@ -26478,7 +26478,10 @@ class TestTheRefreshPostFollowsTheRecordedHop:
         hop = _LoopbackConnectProxy(("127.0.0.1", upstream.port))
         daemon = proxy.PinProxy(certdir or _pin_dir(), lambda: None,
                                 rediscover_chain=True)
-        urllib.request.install_opener(proxy._HopOpener(daemon))
+        if hasattr(proxy.oauth, "_no_redirect_opener"):
+            monkeypatch.setattr(proxy.oauth, "_no_redirect_opener",
+                                proxy.oauth._no_redirect_opener)
+        proxy._install_hop_opener(daemon)
         try:
             yield daemon, signer, upstream, hop
         finally:
@@ -26683,12 +26686,29 @@ class TestTheRefreshPostFollowsTheRecordedHop:
         from cswap_pin import proxy
 
         tree = ast.parse(textwrap.dedent(inspect.getsource(proxy.daemon_main)))
-        installs = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
-                    and getattr(n.func, "attr", "") == "install_opener"]
         assert any(
-            c.args and isinstance(c.args[0], ast.Call)
-            and getattr(c.args[0].func, "id", "") == "_HopOpener"
-            for c in installs), "daemon_main never installs a _HopOpener"
+            isinstance(n, ast.Call)
+            and getattr(n.func, "id", "") == "_install_hop_opener"
+            for n in ast.walk(tree)), "daemon_main never installs a _HopOpener"
+
+    def case_a_redirected_refresh_is_not_followed(self, tmp_path, monkeypatch):
+        # claude-swap 1.7.0 refuses a redirect on a token-carrying request; the
+        # hop opener it is routed through must keep that.
+        from cswap_pin import proxy
+
+        with self._world(tmp_path, monkeypatch) as (_, signer, upstream, hop):
+            # The hop dials only `upstream`, so a followed redirect would show
+            # as a second request there.
+            upstream.reply = (
+                b"HTTP/1.1 302 Found\r\n"
+                b"Location: https://platform.claude.com/elsewhere\r\n"
+                b"Content-Length: 0\r\n\r\n")
+            proxy.write_upstream_hint(
+                _pin_dir(), f"http://127.0.0.1:{hop.port}",
+                str(signer / "ca.pem"))
+            out = self._refresh()
+        assert out.error is not None, out
+        assert len(upstream.heads_seen) == 1, "the redirect was followed"
 
 
 class TestPumpBackpressure:
