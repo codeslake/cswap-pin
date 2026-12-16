@@ -28310,6 +28310,15 @@ def _messages_trace_tags(headers, body: bytes) -> str:
 
 
 _EXHAUSTED_RESET_CAP_S = 300.0
+# T4519. The most a relayed wall reset may lie beyond now. Claude Code with
+# CLAUDE_CODE_RETRY_WATCHDOG=1 (set by every fleet settings profile) sleeps a
+# 429 to the header, up to 6 h, with no re-arm limit; a headless session
+# cannot be interrupted, so a switch or cap lift mid-sleep strands it. A
+# client without the watchdog that is interactive may stop after ~3 bounded
+# resumes on a wall over ~105 min, which its user sees. 35 min x maxRetries
+# 300 = 175 h >= a 168 h seven-day reset, so the retries cannot run out
+# before the reset even if every re-send counts.
+_WALL_RELAY_MAX_S = 2100.0
 # ``(until, claim)``: epoch seconds the fleet is provably exhausted until, or
 # 0.0 when it is not (or nothing about its return could be proved), and the
 # `unified-representative-claim` that goes with it, `five_hour` ("Session
@@ -28898,18 +28907,17 @@ def _switch_off_walled_account(
                 if all_provable:
                     # Every blocked slot proved its own reset: store the
                     # fleet's real worst case UNCAPPED, however far out —
-                    # each relay is bounded by its own wall instead (see
-                    # `_relay_response`'s `_fleet_reset`). Claude
-                    # Code 2.1.283's quota auto-resume re-arms at most twice
-                    # (`consecutiveRearms >= H`, `H = 2`), so capping this at
-                    # `_EXHAUSTED_RESET_CAP_S` would buy an interactive session
-                    # only ~3 short resumes against a measured 53-minute wall
-                    # and then let it stop cold. The residual this accepts: a
-                    # sleeping client cannot see capacity added mid-sleep (a
-                    # slot re-enabled, a fresh login) — but the sleep is
-                    # visible in the client and interruptible, and while every
-                    # blocked slot's own reset is provable no switch could
-                    # have freed it any sooner anyway.
+                    # the relay bounds what a client is told (see
+                    # `_relay_response`'s `_fleet_reset`, at now +
+                    # `_WALL_RELAY_MAX_S`). Accepted trade: every fleet
+                    # settings profile sets CLAUDE_CODE_RETRY_WATCHDOG=1,
+                    # whose 429 wait follows the header with no re-arm limit.
+                    # A client without it that is interactive (2.1.283 quota
+                    # auto-resume re-arms at most twice) may stop after ~3
+                    # bounded resumes on a wall longer than ~105 min; a person
+                    # at the keyboard sees that and can continue, while an
+                    # unbounded header strands a headless session silently
+                    # for up to 6 h per wait.
                     _fleet_exhausted = (earliest, claim)
                 else:
                     # NOT every blocked slot proved a reset: the one(s) that
@@ -29514,6 +29522,8 @@ def _relay_response(
                 # stays the fleet's; fine while Claude Code retries on either.
                 _fleet_reset = min(
                     _fleet_reset, time.time() + _EXHAUSTED_RESET_CAP_S)
+        # T4519: bound whatever was relayed, after the own-reset fold.
+        _fleet_reset = min(_fleet_reset, time.time() + _WALL_RELAY_MAX_S)
     if _walled_401:
         if _TRACE is not None:
             _TRACE.write(
@@ -29624,7 +29634,10 @@ def _relay_response(
         # it that reset instead — the fleet's own value, capped at
         # `_EXHAUSTED_RESET_CAP_S` only when some blocked slot's own return
         # could not be proved (see where `_fleet_exhausted` is
-        # written). The reset relayed is NEVER LATER than the fleet's
+        # written), and in every case at `_WALL_RELAY_MAX_S` past now (T4519:
+        # a headless session sleeps to this header uninterruptibly, so a
+        # far reset would hide a switch or cap lift for hours). The reset
+        # relayed is NEVER LATER than the fleet's
         # value: this 429's own `reset` is folded in only when it is
         # EARLIER, since a frozen bearer's own reset can belong to another
         # walled account whose reset is days away, and telling the client
@@ -29632,6 +29645,9 @@ def _relay_response(
         # backs off from. The claim names the window behind the relayed
         # reset (`five_hour` draws as "Session limit", `seven_day` as
         # "Weekly limit"), never a scoped name.
+        # Under the bound the claim stays the real window (e.g. `seven_day`),
+        # so the client shows that limit with a reset at most 35 min out,
+        # not the real reset.
         out.append(b"anthropic-ratelimit-unified-status: rejected")
         out.append(
             b"anthropic-ratelimit-unified-reset: "

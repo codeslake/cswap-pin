@@ -22433,7 +22433,9 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         the 7d window must not be announced as a session limit. cswap reads a
         walled slot's 5h at 100% too (`_walled_decision_value`), but with the
         earlier reset, so the 7d reset is the limiting one. The relayed reset
-        is the earliest of the accounts' 7d resets."""
+        is the earliest of the accounts' 7d resets, bounded at the relay max
+        on the wire (the stored fleet value is that earliest reset)."""
+        from cswap_pin import proxy as pp
         now = time.time()
         near, far = now + 86400 * 2, now + 86400 * 4
 
@@ -22444,8 +22446,10 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         self._wire(monkeypatch, switched=False,
                    fleet={"6": acct(far), "7": acct(near)})
         got = self._relay()
-        assert (f"anthropic-ratelimit-unified-reset: {int(near)}".encode()
-                in got), got
+        m = re.search(rb"anthropic-ratelimit-unified-reset: (\d+)", got)
+        assert m, got
+        assert int(m.group(1)) < near, got  # T4519: bounded at the relay max
+        assert pp._fleet_exhausted[0] == near, pp._fleet_exhausted
         assert self.CLAIM + b"seven_day" in got, got
         assert self.CLAIM + b"five_hour" not in got, got
 
@@ -22456,13 +22460,13 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         the fleet recovers when the 5h one does, so the claim is the 5h one."""
         now = time.time()
         self._wire(monkeypatch, switched=False, fleet={
-            "6": {"five_hour": {"pct": 100.0, "resets_at": now + 3600},
+            "6": {"five_hour": {"pct": 100.0, "resets_at": now + 1200},
                   "seven_day": {"pct": 10.0, "resets_at": now + 86400 * 5}},
             "7": {"five_hour": {"pct": 100.0, "resets_at": now + 1800},
                   "seven_day": {"pct": 100.0, "resets_at": now + 86400 * 3}},
         })
         got = self._relay()
-        assert (f"anthropic-ratelimit-unified-reset: {int(now + 3600)}"
+        assert (f"anthropic-ratelimit-unified-reset: {int(now + 1200)}"
                 .encode() in got), got
         assert self.CLAIM + b"five_hour" in got, got
         assert self.CLAIM + b"seven_day" not in got, got
@@ -22488,7 +22492,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         real 7d one carry the same second (`_walled_decision_value`): an
         exact tie, but the stored reading says the 7d window IS at 100%, so
         the wall is a weekly one and Claude Code must say "Weekly limit"."""
-        at = time.time() + 3600
+        at = time.time() + 1200
         self._wire(monkeypatch, switched=False, fleet={"6": {
             "five_hour": {"pct": 100.0, "resets_at": at},
             "seven_day": {"pct": 100.0, "resets_at": at}}},
@@ -22508,7 +22512,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         and cswap records no claim: nothing says the week is walled, so the
         status quo `five_hour` stands, for no stored reading at all and for a
         stored one without a 7d window alike."""
-        at = time.time() + 3600
+        at = time.time() + 1200
         for what, stored in (("no reading", None),
                              ("5h only", {"five_hour": {
                                  "pct": 100.0, "resets_at": at}})):
@@ -22531,7 +22535,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         one: the wall is the week's, at any stored weekly figure (96 here, not
         yet 100) and at 100 alike. With a stored 5h window the tie is the
         session claim as before."""
-        at = time.time() + 3600
+        at = time.time() + 1200
         week = at + 86400
         forced = {"five_hour": {"pct": 100.0, "resets_at": at}}
         for what, seven, stored, claim in (
@@ -22649,21 +22653,44 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
             assert self.CLAIM + relayed + b"\r\n" in got, (what, got)
             assert got.count(self.CLAIM) == 1, (what, got)
 
-    def case_an_all_provable_fleet_reset_relays_uncapped_even_days_out(
+    def case_an_all_provable_far_wall_relays_a_reset_bounded_at_the_relay_max(
         self, monkeypatch,
     ):
-        """Every blocked slot proving its own reset means the fleet's real
-        worst case IS that far out — capping it would wake an interactive
-        client early into a wall that has not lifted. No cap applies when
-        every blocked slot is provable, however far its reset is."""
+        """T4519. Every blocked slot proving its own reset days out is still
+        relayed at no more than now + `_WALL_RELAY_MAX_S`: a headless Claude
+        Code sleeps to the header (up to 6 h) and cannot be interrupted, so a
+        switch or cap lift mid-sleep would strand it. Status and claim stay."""
+        from cswap_pin import proxy as pp
         days_out = time.time() + 86400 * 5
         self._wire(
             monkeypatch, switched=False,
-            fleet={"6": {"five_hour": {"pct": 100.0},
-                         "seven_day": {"pct": 0.0}, "_reset_ts": days_out}},
+            fleet={"6": {"five_hour": {"pct": 100.0,
+                                       "resets_at": time.time() + 1800},
+                         "seven_day": {"pct": 100.0, "resets_at": days_out}}},
         )
         got = self._relay()
-        assert (f"anthropic-ratelimit-unified-reset: {int(days_out)}"
+        after_max = time.time() + pp._WALL_RELAY_MAX_S
+        m = re.search(rb"anthropic-ratelimit-unified-reset: (\d+)", got)
+        assert m, got
+        assert int(m.group(1)) <= after_max + 1, got
+        assert int(m.group(1)) < days_out, got
+        assert b"anthropic-ratelimit-unified-status: rejected" in got, got
+        assert self.CLAIM + b"seven_day" in got, got
+        # the stored fleet value stays uncapped by design
+        assert pp._fleet_exhausted[0] >= days_out - 1, pp._fleet_exhausted
+
+    def case_a_short_all_provable_wall_relays_its_reset_unchanged(
+        self, monkeypatch,
+    ):
+        """T4519 control: a reset inside the relay bound is relayed as is."""
+        soon = time.time() + 600
+        self._wire(
+            monkeypatch, switched=False,
+            fleet={"6": {"five_hour": {"pct": 100.0},
+                         "seven_day": {"pct": 0.0}, "_reset_ts": soon}},
+        )
+        got = self._relay()
+        assert (f"anthropic-ratelimit-unified-reset: {int(soon)}"
                 .encode() in got), got
 
     def case_a_not_all_provable_fleet_reset_announces_the_bounded_minimum(
@@ -22710,7 +22737,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         one."""
         now = time.time()
         days_out = now + 86400 * 5
-        live_reset = int(now) + 3600
+        live_reset = int(now) + 1200
         blocked_days_out = {
             "five_hour": {"pct": 0.0}, "seven_day": {"pct": 0.0},
             "scoped": [{"name": "opus", "pct": 100.0}], "_reset_ts": days_out,
@@ -22744,7 +22771,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         frozen-bearer path (proxy.py's `token != live` branch) rather than
         skipping it via an unreadable credential store."""
         now = time.time()
-        fleet_reset = int(now) + 3600
+        fleet_reset = int(now) + 1200
         days_out = now + 86400 * 5
         self._wire(
             monkeypatch, switched=False, live_token=self.LIVE,
@@ -22776,7 +22803,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         frozen-bearer path (proxy.py's `token != live` branch) rather than
         skipping it via an unreadable credential store."""
         now = time.time()
-        own_reset = int(now) + 1800
+        own_reset = int(now) + 900
         days_out = now + 86400 * 5
         self._wire(
             monkeypatch, switched=False, live_token=self.LIVE,
@@ -22794,22 +22821,23 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert (f"anthropic-ratelimit-unified-reset: {int(days_out)}"
                 .encode() not in got), got
 
-    def case_an_unknown_live_wall_leaves_the_fleet_value_unbounded(
+    def case_an_unknown_live_wall_relays_the_fleet_value_not_the_own_reset(
         self, monkeypatch,
     ):
         """THE CONTROL: a default reset header far past the fleet's own
-        provable value must not engage the minimum — the announced value
-        stays the fleet's own provable worst case."""
-        days_out = time.time() + 86400 * 5
+        provable value (here under the relay bound) must not engage the
+        minimum — the announced value is the fleet's own provable reset."""
+        fleet_reset = int(time.time()) + 1200
         self._wire(
             monkeypatch, switched=False,
             fleet={"6": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 0.0},
                          "scoped": [{"name": "opus", "pct": 100.0}],
-                         "_reset_ts": days_out}},
+                         "_reset_ts": fleet_reset}},
         )
         got = self._relay()
-        assert (f"anthropic-ratelimit-unified-reset: {int(days_out)}"
-                .encode() in got), got
+        m = re.search(rb"anthropic-ratelimit-unified-reset: (\d+)", got)
+        assert m, got
+        assert int(m.group(1)) == fleet_reset, got
 
     def case_a_debounced_repeat_relays_its_own_wall_not_a_later_walls(
         self, monkeypatch,
@@ -22827,7 +22855,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         each request's own reset header, so a wall never leaks another
         wall's bound into a debounced repeat of itself."""
         now = time.time()
-        w1_reset = int(now) + 3600
+        w1_reset = int(now) + 1200
         days_out = now + 86400 * 5
         self._wire(
             monkeypatch, switched=False, live_token=self.LIVE,
@@ -22860,7 +22888,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         """This 429's own reset header can fail to parse as a number —
         nothing to bound with, so the fleet's own provable value is
         relayed exactly as decided."""
-        fleet_reset = time.time() + 3600
+        fleet_reset = time.time() + 1200
         self._wire(
             monkeypatch, switched=False,
             fleet={"6": {"five_hour": {"pct": 100.0}, "seven_day": {"pct": 0.0},
