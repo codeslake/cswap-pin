@@ -26694,11 +26694,14 @@ class TestTheRefreshPostFollowsTheRecordedHop:
     def case_a_redirected_refresh_is_not_followed(self, tmp_path, monkeypatch):
         # claude-swap 1.7.0 refuses a redirect on a token-carrying request; the
         # hop opener it is routed through must keep that.
+        import urllib.error
+        import urllib.request
+
         from cswap_pin import proxy
 
+        if not hasattr(proxy.oauth, "_no_redirect_opener"):
+            pytest.skip("claude-swap 1.6.0 follows redirects itself")
         with self._world(tmp_path, monkeypatch) as (_, signer, upstream, hop):
-            # The hop dials only `upstream`, so a followed redirect would show
-            # as a second request there.
             upstream.reply = (
                 b"HTTP/1.1 302 Found\r\n"
                 b"Location: https://platform.claude.com/elsewhere\r\n"
@@ -26706,8 +26709,14 @@ class TestTheRefreshPostFollowsTheRecordedHop:
             proxy.write_upstream_hint(
                 _pin_dir(), f"http://127.0.0.1:{hop.port}",
                 str(signer / "ca.pem"))
-            out = self._refresh()
-        assert out.error is not None, out
+            req = urllib.request.Request(
+                "https://platform.claude.com/v1/oauth/token", data=b"{}")
+            # The hop serves ONE connection, so a followed redirect would
+            # time out rather than show as a second request: assert the 302
+            # itself surfaces as the HTTPError.
+            with pytest.raises(urllib.error.HTTPError) as caught:
+                proxy.oauth.open_no_redirect(req, timeout=5)
+        assert caught.value.code == 302
         assert len(upstream.heads_seen) == 1, "the redirect was followed"
 
 

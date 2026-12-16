@@ -22542,6 +22542,10 @@ class TestTheDaemonWatchesItsOwnCode:
                 box["srv"] = self
 
         monkeypatch.setattr(pin_proxy, "PinProxy", _Recording)
+        if hasattr(pin_proxy.oauth, "_no_redirect_opener"):
+            # daemon_main replaces it (`_install_hop_opener`): restore at undo.
+            monkeypatch.setattr(pin_proxy.oauth, "_no_redirect_opener",
+                                pin_proxy.oauth._no_redirect_opener)
         try:
             pin_proxy.daemon_main("1", "a@b.c", certdir)
         except _Reached:

@@ -18939,7 +18939,8 @@ def daemon_main(account_num: str, email: str, certdir: Path) -> None:
         pin_token_provider=make_pin_token_provider(switcher, account_num, email),
         rediscover_chain=True,
     )
-    # The host's refresh POST is a context-less urlopen: route it by the hop.
+    # The host's refresh POST (a context-less urlopen, or 1.7.0's
+    # open_no_redirect): route it by the hop.
     _install_hop_opener(proxy)
     # BORN BEATING. `/health` publishes this as `code_watch_age_s`, and the
     # watchdog thread stamps it only once it starts, after `ensure_wired_to`
@@ -19422,7 +19423,8 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 class _HopOpener(urllib.request.OpenerDirector):
-    """The daemon's global urllib opener: a context-less ``urlopen`` goes out
+    """The daemon's urllib opener (global, and claude-swap 1.7.0's no-redirect
+    one): a context-less ``urlopen`` goes out
     through the pin's own recorded hop, not the proxy env its spawner had.
 
     The host's refresh POST (``oauth.try_refresh_oauth_credentials``) is
