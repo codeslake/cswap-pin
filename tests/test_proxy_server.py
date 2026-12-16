@@ -22433,7 +22433,9 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         the 7d window must not be announced as a session limit. cswap reads a
         walled slot's 5h at 100% too (`_walled_decision_value`), but with the
         earlier reset, so the 7d reset is the limiting one. The relayed reset
-        is the earliest of the accounts' 7d resets."""
+        is the earliest of the accounts' 7d resets, bounded at the relay max
+        on the wire (the stored fleet value is that earliest reset)."""
+        from cswap_pin import proxy as pp
         now = time.time()
         near, far = now + 86400 * 2, now + 86400 * 4
 
@@ -22447,6 +22449,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         m = re.search(rb"anthropic-ratelimit-unified-reset: (\d+)", got)
         assert m, got
         assert int(m.group(1)) < near, got  # T4519: bounded at the relay max
+        assert pp._fleet_exhausted[0] == near, pp._fleet_exhausted
         assert self.CLAIM + b"seven_day" in got, got
         assert self.CLAIM + b"five_hour" not in got, got
 
@@ -22661,10 +22664,10 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         days_out = time.time() + 86400 * 5
         self._wire(
             monkeypatch, switched=False,
-            fleet={"6": {"five_hour": {"pct": 100.0},
-                         "seven_day": {"pct": 100.0}, "_reset_ts": days_out}},
+            fleet={"6": {"five_hour": {"pct": 100.0,
+                                       "resets_at": time.time() + 1800},
+                         "seven_day": {"pct": 100.0, "resets_at": days_out}}},
         )
-        after_max = None
         got = self._relay()
         after_max = time.time() + pp._WALL_RELAY_MAX_S
         m = re.search(rb"anthropic-ratelimit-unified-reset: (\d+)", got)
@@ -22672,7 +22675,9 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert int(m.group(1)) <= after_max + 1, got
         assert int(m.group(1)) < days_out, got
         assert b"anthropic-ratelimit-unified-status: rejected" in got, got
-        assert self.CLAIM in got, got
+        assert self.CLAIM + b"seven_day" in got, got
+        # the stored fleet value stays uncapped by design
+        assert pp._fleet_exhausted[0] >= days_out - 1, pp._fleet_exhausted
 
     def case_a_short_all_provable_wall_relays_its_reset_unchanged(
         self, monkeypatch,
@@ -22816,27 +22821,23 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert (f"anthropic-ratelimit-unified-reset: {int(days_out)}"
                 .encode() not in got), got
 
-    def case_an_unknown_live_wall_leaves_the_fleet_value_unbounded(
+    def case_an_unknown_live_wall_relays_the_fleet_value_not_the_own_reset(
         self, monkeypatch,
     ):
         """THE CONTROL: a default reset header far past the fleet's own
-        provable value must not engage the minimum — the announced value
-        stays the fleet's own provable worst case, down to the T4519 relay
-        bound (`_WALL_RELAY_MAX_S`), which is the only cap left."""
-        from cswap_pin import proxy as pp
-        days_out = time.time() + 86400 * 5
+        provable value (here under the relay bound) must not engage the
+        minimum — the announced value is the fleet's own provable reset."""
+        fleet_reset = int(time.time()) + 1200
         self._wire(
             monkeypatch, switched=False,
             fleet={"6": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 0.0},
                          "scoped": [{"name": "opus", "pct": 100.0}],
-                         "_reset_ts": days_out}},
+                         "_reset_ts": fleet_reset}},
         )
-        before = time.time()
         got = self._relay()
         m = re.search(rb"anthropic-ratelimit-unified-reset: (\d+)", got)
         assert m, got
-        assert before + pp._WALL_RELAY_MAX_S - 1 <= int(m.group(1)), got
-        assert int(m.group(1)) <= time.time() + pp._WALL_RELAY_MAX_S + 1, got
+        assert int(m.group(1)) == fleet_reset, got
 
     def case_a_debounced_repeat_relays_its_own_wall_not_a_later_walls(
         self, monkeypatch,
