@@ -3300,6 +3300,21 @@ def _connect_ok(status: "str | None") -> bool:
 
 _UPSTREAM_FILE = "upstream.json"
 
+# The routes that carry a model call, read from Claude Code 2.1.352 (T4765): the
+# create, a Message Threads continue turn, the safeguards check. `count_tokens`
+# and `batches` run no model. A turn route's body is the conversation's.
+_TURN_ROUTE = re.compile(r"/v1/messages(/threads/[^/]+/messages)?")
+
+
+def _turn_route(path: str) -> bool:
+    return bool(_TURN_ROUTE.fullmatch(path.split("?", 1)[0].rstrip("/")))
+
+
+def _model_route(path: str) -> bool:
+    return (_turn_route(path) or path.split("?", 1)[0].rstrip("/")
+            == "/v1/messages/evaluate_safeguards")
+
+
 # Registration of THIS client, not ownership of the session.
 _PRESENCE = re.compile(r"^/v1/(code/)?sessions/[^/]+/client/presence(/|$|\?)")
 
@@ -4767,9 +4782,9 @@ def _reply_tee(headers, body, path: str) -> "_ReplyTee | None":
     """The tee for the request ``body``, when `_affinity_capture` kept it and
     awaits its reply (so: a main-thread request of an armed session, held and
     taken into its session's rebuild, or full, and still the session's
-    newest), else None. Takes no lock off the `/v1/messages` path, or while
+    newest), else None. Takes no lock off a turn route, or while
     nothing is held."""
-    if not _affinity_last or path.split("?", 1)[0].rstrip("/") != "/v1/messages":
+    if not _affinity_last or not _turn_route(path):
         return None
     session = next((v for k, v in headers
                     if k.lower() == "x-claude-code-session-id"), "")
@@ -4832,7 +4847,7 @@ def _error_kind(frame: bytes) -> str:
 
 class _SseErrorTap:
     """Wraps `_relay_response`'s tee (``inner``, None for most requests) on a
-    2xx `/v1/messages` reply to say in daemon.log what the status line does
+    2xx model-route reply to say in daemon.log what the status line does
     not: an SSE `error` event under 200 (an overloaded_error mid-stream), or a
     stream that ended `whole` with no `message_stop`. ``head`` leads the line,
     ``auth`` and ``body`` are the request's, for the bearer's fingerprint and
@@ -5133,8 +5148,8 @@ def _cache_aware_report(certdir) -> dict:
 # drops any settings `env` entry naming a variable the host set at spawn, so no
 # configuration reaches it. Its traffic arrives here when the Code tab's
 # HTTPS_PROXY names this proxy (README), and its User-Agent names the
-# entrypoint, so this proxy can re-bill it: `/v1/messages` only (the wall and
-# grant arms of `_relay_response` match that path exactly, so a refusal on
+# entrypoint, so this proxy can re-bill it: model routes only (`_model_route`:
+# the wall and grant arms of `_relay_response` match those, so a refusal on
 # another route could never be converted), never a pinned route.
 _INFERENCE_CACHE: dict = {}
 _UA_ENTRYPOINT = re.compile(r"^\s*claude-cli/\S+\s+\(([^)]*)\)")
@@ -5232,7 +5247,7 @@ _GZIP_REQ_MIN = 4096
 
 
 def _gzip_request_mode(certdir) -> str:
-    """``on``, ``off`` or ``auto``: whether /v1/messages bodies go out gzipped.
+    """``on``, ``off`` or ``auto``: whether model-route bodies go out gzipped.
 
     ``CSWAP_PIN_GZIP_REQUEST_BODIES`` wins, else cswap's ``pin.gzipRequestBodies``
     (cached like `connectors_follow_pin`; a JSON true/false is on/off); anything
@@ -5260,14 +5275,14 @@ def _gzip_request_mode(certdir) -> str:
 
 
 def _gzip_request(certdir, path, headers, body) -> "bytes | None":
-    """The gzipped wire form of a /v1/messages body, or None to send it as is.
+    """The gzipped wire form of a model-route body, or None to send it as is.
 
     A request naming any Content-Encoding, or under 4 KiB, passes through
     byte for byte. The caller keeps the plaintext for capture, tee, trace and
     retries, and sets Content-Encoding and Content-Length itself.
     """
     if (not body or len(body) < _GZIP_REQ_MIN
-            or path.split("?", 1)[0].rstrip("/") != "/v1/messages"
+            or not _model_route(path)
             or any(k.lower() == "content-encoding" for k, _ in headers)):
         return None
     mode = _gzip_request_mode(certdir)
@@ -5370,7 +5385,7 @@ def _follow_token(certdir, path: str, ua: str, headers) -> "str | None":
     left alone (the fail-open the rest of this module uses), and counted by
     reason for `/health`."""
     # the path first: a route that is not followed never reads the switch
-    if (path.split("?", 1)[0].rstrip("/") != "/v1/messages"
+    if (not _model_route(path)
             or ua_entrypoint(ua) not in inference_follow_entrypoints(certdir)):
         return None
     client = key = ""
@@ -21490,9 +21505,9 @@ class PinProxy:
             return
         # INFERENCE IS SUPPOSED TO TAKE SECONDS. Reporting them buried the line
         # that meant something — a `/worker/heartbeat` at 5789ms on the same
-        # machine in the same window. EXACT, not a prefix: `count_tokens` lives
-        # under this route and calls no model, so a slow one is still a stall.
-        if path.split("?", 1)[0].rstrip("/") == "/v1/messages":
+        # machine in the same window. `_model_route`, not a prefix: `count_tokens`
+        # lives under /v1/messages and calls no model, so a slow one is a stall.
+        if _model_route(path):
             return
         # SO IS A CONNECTOR TOOL CALL (it runs as long as the tool does), and
         # its line would spend the cooldown below that a real stall needs. The
@@ -25401,10 +25416,12 @@ class PinProxy:
         # with that slot's stored token. `original_headers` is the client's own
         # copy, for the take-back below.
         inject = None
-        if path.split("?", 1)[0].rstrip("/") == "/v1/messages":
+        if _model_route(path):
             inject = _affinity_pick(getattr(self, "_certdir", None), headers)
-            if _affinity_capture(getattr(self, "_certdir", None), headers,
-                                 body, path, inject):
+            # a turn route only: a safeguards body must not replace the session's
+            if _turn_route(path) and _affinity_capture(
+                    getattr(self, "_certdir", None), headers, body, path,
+                    inject):
                 self._keepalive_ensure()
         if inject:
             headers = _swap_credential(headers, inject[0])
@@ -25899,7 +25916,7 @@ class PinProxy:
             # WHICH BEARER, WHICH MODEL, WHICH BETAS, on an inference
             # response line and only while a trace is armed. See
             # `_messages_trace_tags` for where in the line they go and why.
-            _msgs = path.split("?", 1)[0].rstrip("/") == "/v1/messages"
+            _msgs = _model_route(path)
             _tags = (
                 _messages_trace_tags(headers, body)
                 if _msgs
@@ -26295,8 +26312,11 @@ class PinProxy:
         try:
             req = _rebuilt_create(*rebuilt) if form == "rebuilt" else json.loads(body)
             req.update(max_tokens=_KEEPALIVE_MAX_TOKENS, stream=False)
+            # a `create` goes to the create route, not the continue's threads URL
+            to = (entry[7] if form != "rebuilt" else
+                  "/v1/messages" + "".join(entry[7].partition("?")[1:]))
             status, rheaders, raw = self._keepalive_exchange(
-                entry[7], stored[0], headers,
+                to, stored[0], headers,
                 json.dumps(req, separators=(",", ":")).encode())
         except Exception as exc:  # noqa: BLE001 (a ping never fails a caller)
             return ended(f"error {type(exc).__name__}")
@@ -28288,7 +28308,7 @@ def _bearer_fp(auth: str) -> str:
 
 
 def _messages_trace_tags(headers, body: bytes) -> str:
-    """` ts= bearer= model= beta=` for a `/v1/messages` response line: when
+    """` ts= bearer= model= beta=` for a model-route response line: when
     the request reached the pin, a fingerprint of the bearer it carried, the
     model it asked for and its `anthropic-beta` value. The 2026-10-06
     incident left only rendered text, so nothing said WHICH bearer drew a
@@ -28991,7 +29011,7 @@ def _note_usage_headers(
     status_line: bytes, lines: list[bytes], path: str | None, auth: str,
     kept: "tuple[str, str] | None" = None,
 ) -> None:
-    """Feed a `/v1/messages` reply's own 5h/7d usage headers to cswap's
+    """Feed a model-route reply's own 5h/7d usage headers to cswap's
     usage store — free evidence a fetch would otherwise pay for, and the
     only fresh reading available while an account is walled. See
     ``record_usage_headers`` (``claude_swap.switcher``).
@@ -29016,7 +29036,7 @@ def _note_usage_headers(
     headers are that account's, so they go to ITS slot (and `record_usage_
     headers` writes only that slot's row) with no live-token comparison.
     """
-    if (path or "").split("?", 1)[0].rstrip("/") != "/v1/messages":
+    if not _model_route(path or ""):
         return
     if not (status_line.startswith(b"HTTP/1.1 200")
             or status_line.startswith(b"HTTP/1.1 429")):
@@ -29268,7 +29288,7 @@ def _relay_response(
     taken back above, and what it is handed does not change what the client
     gets.
 
-    ``req_body`` is the `/v1/messages` request's body (None for any other
+    ``req_body`` is the model-route request's body (None for any other
     request): a 2xx reply to it is read by `_SseErrorTap`, which names an error
     event or a missing `message_stop` in daemon.log and changes nothing sent.
 
@@ -29388,7 +29408,7 @@ def _relay_response(
     _grant = False
     if (status_line.startswith(b"HTTP/1.1 403") and not _probe
             and not (reject_on_auth_error or affinity)
-            and (path or "").split("?", 1)[0].rstrip("/") == "/v1/messages"
+            and _model_route(path or "")
             and not _status_has_no_body(status_line, method)
             and _switch_takes_refused()):
         rest, _grant = _grant_refusal(up, lines, rest)
@@ -29436,7 +29456,7 @@ def _relay_response(
     _note_worker_status(path, status_line, certdir)
     if note_hop and _note_hop_trouble(status_line) and on_hop_trouble:
         on_hop_trouble()
-    # Unconditional: `/v1/messages` is never pinned so the `swapped` take-back
+    # Unconditional: a model route is never pinned so the `swapped` take-back
     # above cannot see it (a session-affinity or followed refusal it does, and
     # returns above, so this only reads the client's own account's answer); 401
     # is a rebuild trigger, 429 is not.
@@ -29445,7 +29465,7 @@ def _relay_response(
     # instead of sleeping the wall's own reset window.
     _wall_relay = False
     if (status_line.startswith(b"HTTP/1.1 429") and not _probe
-            and (path or "").split("?", 1)[0].rstrip("/") == "/v1/messages"):
+            and _model_route(path or "")):
         reset = next(
             (l.split(b":", 1)[1].strip() for l in lines[1:]
              if l.lower().startswith(b"anthropic-ratelimit-unified-reset:")),

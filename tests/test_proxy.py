@@ -36070,7 +36070,11 @@ class TestTheLogLineNamesTheHostCheckoutToo:
         pkg = root / pkg
         pkg.mkdir(parents=True)
         (pkg / "__init__.py").write_text("")
-        if head is not None:
+        if head is None:
+            # A wheel lives in an environment, and the walk ends there:
+            # `tmp_path` itself may sit inside a checkout.
+            (root / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        else:
             g = root / ".git"
             g.mkdir()
             (g / "HEAD").write_text(head)
