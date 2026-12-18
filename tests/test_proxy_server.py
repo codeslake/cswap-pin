@@ -21937,6 +21937,37 @@ def _no_5h_headers(seven="0.96") -> bytes:
         % str(seven).encode())
 
 
+# A Message Threads continue turn (Claude Code 2.1.352, T4765).
+_THREADS_URL = "/v1/messages/threads/thrd_01Ab-_9/messages"
+
+
+@pytest.mark.parametrize("path,model", [
+    ("/v1/messages", True),
+    ("/v1/messages/", True),
+    ("/v1/messages?beta=true", True),
+    (_THREADS_URL, True),
+    (_THREADS_URL + "/?beta=true", True),
+    ("/v1/messages/threads/any-other-id/messages", True),
+    ("/v1/messages/evaluate_safeguards", True),
+    ("/v1/messages/evaluate_safeguards?beta=true", True),
+    ("/v1/messages/count_tokens", False),
+    ("/v1/messages/count_tokens?beta=true", False),
+    ("/v1/messages/batches", False),
+    ("/v1/messages/batches/x/cancel", False),
+    ("/v1/messages/threads", False),
+    ("/v1/messages/threads/x", False),
+    ("/v1/messages/threads//messages", False),
+    ("/v1/messages/threads/a/b/messages", False),
+    ("/v1/messagesXYZ", False),
+    ("/v1/other?next=/v1/messages", False),
+    ("", False),
+])
+def test_model_route_table(path, model):
+    from cswap_pin.proxy import _model_route
+
+    assert _model_route(path) is model
+
+
 class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
     """A 429 on /v1/messages sleeps the client for the WHOLE reset window of
     the account it walled; a credential swap underneath that sleep does not
@@ -22347,6 +22378,13 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         self._wire(monkeypatch, switched=True)
         got = self._relay()
         assert got.startswith(b"HTTP/1.1 401"), got[:40]
+
+    def case_a_429_on_a_model_subpath_is_converted_like_the_exact_one(
+            self, monkeypatch):
+        for path in (_THREADS_URL, "/v1/messages/evaluate_safeguards"):
+            self._wire(monkeypatch, switched=True)
+            got = self._relay(path=path)
+            assert got.startswith(b"HTTP/1.1 401"), (path, got[:40])
 
     def case_a_401_carries_no_rate_limit_header(self, monkeypatch):
         """`retry-after` above 60s throws `api_request_retry_after_too_long`
@@ -23162,6 +23200,17 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert num == "7", recorded
         assert headers["anthropic-ratelimit-unified-5h-utilization"] == "0.42", (
             recorded)
+
+    def case_a_threads_url_200_feeds_the_usage_store(self, monkeypatch):
+        self._run_usage_thread_synchronously(monkeypatch)
+        recorded = []
+        self._wire(monkeypatch, switched=True, live_token=self.LIVE,
+                   live_num="7",
+                   record_usage_headers=lambda num, headers:
+                       recorded.append(num))
+        self._relay(path=_THREADS_URL, status=b"200 OK", reset=False,
+                    auth="Bearer " + self.LIVE, extra_headers=self._5H_HEADER)
+        assert recorded == ["7"], recorded
 
     def case_a_reply_with_no_utilization_header_at_all_never_calls_record(
         self, monkeypatch,
@@ -24299,9 +24348,10 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
 
     def case_a_429_off_messages_is_never_touched(self, monkeypatch):
         calls = self._wire(monkeypatch, switched=True)
-        got = self._relay(path="/v1/other")
-        assert got.startswith(b"HTTP/1.1 429"), got
-        assert not calls, "the switch must only ever be tried for /v1/messages"
+        for path in ("/v1/other", "/v1/messages/count_tokens"):
+            got = self._relay(path=path)
+            assert got.startswith(b"HTTP/1.1 429"), (path, got)
+        assert not calls, "the switch must only ever be tried for a model route"
 
     def case_a_wall_with_nowhere_to_land_is_relayed_not_converted(
         self, monkeypatch, certdir,
@@ -25326,6 +25376,13 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
         assert pp._fleet_exhausted == (777.0, "seven_day"), (
             "a refusal says nothing about the fleet's walls, but it wrote "
             f"the fleet-exhausted memo: {pp._fleet_exhausted}")
+
+    def case_a_grant_403_on_a_threads_url_becomes_a_401(self, monkeypatch):
+        log = []
+        self._wire(monkeypatch, log=log)
+        got = self._r403(path=_THREADS_URL)
+        assert got.startswith(b"HTTP/1.1 401"), got[:60]
+        assert len(log) == 1, log
 
     def case_ten_concurrent_grant_403s_make_one_switch(self, monkeypatch):
         """Run twice: with the live token fixed through the fake switch, and
@@ -29722,7 +29779,7 @@ class TestSessionAffinityOnMessages:
 
     @classmethod
     def _turns(cls, certdir, bodies, replies, session="S", got=None,
-               between=None, **headers):
+               between=None, paths=None, **headers):
         """Each of ``bodies`` through a real MITM on `tok-A` as one held
         client session, answered by ``replies`` in order. Returns the
         statuses and the (stopped) upstream, whose heads and bodies it kept;
@@ -29739,7 +29796,8 @@ class TestSessionAffinityOnMessages:
                 if n and between:
                     between()
                 statuses.append(_request_through_proxy(
-                    proxy.port, certdir / "ca.pem", "/v1/messages?beta=true",
+                    proxy.port, certdir / "ca.pem",
+                    paths[n] if paths else "/v1/messages?beta=true",
                     body=b, body_out=got, **cls._held_call(session, **headers)))
             cls._await_settled()
         finally:
@@ -29787,6 +29845,40 @@ class TestSessionAffinityOnMessages:
         assert got["pings"]["forms"] == {"rebuilt": {
             "sent": 1, "hit": 1, "refused": {}, "cost": cost}}, got["pings"]
         assert got["rebuilds"] == {"kept": 3, "dropped": {}}, got["rebuilds"]
+
+    def case_a_threads_url_continue_is_kept_and_pinged_on_the_create_route(
+            self, monkeypatch, certdir):
+        """T4765. The continue turns go to the threads URL; the ping is a
+        `create`, which that URL does not take."""
+        from cswap_pin import proxy as pp
+        bodies, replies, messages = self._talk()
+        self._wire(monkeypatch, certdir)
+        turn = _THREADS_URL + "?beta=true"
+        statuses, _ = self._turns(certdir, bodies, replies, paths=[
+            "/v1/messages?beta=true", turn, turn])
+        assert statuses == [200, 200, 200], statuses
+        assert pp._affinity_last["S"][7] == turn
+        self._age(3400)
+        with self._pair(certdir, reply=self._reply(
+                {"cache_read_input_tokens": 30000})) as (proxy, up):
+            proxy._keepalive_tick()
+        assert up.seen_head.startswith("POST /v1/messages?beta=true HTTP/1.1"), (
+            up.seen_head[:100])
+        assert json.loads(up.seen_body)["messages"] == messages
+
+    def case_a_safeguards_call_is_picked_but_its_body_is_not_kept(
+            self, monkeypatch, certdir):
+        from cswap_pin import proxy as pp
+        main = self._body(tail="main")
+        for path, kept in ((_THREADS_URL, True),
+                           ("/v1/messages/evaluate_safeguards", False)):
+            self._wire(monkeypatch, certdir)
+            self._seed("S", "tok-A")
+            self._send(certdir, [self._call("S")], body=main)
+            _, auths = self._send(certdir, [("tok-B", "S")], path=path,
+                                  body=self._body(tail="other"))
+            assert auths == ["Bearer tok-A"], (path, "not picked", auths)
+            assert (pp._affinity_last["S"][1] != main.encode()) is kept, path
 
     def case_a_reply_is_rebuilt_whatever_frames_it(self, monkeypatch, certdir):
         bodies, replies, messages = self._talk()
@@ -31701,7 +31793,8 @@ class TestInferenceFollows:
         assert not f("/api/oauth/usage", _DESKTOP_UA, on)
         assert not f("/v1/code/sessions", _DESKTOP_UA, on)
         assert not f("/v1/messages/batches", _DESKTOP_UA, on)
-        # The wall and grant arms match /v1/messages exactly, so a followed
+        assert f(_THREADS_URL, _DESKTOP_UA, on)
+        # The wall and grant arms match the model routes only, so a followed
         # count_tokens refusal could never be converted: it is not followed.
         assert not f("/v1/messages/count_tokens", _DESKTOP_UA, on)
 
@@ -33094,6 +33187,13 @@ def test_a_big_messages_body_goes_upstream_gzipped(certdir):
     raw, head = _gzip_round(certdir, body)
     assert "content-encoding: gzip" in head, head
     assert f"content-length: {len(raw)}" in head, head
+    assert gzip.decompress(raw) == body
+
+
+def test_a_big_threads_url_body_goes_upstream_gzipped(certdir):
+    body = json.dumps({"m": "x" * 5000}).encode()
+    raw, head = _gzip_round(certdir, body, path=_THREADS_URL)
+    assert "content-encoding: gzip" in head, head
     assert gzip.decompress(raw) == body
 
 
