@@ -8496,11 +8496,39 @@ class TestChainRediscovery:
             next_srv.close()
             shell_srv.close()
 
+    def case_ensure_proxy_never_takes_the_pin_as_the_hop_over_a_down_one(
+        self, tmp_path, monkeypatch
+    ):
+        """A pinned shell with a bare export while the recorded hop is down:
+        the pin's /health names no upstream, so its own URL must refuse it."""
+        import cswap_pin.proxy as pp
+
+        gone = socket.socket()
+        gone.bind(("127.0.0.1", 0))
+        down = f"http://127.0.0.1:{gone.getsockname()[1]}"
+        gone.close()
+        next_srv, behind, _ = _http_hop(b"200 OK", b"{}")
+        pin_srv, pin, pin_served = _http_hop(b"200 OK", b"{}")
+        try:
+            launch, certdir = _launch_from(pin, tmp_path, monkeypatch)
+            monkeypatch.delenv("CSWAP_PIN_PORT", raising=False)
+            pp.write_daemon_state(
+                certdir, pp.parse_upstream_proxy(pin).port, os.getpid(), "FP")
+            pp.write_upstream_hint(certdir, down, next_hop=behind)
+
+            launch()
+            assert pin_served == []
+            assert pp._read_upstream(certdir, "proxy") == down
+            assert pp._read_upstream(certdir, "next") == behind
+        finally:
+            next_srv.close()
+            pin_srv.close()
+
     def case_ensure_proxy_adopts_a_new_hop_over_a_down_recorded_one(
         self, tmp_path, monkeypatch
     ):
         """The control: a shell hop naming a real upstream replaces a down
-        recorded hop."""
+        recorded hop, and that upstream replaces the down hop's old `next`."""
         import cswap_pin.proxy as pp
 
         gone = socket.socket()
@@ -8513,10 +8541,11 @@ class TestChainRediscovery:
         try:
             launch, certdir = _launch_from(shell, tmp_path, monkeypatch)
             pp.write_daemon_state(certdir, 45678, os.getpid(), "FP")
-            pp.write_upstream_hint(certdir, down)
+            pp.write_upstream_hint(certdir, down, next_hop="http://127.0.0.1:1")
 
             launch()
             assert pp._read_upstream(certdir, "proxy") == shell
+            assert pp._read_upstream(certdir, "next") == upstream
         finally:
             up_srv.close()
             shell_srv.close()

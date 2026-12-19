@@ -11381,8 +11381,13 @@ def ensure_proxy(switcher) -> tuple[int, Path] | None:
         ambient
         and (recorded := _read_upstream(certdir, "proxy"))
         and _hop_address(ambient) != _hop_address(recorded)
-        # A new hop naming the pin (a cache proxy of a pinned shell) loops.
-        and _names_the_pin(certdir, next_hop or _probe_next_hop(ambient))
+        # A new hop that is the pin, or names it (a cache proxy of a pinned
+        # shell), loops. An accepted hop keeps what the probe reported.
+        and (
+            _names_the_pin(certdir, ambient)
+            or _names_the_pin(
+                certdir, next_hop := next_hop or _probe_next_hop(ambient))
+        )
     ):
         ambient = next_hop = observed_next = None
     elif (
