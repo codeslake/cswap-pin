@@ -270,6 +270,17 @@ def _probe_next_hop(
     return nxt
 
 
+def _child_of_pinned(certdir: Path) -> bool:
+    """Whether this shell exports the hop BEHIND a recorded loopback one that
+    is down: what the shell prefix hands a pinned session's children."""
+    first = parse_upstream_proxy(_read_upstream(certdir, "proxy"))
+    return bool(
+        (own := _shell_proxy()) and own == _read_upstream(certdir, "next")
+        and first is not None and first.host in _LOOPBACK
+        and not _port_is_serving(*first.address)
+    )
+
+
 def _launch_cache_hop(
     certdir: Path, preferred: str | None, ask_preferred,
 ) -> "tuple[str, str | None] | None":
@@ -295,6 +306,7 @@ def _launch_cache_hop(
         or (old is not None and old.address == hop.address)
         or hop.port == _self_port(os.environ)
         or _names_the_pin(certdir, shell)
+        or _child_of_pinned(certdir)
     ):
         return None
     # The preferred hop chains through the shell's: that is the outer egress,
@@ -11335,15 +11347,8 @@ def ensure_proxy(switcher) -> tuple[int, Path] | None:
     # this shell exports) is the very record `_launch_cache_hop` repairs.
     # HERE AND NOT IN `_ambient_proxy`: the degraded holder's relay goes through
     # `_ambient_chain` too, and has to dial what it inherited (T2171).
-    first = parse_upstream_proxy(_read_upstream(certdir, "proxy"))
-    child_of_pinned = False
-    if (
-        (own := _shell_proxy()) and own == _read_upstream(certdir, "next")
-        and first is not None and first.host in _LOOPBACK
-        and not _port_is_serving(*first.address)
-    ):
+    if _child_of_pinned(certdir):
         ambient, observed_next = _wired_over_proxy(), None
-        child_of_pinned = True
     # Two independent sources for the hop BEHIND this one, and they fail in
     # different conditions: the probe needs the inner hop to be answering,
     # while the shell's own proxy is visible whether or not it is. Prefer the
@@ -11352,9 +11357,7 @@ def ensure_proxy(switcher) -> tuple[int, Path] | None:
     preferred = ambient or _read_upstream(certdir, "proxy")
     next_hop = _probe_next_hop(preferred, own_proxy=_shell_proxy())
     # THE LAUNCH'S OWN CACHE PROXY GOES FIRST (see `_launch_cache_hop`).
-    if not child_of_pinned and (
-        won := _launch_cache_hop(certdir, preferred, lambda: next_hop)
-    ):
+    if won := _launch_cache_hop(certdir, preferred, lambda: next_hop):
         ambient, next_hop = won
         observed_next = None
     write_upstream_hint(

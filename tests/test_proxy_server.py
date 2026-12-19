@@ -8444,6 +8444,28 @@ class TestChainRediscovery:
             rec_srv.close()
             shell_srv.close()
 
+    def case_a_pinned_sessions_child_never_displaces_a_down_recorded_hop(
+        self, tmp_path, monkeypatch
+    ):
+        """The shell exports the recorded `next` while the recorded hop is
+        down: a pinned session's child, not a new cache proxy."""
+        import cswap_pin.proxy as pp
+
+        gone = socket.socket()
+        gone.bind(("127.0.0.1", 0))
+        down = f"http://127.0.0.1:{gone.getsockname()[1]}"
+        gone.close()
+        behind_srv, behind, served = _http_hop(b"200 OK", b"{}")
+        try:
+            launch, certdir = _launch_from(behind, tmp_path, monkeypatch)
+            pp.write_upstream_hint(certdir, down, next_hop=behind)
+
+            launch()
+            assert pp._launch_cache_hop(certdir, down, lambda: None) is None
+            assert pp._read_upstream(certdir, "proxy") == down
+        finally:
+            behind_srv.close()
+
     def case_heal_takes_a_new_cache_proxy_beside_the_recorded_one(
         self, tmp_path, monkeypatch
     ):
