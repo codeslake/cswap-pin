@@ -4124,8 +4124,8 @@ class TestChainRediscovery:
         hint-writing time and nowhere else, and `--ensure` — what an rc hook
         calls before every `claude` — routes to `heal`, which fills an empty
         hint (T2753) and re-stamps a non-empty one only for a launch's new
-        cache proxy (T4976). So the only chance to learn the outer hop was a launch that happened while the inner one
-        was answering. Miss it once and the chain is single-hop for good.
+        cache proxy (T4976). So the only chance to learn the outer hop was a
+        launch that happened while the inner one was answering. Miss it once and the chain is single-hop for good.
         Measured, and it was the steady state:
 
             upstream.json {"proxy": "http://127.0.0.1:9901", ...} no "next",
@@ -8283,7 +8283,7 @@ class TestChainRediscovery:
             outer_srv.close()
             inner_srv.close()
 
-    def case_ensure_proxy_never_asks_the_shells_hop_while_the_recorded_one_answers(
+    def case_ensure_proxy_asks_the_shells_plain_hop_once_and_keeps_the_record(
         self, tmp_path, monkeypatch
     ):
         """The CONTROL of the launch-time override: the recorded hop names a
@@ -8401,11 +8401,11 @@ class TestChainRediscovery:
         self, tmp_path, monkeypatch
     ):
         """A pinned shell with a bare export: the pin's own /health is a JSON
-        dict too, and must never make the pin its own first hop."""
+        dict too, and must never make the pin its own first hop, nor the hop
+        behind a recorded one that names nothing."""
         import cswap_pin.proxy as pp
 
-        body = json.dumps({"https_proxy": "http://192.0.2.1:3128"}).encode()
-        rec_srv, recorded, _ = _http_hop(b"200 OK", body)
+        rec_srv, recorded, _ = _http_hop(b"200 OK", b"{}")
         pin_srv, pin, pin_served = _http_hop(b"200 OK", b"{}")
         try:
             launch, certdir = _launch_from(pin, tmp_path, monkeypatch)
@@ -8417,6 +8417,7 @@ class TestChainRediscovery:
             launch()
             assert pin_served == []
             assert pp._read_upstream(certdir, "proxy") == recorded
+            assert pp._read_upstream(certdir, "next") is None
         finally:
             rec_srv.close()
             pin_srv.close()
