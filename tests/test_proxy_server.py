@@ -8468,6 +8468,59 @@ class TestChainRediscovery:
         finally:
             behind_srv.close()
 
+    def case_ensure_proxy_never_records_a_hop_naming_the_pin_over_a_down_one(
+        self, tmp_path, monkeypatch
+    ):
+        """The recorded hop is down and the shell exports a cache proxy started
+        from a pinned shell: recording it would loop pin -> it -> pin."""
+        import cswap_pin.proxy as pp
+
+        gone = socket.socket()
+        gone.bind(("127.0.0.1", 0))
+        down = f"http://127.0.0.1:{gone.getsockname()[1]}"
+        gone.close()
+        next_srv, behind, _ = _http_hop(b"200 OK", b"{}")
+        body = json.dumps({"https_proxy": "http://127.0.0.1:45678"}).encode()
+        shell_srv, shell, _ = _http_hop(b"200 OK", body)
+        try:
+            launch, certdir = _launch_from(shell, tmp_path, monkeypatch)
+            pp.write_daemon_state(certdir, 45678, os.getpid(), "FP")
+            pp.write_upstream_hint(certdir, down, next_hop=behind)
+
+            launch()
+            assert pp._read_upstream(certdir, "proxy") == down
+            assert pp._read_upstream(certdir, "next") == behind
+            # `heal`'s recorded path goes through `_launch_cache_hop` alone.
+            assert pp._launch_cache_hop(certdir, down, lambda: None) is None
+        finally:
+            next_srv.close()
+            shell_srv.close()
+
+    def case_ensure_proxy_adopts_a_new_hop_over_a_down_recorded_one(
+        self, tmp_path, monkeypatch
+    ):
+        """The control: a shell hop naming a real upstream replaces a down
+        recorded hop."""
+        import cswap_pin.proxy as pp
+
+        gone = socket.socket()
+        gone.bind(("127.0.0.1", 0))
+        down = f"http://127.0.0.1:{gone.getsockname()[1]}"
+        gone.close()
+        up_srv, upstream, _ = _http_hop(b"200 OK", b"{}")
+        body = json.dumps({"https_proxy": upstream}).encode()
+        shell_srv, shell, _ = _http_hop(b"200 OK", body)
+        try:
+            launch, certdir = _launch_from(shell, tmp_path, monkeypatch)
+            pp.write_daemon_state(certdir, 45678, os.getpid(), "FP")
+            pp.write_upstream_hint(certdir, down)
+
+            launch()
+            assert pp._read_upstream(certdir, "proxy") == shell
+        finally:
+            up_srv.close()
+            shell_srv.close()
+
     def case_ensure_proxy_never_records_the_first_hop_behind_itself(
         self, tmp_path, monkeypatch
     ):
