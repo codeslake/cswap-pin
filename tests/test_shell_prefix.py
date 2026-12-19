@@ -39,6 +39,14 @@ def _proxy():
     return pin_proxy
 
 
+@pytest.fixture(autouse=True)
+def no_host_proxy(monkeypatch):
+    """A launch takes its own exported cache proxy (T4976), so the test host's
+    export must not reach one; a case that needs an export sets it."""
+    for name in ("HTTPS_PROXY", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def state(tmp_path):
     return tmp_path / "state" / "pin-proxy"
