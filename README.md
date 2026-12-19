@@ -6,14 +6,14 @@ account swap.
 
 ## Quick start
 
-1. Install (the commit is tagged `pin-install-85764e7`). This command is the
+1. Install (the commit is the head of [realiti4/claude-swap#210](https://github.com/realiti4/claude-swap/pull/210)). This command is the
    one place the verified pair of versions is stated: the host commit and the
    `cswap-pin` release it was checked with.
 
    ```bash
    uv tool install --force --python 3.12 \
-     "claude-swap[pin] @ git+https://github.com/codeslake/claude-swap@85764e77dc63c02f35caffdf64ddcc5cc61ea0dd" \
-     --with cswap-pin==0.1.338
+     "claude-swap[pin] @ git+https://github.com/codeslake/claude-swap@4574691d2491ebdb930cd0009161582501879e0b" \
+     --with cswap-pin==0.1.428
    ```
 
 2. Log in with `claude`, then add that account to cswap with `cswap add`.
@@ -188,8 +188,10 @@ No cloud account pinned
 
 - **A commit, not a branch.** The fork's `integration` branch is force-pushed,
   so a branch name installs whatever it points at that day. The commit above
-  is tagged `pin-install-85764e7`, so it stays fetchable after `integration`
-  is force-pushed; the URL keeps the full SHA because a tag can move. When you
+  is the head of upstream PR realiti4/claude-swap#210, which GitHub keeps as
+  that PR's `refs/pull/210/head`, so it stays fetchable after `integration` is
+  force-pushed; the URL keeps the full SHA because a PR head moves when the PR
+  is updated. When you
   upgrade, change the commit and the `cswap-pin` version together; the pair in
   Quick start is the one this README was checked against, and the next
   verified pair is announced there.
