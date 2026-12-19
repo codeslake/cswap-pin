@@ -292,8 +292,10 @@ def _launch_cache_hop(
     a shell exporting the OUTER egress records that in front of the cache
     proxy. The shell's loopback export wins when the preferred hop does not
     chain through it and it answers /health as a cache proxy. Never the pin
-    itself, whose /health is a JSON dict too. ``ask_preferred`` returns the
-    preferred hop's own next, and is called only when the two differ.
+    itself, whose /health is a JSON dict too, nor a hop naming the pin as its
+    upstream, which is a loop. A recorded inner hop that gave no answer is not
+    replaced by the `next` behind it. ``ask_preferred`` returns the preferred
+    hop's own next, and is called only when the two differ.
 
     Called by a launch (`ensure_proxy`, `heal`), not from `_ambient_proxy`:
     the degraded holder's relay resolves through that on every CONNECT.
@@ -314,12 +316,24 @@ def _launch_cache_hop(
     behind = parse_upstream_proxy(ask_preferred())
     if behind is not None and behind.address == hop.address:
         return None
+    # Asked and silent (a timeout, or dead) is not "chains nowhere".
+    asked = _hop_address(preferred)
+    if (
+        old is not None and old.host in _LOOPBACK and not old.tls
+        and asked not in _ANSWERED_HEALTH | _ASKED_NOHEALTH
+        and _hop_address(shell) == _hop_address(_read_upstream(certdir, "next"))
+    ):
+        return None
     # No `own_proxy`: the shell's export is the very hop asked.
     nxt = _probe_next_hop(shell)
-    if _hop_address(shell) not in _ANSWERED_HEALTH:
+    if (
+        _hop_address(shell) not in _ANSWERED_HEALTH
+        # A cache proxy started from a pinned shell names the pin as upstream.
+        or _names_the_pin(certdir, nxt)
+    ):
         return None
-    # A cache proxy started from a pinned shell names the pin as its upstream.
-    return shell, None if _names_the_pin(certdir, nxt) else nxt
+    # The recorded string keeps the credential a /health answer leaves out.
+    return shell, preferred if _hop_address(nxt) == asked else nxt
 
 
 def _chain_hops(certdir: Path) -> list[_Chain]:
@@ -386,6 +400,9 @@ def write_upstream_hint(
         # so an authenticated or TLS corporate proxy survived exactly until the
         # next re-pin, then every pinned request 407'd.
         keep_proxy = _read_upstream(certdir, "proxy") or ""
+    # Never the first hop behind itself: the children would get its own port.
+    if _hop_address(keep_next) == _hop_address(keep_proxy):
+        keep_next = ""
     # WHETHER THE HOP IS A CACHE PROXY, kept only as a positive: a stale "yes"
     # hands the programs Claude Code starts no proxy, a stale "no" would hand
     # them the cache proxy's own port. What this process saw wins; else the
@@ -11359,6 +11376,13 @@ def ensure_proxy(switcher) -> tuple[int, Path] | None:
     # THE LAUNCH'S OWN CACHE PROXY GOES FIRST (see `_launch_cache_hop`).
     if won := _launch_cache_hop(certdir, preferred, lambda: next_hop):
         ambient, next_hop = won
+        observed_next = None
+    elif (
+        # Behind the preferred hop, neither the pin nor a cache proxy that was
+        # asked and not taken (it names the pin): both loop.
+        _names_the_pin(certdir, observed_next)
+        or _hop_address(observed_next) in _ANSWERED_HEALTH
+    ):
         observed_next = None
     write_upstream_hint(
         certdir,
