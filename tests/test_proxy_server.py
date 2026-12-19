@@ -4122,10 +4122,10 @@ class TestChainRediscovery:
         `case_the_next_hop_is_probed_from_the_cache_proxys_health` proves a
         LAUNCH records one. One was missing anyway: `_probe_next_hop` ran at
         hint-writing time and nowhere else, and `--ensure` — what an rc hook
-        calls before every `claude` — routes to `heal`, which never re-stamps
-        a non-empty hint and fills an empty one (T2753). So the only chance
-        to learn the outer hop was a launch that happened while the inner one
-        was answering. Miss it once and the chain is single-hop for good.
+        calls before every `claude` — routes to `heal`, which fills an empty
+        hint (T2753) and re-stamps a non-empty one only for a launch's new
+        cache proxy (T4976). So the only chance to learn the outer hop was a
+        launch that happened while the inner one was answering. Miss it once and the chain is single-hop for good.
         Measured, and it was the steady state:
 
             upstream.json {"proxy": "http://127.0.0.1:9901", ...} no "next",
@@ -8283,12 +8283,13 @@ class TestChainRediscovery:
             outer_srv.close()
             inner_srv.close()
 
-    def case_ensure_proxy_never_asks_the_shells_hop_while_the_recorded_one_answers(
+    def case_ensure_proxy_asks_the_shells_plain_hop_once_and_keeps_the_record(
         self, tmp_path, monkeypatch
     ):
-        """The design case stays quiet: the recorded hop answers /health 200
-        and names a third address, so there is no reversed record to find and
-        the shell's own exported hop is never asked anything."""
+        """The CONTROL of the launch-time override: the recorded hop names a
+        third address and the shell's export is a plain egress (400). The
+        shell's hop is asked once (the cost of telling a new cache proxy from
+        an egress) and the record stays (T4976)."""
         import cswap_pin.proxy as pp
 
         body = json.dumps({"https_proxy": "http://192.0.2.1:3128"}).encode()
@@ -8299,19 +8300,18 @@ class TestChainRediscovery:
             pp.write_upstream_hint(certdir, recorded)
 
             launch()
-            assert shell_served == [], "the shell's own hop was asked /health"
+            assert shell_served == [1], "the shell's hop is asked once"
             assert pp._read_upstream(certdir, "proxy") == recorded
         finally:
             rec_srv.close()
             shell_srv.close()
 
-    def case_ensure_proxy_never_asks_the_shells_hop_of_a_recorded_hop_that_did_not_decline(
+    def case_ensure_proxy_takes_the_shells_cache_hop_over_a_recorded_one_naming_nothing(
         self, tmp_path, monkeypatch
     ):
-        """The recorded hop answers 200 without an `https_proxy`: it is a
-        /health server with nothing behind it, not a hop that declared itself
-        a non-/health one, so the shell's hop (which WOULD name it) is never
-        asked and the record is not swapped."""
+        """The recorded hop answers 200 without an `https_proxy`, and the
+        shell's cache proxy names it: the shell's hop goes first and the
+        recorded one behind it (T4976)."""
         import cswap_pin.proxy as pp
 
         rec_srv, recorded, _ = _http_hop(b"200 OK", b"{}")
@@ -8322,18 +8322,20 @@ class TestChainRediscovery:
             pp.write_upstream_hint(certdir, recorded)
 
             launch()
-            assert shell_served == [], "the shell's own hop was asked /health"
-            assert pp._read_upstream(certdir, "proxy") == recorded
+            assert [h.address for h in pp._chain_hops(certdir)] == [
+                pp.parse_upstream_proxy(shell).address,
+                pp.parse_upstream_proxy(recorded).address,
+            ]
         finally:
             rec_srv.close()
             shell_srv.close()
 
-    def case_ensure_proxy_keeps_the_record_when_the_shells_hop_does_not_name_it(
+    def case_ensure_proxy_takes_the_shells_cache_hop_that_names_a_third_address(
         self, tmp_path, monkeypatch
     ):
         """The recorded hop declares itself non-/health (400) and the shell's
-        hop is asked, but it names a THIRD address: not a chain through the
-        recorded hop, so the record is not swapped."""
+        cache proxy names a third address: the launch's own cache proxy is
+        the first hop, the address it names behind it (T4976)."""
         import cswap_pin.proxy as pp
 
         rec_srv, recorded, _ = _http_hop(b"400 Bad Request")
@@ -8344,11 +8346,280 @@ class TestChainRediscovery:
             pp.write_upstream_hint(certdir, recorded)
 
             launch()
-            assert shell_served == [1], "the gate was never reached: no control"
+            assert shell_served == [1]
+            assert pp._read_upstream(certdir, "proxy") == shell
+            assert pp._read_upstream(certdir, "next") == "http://192.0.2.1:3128"
+        finally:
+            rec_srv.close()
+            shell_srv.close()
+
+    def case_ensure_proxy_takes_a_new_cache_proxy_beside_the_serving_old_one(
+        self, tmp_path, monkeypatch
+    ):
+        """A second cache proxy starts beside the recorded one, which still
+        serves, and the launcher exports the new one: the record follows the
+        launch, and is marked a cache proxy (T4976)."""
+        import cswap_pin.proxy as pp
+
+        body = json.dumps({"https_proxy": "http://192.0.2.1:3128"}).encode()
+        old_srv, old, _ = _http_hop(b"200 OK", body)
+        new_srv, new, _ = _http_hop(b"200 OK", body)
+        try:
+            launch, certdir = _launch_from(new, tmp_path, monkeypatch)
+            pp.write_upstream_hint(certdir, old)
+
+            launch()
+            assert pp._read_upstream(certdir, "proxy") == new
+            assert pp._read_upstream(certdir, "cache") == pp._hop_address(new)
+        finally:
+            old_srv.close()
+            new_srv.close()
+
+    def case_ensure_proxy_never_asks_a_hop_the_recorded_one_chains_through(
+        self, tmp_path, monkeypatch
+    ):
+        """The outer egress case: the recorded cache proxy names the shell's
+        hop, so that hop is never asked (a plain proxy logs an error per
+        /health) and the record stays."""
+        import cswap_pin.proxy as pp
+
+        shell_srv, shell, shell_served = _http_hop(b"200 OK", b"{}")
+        body = json.dumps({"https_proxy": shell}).encode()
+        rec_srv, recorded, _ = _http_hop(b"200 OK", body)
+        try:
+            launch, certdir = _launch_from(shell, tmp_path, monkeypatch)
+            pp.write_upstream_hint(certdir, recorded)
+
+            launch()
+            assert shell_served == []
             assert pp._read_upstream(certdir, "proxy") == recorded
         finally:
             rec_srv.close()
             shell_srv.close()
+
+    def case_ensure_proxy_never_takes_the_pin_as_the_shells_cache_hop(
+        self, tmp_path, monkeypatch
+    ):
+        """A pinned shell with a bare export: the pin's own /health is a JSON
+        dict too, and must never make the pin its own first hop, nor the hop
+        behind a recorded one that names nothing."""
+        import cswap_pin.proxy as pp
+
+        rec_srv, recorded, _ = _http_hop(b"200 OK", b"{}")
+        pin_srv, pin, pin_served = _http_hop(b"200 OK", b"{}")
+        try:
+            launch, certdir = _launch_from(pin, tmp_path, monkeypatch)
+            monkeypatch.delenv("CSWAP_PIN_PORT", raising=False)
+            pp.write_daemon_state(
+                certdir, pp.parse_upstream_proxy(pin).port, os.getpid(), "FP")
+            pp.write_upstream_hint(certdir, recorded)
+
+            launch()
+            assert pin_served == []
+            assert pp._read_upstream(certdir, "proxy") == recorded
+            assert pp._read_upstream(certdir, "next") is None
+        finally:
+            rec_srv.close()
+            pin_srv.close()
+
+    def case_ensure_proxy_never_records_the_pin_behind_the_shells_cache_hop(
+        self, tmp_path, monkeypatch
+    ):
+        """A cache proxy started from a pinned shell reports the pin as its
+        upstream: as first hop or behind the recorded one, it loops the pin
+        into itself, so the record keeps the recorded hop alone."""
+        import cswap_pin.proxy as pp
+
+        pin = "http://127.0.0.1:45678"
+        rec_srv, recorded, _ = _http_hop(b"200 OK", b"{}")
+        body = json.dumps({"https_proxy": pin}).encode()
+        shell_srv, shell, _ = _http_hop(b"200 OK", body)
+        try:
+            launch, certdir = _launch_from(shell, tmp_path, monkeypatch)
+            pp.write_daemon_state(certdir, 45678, os.getpid(), "FP")
+            pp.write_upstream_hint(certdir, recorded)
+
+            launch()
+            assert pp._read_upstream(certdir, "proxy") == recorded
+            assert pp._read_upstream(certdir, "next") is None
+        finally:
+            rec_srv.close()
+            shell_srv.close()
+
+    def case_a_pinned_sessions_child_never_displaces_a_down_recorded_hop(
+        self, tmp_path, monkeypatch
+    ):
+        """The shell exports the recorded `next` while the recorded hop is
+        down: a pinned session's child, not a new cache proxy."""
+        import cswap_pin.proxy as pp
+
+        gone = socket.socket()
+        gone.bind(("127.0.0.1", 0))
+        down = f"http://127.0.0.1:{gone.getsockname()[1]}"
+        gone.close()
+        behind_srv, behind, served = _http_hop(b"200 OK", b"{}")
+        try:
+            launch, certdir = _launch_from(behind, tmp_path, monkeypatch)
+            pp.write_upstream_hint(certdir, down, next_hop=behind)
+
+            launch()
+            assert pp._launch_cache_hop(certdir, down, lambda: None) is None
+            assert pp._read_upstream(certdir, "proxy") == down
+        finally:
+            behind_srv.close()
+
+    def case_ensure_proxy_never_records_the_first_hop_behind_itself(
+        self, tmp_path, monkeypatch
+    ):
+        """The shell's cache proxy B is the recorded `next` and names no
+        upstream: B goes first, and must not stay behind itself, where the
+        programs Claude Code starts would be handed B's own port."""
+        import cswap_pin.proxy as pp
+
+        old_srv, old, _ = _http_hop(b"200 OK", b"{}")
+        new_srv, new, _ = _http_hop(b"200 OK", b"{}")
+        try:
+            launch, certdir = _launch_from(new, tmp_path, monkeypatch)
+            pp.write_upstream_hint(certdir, old, next_hop=new)
+
+            launch()
+            assert pp._read_upstream(certdir, "proxy") == new
+            assert pp._read_upstream(certdir, "next") is None
+            assert new not in (certdir / "shell-prefix.proxy").read_text()
+        finally:
+            old_srv.close()
+            new_srv.close()
+
+    def case_ensure_proxy_keeps_a_silent_inner_hop_over_its_own_outer_one(
+        self, tmp_path, monkeypatch
+    ):
+        """The recorded hop accepts and never answers (it missed its probe),
+        and the shell exports the recorded `next`: an inner hop is not
+        replaced by its own outer hop."""
+        import functools
+
+        import cswap_pin.proxy as pp
+
+        silent = socket.socket()
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(8)
+        inner = f"http://127.0.0.1:{silent.getsockname()[1]}"
+        outer_srv, outer, _ = _http_hop(b"200 OK", b"{}")
+        try:
+            real_probe = pp._probe_next_hop
+            launch, certdir = _launch_from(outer, tmp_path, monkeypatch)
+            monkeypatch.setattr(
+                pp, "_probe_next_hop",
+                functools.partial(real_probe, timeout=3))
+            pp.write_upstream_hint(certdir, inner, next_hop=outer)
+
+            launch()
+            assert pp._read_upstream(certdir, "proxy") == inner
+        finally:
+            silent.close()
+            outer_srv.close()
+
+    def case_ensure_proxy_keeps_the_displaced_hops_credential_behind_it(
+        self, tmp_path, monkeypatch
+    ):
+        """The shell's cache proxy names the displaced hop without its
+        credential: the recorded string goes behind it (6882848)."""
+        import cswap_pin.proxy as pp
+
+        rec_srv, bare, _ = _http_hop(b"400 Bad Request")
+        recorded = bare.replace("//", "//user:pw@")
+        body = json.dumps({"https_proxy": bare}).encode()
+        shell_srv, shell, _ = _http_hop(b"200 OK", body)
+        try:
+            launch, certdir = _launch_from(shell, tmp_path, monkeypatch)
+            pp.write_upstream_hint(certdir, recorded)
+
+            launch()
+            assert pp._read_upstream(certdir, "proxy") == shell
+            assert pp._read_upstream(certdir, "next") == recorded
+        finally:
+            rec_srv.close()
+            shell_srv.close()
+
+    @staticmethod
+    def _heal_from(shell_proxy, recorded, tmp_path, monkeypatch):
+        """Record `recorded`, then `heal` from a shell exporting
+        `shell_proxy`; returns the certdir."""
+        import functools
+
+        import claude_swap.paths as paths
+        import cswap_pin.proxy as pp
+
+        certdir = tmp_path / "pin-proxy"
+        certdir.mkdir()
+        pp.save_pin(tmp_path, "a@example.com", "org-1")
+        (tmp_path / "sequence.json").write_text(json.dumps(
+            {"accounts": {"1": {"email": "a@example.com"}}}))
+        cfg = tmp_path / ".claude.json"
+        cfg.write_text("{}")
+        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
+        monkeypatch.setenv("HTTPS_PROXY", shell_proxy)
+        monkeypatch.delenv("CSWAP_PIN_PORT", raising=False)
+        monkeypatch.setattr(pp, "_spawn_daemon", lambda *a, **k: 45678)
+        monkeypatch.setattr(pp, "_ASKED_NOHEALTH", set())
+        monkeypatch.setattr(pp, "_ANSWERED_HEALTH", set())
+        monkeypatch.setattr(
+            pp, "_probe_next_hop",
+            functools.partial(pp._probe_next_hop, timeout=10))
+        pp.write_upstream_hint(certdir, recorded)
+        pp.heal(tmp_path)
+        return certdir
+
+    def case_heal_takes_a_new_cache_proxy_beside_the_recorded_one(
+        self, tmp_path, monkeypatch
+    ):
+        """`cswap pin --ensure`, what the rc hook runs, follows the launch's
+        own cache proxy too (T4976)."""
+        import cswap_pin.proxy as pp
+
+        body = json.dumps({"https_proxy": "http://192.0.2.1:3128"}).encode()
+        old_srv, old, _ = _http_hop(b"200 OK", body)
+        new_srv, new, _ = _http_hop(b"200 OK", body)
+        try:
+            certdir = self._heal_from(new, old, tmp_path, monkeypatch)
+            assert pp._read_upstream(certdir, "proxy") == new
+            assert pp._read_upstream(certdir, "cache") == pp._hop_address(new)
+        finally:
+            old_srv.close()
+            new_srv.close()
+
+    def case_heal_keeps_a_serving_cache_hop_over_a_plain_export(
+        self, tmp_path, monkeypatch
+    ):
+        import cswap_pin.proxy as pp
+
+        body = json.dumps({"https_proxy": "http://192.0.2.1:3128"}).encode()
+        rec_srv, recorded, _ = _http_hop(b"200 OK", body)
+        shell_srv, shell, _ = _http_hop(b"400 Bad Request")
+        try:
+            certdir = self._heal_from(shell, recorded, tmp_path, monkeypatch)
+            assert pp._read_upstream(certdir, "proxy") == recorded
+        finally:
+            rec_srv.close()
+            shell_srv.close()
+
+    def case_heal_never_takes_the_pins_port_from_the_shell(
+        self, tmp_path, monkeypatch
+    ):
+        import cswap_pin.proxy as pp
+
+        rec_srv, recorded, _ = _http_hop(b"200 OK", b"{}")
+        pin_srv, pin, pin_served = _http_hop(b"200 OK", b"{}")
+        try:
+            monkeypatch.setattr(
+                pp, "configured_port",
+                lambda _c: pp.parse_upstream_proxy(pin).port)
+            certdir = self._heal_from(pin, recorded, tmp_path, monkeypatch)
+            assert pin_served == []
+            assert pp._read_upstream(certdir, "proxy") == recorded
+        finally:
+            rec_srv.close()
+            pin_srv.close()
 
 
 class TestTheTitleSweepSaysWhyItDidNothing:
