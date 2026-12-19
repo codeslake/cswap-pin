@@ -176,8 +176,8 @@ def _probe_next_hop(
 
     ``own_proxy`` is the proxy THIS CALLER's own environment already named,
     unrelated to any probing. Passed only by ``ensure_proxy``, at its probe
-    of the ambient hop (its one probe of the shell's own export omits it, and
-    says why there): a shell that
+    of the ambient hop (`_launch_cache_hop`'s probe of the shell's own export
+    omits it, and says why there): a shell that
     DOES export HTTPS_PROXY (an ssh shell forwarding the machine-wide egress
     is the common shape of that) would, when that is also the hop about to
     be probed, send a /health it already knows will 400 on every launch (a
@@ -220,13 +220,11 @@ def _probe_next_hop(
     # leaves a 4xx hop getting one /health per launch, forever, because a
     # launch is a fresh process and `_ASKED_NOHEALTH` cannot amortise across
     # launches (see that set's own comment above for why nothing on disk
-    # covers it either). One differing-export shape ends after one /health: a
-    # shell exporting the inner cache proxy over a record of the outer hop is
-    # re-recorded by `ensure_proxy`. Its mirror does not: a generic loopback
-    # intercepting proxy recorded as the hop that 4xxs /health, in front of
-    # the outer hop, launched from a shell exporting the outer hop, never
-    # swaps, and each launch adds one loopback request to that outer hop,
-    # answered at once. No replacement is built here for the rest.
+    # covers it either). A shell exporting an inner cache proxy over a record
+    # of another hop ends after one /health: `_launch_cache_hop` re-records it.
+    # A generic loopback proxy recorded in front of the outer hop, launched
+    # from a shell exporting that outer hop, never swaps, and each launch adds
+    # one loopback request to each, answered at once.
     own = parse_upstream_proxy(own_proxy)
     if own is not None and own.address == hop.address:
         return None
@@ -270,6 +268,46 @@ def _probe_next_hop(
     if parsed is None or parsed.address == hop.address:
         return None
     return nxt
+
+
+def _launch_cache_hop(
+    certdir: Path, preferred: str | None, ask_preferred,
+) -> "tuple[str, str | None] | None":
+    """``(shell_value, its_next)`` when this launch's own exported proxy should
+    replace ``preferred``, the hop recorded or displaced earlier; else None.
+
+    A recorded hop that still accepts connections is not thereby the inner
+    link: a new cache proxy can start beside the old one, and a first pin from
+    a shell exporting the OUTER egress records that in front of the cache
+    proxy. The shell's loopback export wins when the preferred hop does not
+    chain through it and it answers /health as a cache proxy. Never the pin
+    itself, whose /health is a JSON dict too. ``ask_preferred`` returns the
+    preferred hop's own next, and is called only when the two differ.
+
+    Called by a launch (`ensure_proxy`, `heal`), not from `_ambient_proxy`:
+    the degraded holder's relay resolves through that on every CONNECT.
+    """
+    shell = _shell_proxy()
+    hop = parse_upstream_proxy(shell)
+    old = parse_upstream_proxy(preferred)
+    if (
+        hop is None or hop.host not in _LOOPBACK or hop.tls
+        or (old is not None and old.address == hop.address)
+        or hop.port == _self_port(os.environ)
+        or _names_the_pin(certdir, shell)
+    ):
+        return None
+    # The preferred hop chains through the shell's: that is the outer egress,
+    # and it is not asked (privoxy logs an error for every /health).
+    behind = parse_upstream_proxy(ask_preferred())
+    if behind is not None and behind.address == hop.address:
+        return None
+    # No `own_proxy`: the shell's export is the very hop asked.
+    nxt = _probe_next_hop(shell)
+    if _hop_address(shell) not in _ANSWERED_HEALTH:
+        return None
+    # A cache proxy started from a pinned shell names the pin as its upstream.
+    return shell, None if _names_the_pin(certdir, nxt) else nxt
 
 
 def _chain_hops(certdir: Path) -> list[_Chain]:
@@ -1954,21 +1992,34 @@ def heal(backup_root: Path, identity: dict | None = None,
         except Exception:  # noqa: BLE001 — a launch must never fail on the pin
             pass
 
-    # AN EMPTY EGRESS RECORD IS FILLED HERE, NEVER CHANGED (T2753). A pin first
+    # AN EMPTY EGRESS RECORD IS FILLED HERE (T2753). A pin first
     # set from a plain ssh shell records `proxy ""`, and `cswap pin --ensure`
     # (this function) never wrote it, so the daemon dialed direct for ever until
     # a re-pin from a proxy-exporting shell. Recorded as `ensure_proxy`'s hint
     # block does: a recorded value is never touched (6882848 keeps a credential
-    # URL; the outer-first re-record stays there), no /health is asked
-    # (`learn_next_hop` fills `next`), and the pin itself is never recorded:
-    # `_ambient_proxy` skips it by CSWAP_PIN_PORT, a bare `export HTTPS_PROXY`
-    # lacks that, so `_names_the_pin` reads the daemon's own record too.
-    if account_num and not _read_upstream(certdir, "proxy"):
+    # URL) except by a launch whose own export is a loopback cache proxy the
+    # recorded hop does not chain through (`_launch_cache_hop`; on the usual
+    # rc-hook path the two are equal and nothing is asked). Filling asks no
+    # /health (`learn_next_hop` fills `next`), and the pin itself is never
+    # recorded: `_ambient_proxy` skips it by CSWAP_PIN_PORT, a bare
+    # `export HTTPS_PROXY` lacks that, so `_names_the_pin` reads the daemon's
+    # own record too.
+    if account_num:
         try:
-            hop = _ambient_proxy(certdir=certdir)
-            if hop and not _names_the_pin(certdir, hop):
+            recorded = _read_upstream(certdir, "proxy")
+            hop = nxt = None
+            if not recorded:
+                hop = _ambient_proxy(certdir=certdir)
+                if _names_the_pin(certdir, hop):
+                    hop = None
+            elif won := _launch_cache_hop(
+                certdir, recorded, lambda: _probe_next_hop(recorded),
+            ):
+                hop, nxt = won
+            if hop:
                 write_upstream_hint(
-                    certdir, hop, os.environ.get("NODE_EXTRA_CA_CERTS"))
+                    certdir, hop, os.environ.get("NODE_EXTRA_CA_CERTS"),
+                    next_hop=nxt)
         except Exception:  # noqa: BLE001 — a launch must never fail on the pin
             pass
 
@@ -2868,7 +2919,10 @@ def _ambient_proxy(
     # HTTPS_PROXY at THAT; an ordinary shell, and every ssh shell, only has the
     # machine-wide egress proxy the launcher itself chains to. Prefer the
     # recorded one when it is still serving — it is the inner link, and it
-    # reaches this one anyway. Two places can name the inner proxy: what our
+    # reaches this one anyway. A launch whose own export is a new cache proxy
+    # overrides this in `ensure_proxy` and `heal` (`_launch_cache_hop`), not
+    # here, where the degraded relay resolves on every CONNECT.
+    # Two places can name the inner proxy: what our
     # env block displaced on a previous launch, and what a previous launch
     # recorded as the chain.
     for prev in (_wired_over_proxy(), _recorded_upstream(certdir)):
@@ -11278,45 +11332,31 @@ def ensure_proxy(switcher) -> tuple[int, Path] | None:
     # ONLY WHILE THE RECORDED HOP IS A LOOPBACK ONE THAT IS DOWN: serving, it
     # outranks the shell's export in `_ambient_proxy` and nothing is adopted;
     # and a record the wrong way round (outer first, `next` the inner hop that
-    # this shell exports) is the very record the swap below repairs.
+    # this shell exports) is the very record `_launch_cache_hop` repairs.
     # HERE AND NOT IN `_ambient_proxy`: the degraded holder's relay goes through
     # `_ambient_chain` too, and has to dial what it inherited (T2171).
     first = parse_upstream_proxy(_read_upstream(certdir, "proxy"))
+    child_of_pinned = False
     if (
         (own := _shell_proxy()) and own == _read_upstream(certdir, "next")
         and first is not None and first.host in _LOOPBACK
         and not _port_is_serving(*first.address)
     ):
         ambient, observed_next = _wired_over_proxy(), None
+        child_of_pinned = True
     # Two independent sources for the hop BEHIND this one, and they fail in
     # different conditions: the probe needs the inner hop to be answering,
     # while the shell's own proxy is visible whether or not it is. Prefer the
     # probe (it is what the hop reports about itself) and fall back to what
     # this launch observed directly.
-    next_hop = _probe_next_hop(
-        ambient or _read_upstream(certdir, "proxy"), own_proxy=_shell_proxy(),
-    )
-    # A RECORD THE WRONG WAY ROUND. A first pin from a shell exporting the
-    # OUTER hop records it, and `_ambient_proxy` then keeps preferring it over
-    # the inner cache proxy a later shell exports: the chain is [outer, inner]
-    # and every pinned request skips the cache proxy, silently. Detected only
-    # when the recorded hop DECLARED itself a non-/health 4xx hop (it is in
-    # `_ASKED_NOHEALTH` now: what it said, never what it is) and the shell's
-    # hop names it as its own upstream. Re-record [shell's hop, recorded hop].
-    if next_hop is None and observed_next:
-        hop = parse_upstream_proxy(ambient)
-        if f"{hop.host}:{hop.port}" in _ASKED_NOHEALTH:
-            # `own_proxy` is deliberately NOT passed: it would refuse exactly
-            # this probe, since the shell's own export is the hop asked. The
-            # recorded hop has just declared itself a 4xx non-/health hop, so
-            # this is the only moment asking the shell's export can learn
-            # anything. After a swap the next launch from this shell sees
-            # recorded == shell and probes nothing new; with no swap (the
-            # shape `_probe_next_hop`'s ponytail ceiling names) every launch
-            # asks the shell's hop once more.
-            behind = parse_upstream_proxy(_probe_next_hop(observed_next))
-            if behind is not None and behind.address == hop.address:
-                ambient, next_hop = observed_next, ambient
+    preferred = ambient or _read_upstream(certdir, "proxy")
+    next_hop = _probe_next_hop(preferred, own_proxy=_shell_proxy())
+    # THE LAUNCH'S OWN CACHE PROXY GOES FIRST (see `_launch_cache_hop`).
+    if not child_of_pinned and (
+        won := _launch_cache_hop(certdir, preferred, lambda: next_hop)
+    ):
+        ambient, next_hop = won
+        observed_next = None
     write_upstream_hint(
         certdir,
         ambient,
@@ -26783,8 +26823,8 @@ class PinProxy:
         THE RECORD HAS TO BE ABLE TO GROW AFTER THE LAUNCH THAT MADE IT.
         `_probe_next_hop` runs at hint-writing time and nowhere else, and
         `cswap pin --ensure` — what an rc hook calls before every `claude` —
-        routes to `heal`, which never re-stamps a non-empty hint and fills an
-        empty one (T2753). So the only chance
+        routes to `heal`, which fills an empty hint (T2753) and re-stamps a
+        non-empty one only for a launch's new cache proxy. So the only chance
         to learn the outer hop was a launch that happened while the inner one
         was answering. Miss it once and the chain is single-hop for good.
 
