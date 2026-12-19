@@ -6,9 +6,10 @@ account swap.
 
 ## Quick start
 
-1. Install (the commit is the head of [realiti4/claude-swap#210](https://github.com/realiti4/claude-swap/pull/210)). This command is the
-   one place the verified pair of versions is stated: the host commit and the
-   `cswap-pin` release it was checked with.
+1. Install (the commit is on the fork's `feat/pin-package-seam` branch,
+   [realiti4/claude-swap#210](https://github.com/realiti4/claude-swap/pull/210)).
+   This command is the one place the verified pair of versions is stated: the
+   host commit and the `cswap-pin` release it was checked with.
 
    ```bash
    uv tool install --force --python 3.12 \
@@ -181,20 +182,19 @@ verified versions are stated.
 
 ```console
 $ cswap --version
-cswap 0.27.0b1
+cswap 1.8.0b1
 $ cswap pin
 No cloud account pinned
 ```
 
 - **A commit, not a branch.** The fork's `integration` branch is force-pushed,
   so a branch name installs whatever it points at that day. The commit above
-  is the head of upstream PR realiti4/claude-swap#210, which GitHub keeps as
-  that PR's `refs/pull/210/head`, so it stays fetchable after `integration` is
-  force-pushed; the URL keeps the full SHA because a PR head moves when the PR
-  is updated. When you
-  upgrade, change the commit and the `cswap-pin` version together; the pair in
-  Quick start is the one this README was checked against, and the next
-  verified pair is announced there.
+  is on the fork's `feat/pin-package-seam` branch, the branch of upstream PR
+  realiti4/claude-swap#210, so it stays fetchable after `integration` is
+  force-pushed; the URL keeps the full SHA because that branch moves when the
+  PR is updated. When you upgrade, change the commit and the `cswap-pin`
+  version together; the pair in Quick start is the one this README was checked
+  against, and the next verified pair is announced there.
 - **`--python 3.12`**, because claude-swap needs 3.12 or newer and without the
   flag uv takes whichever interpreter it finds first. Under a narrowed `PATH`
   that was a 3.11, and the install failed. With the flag uv uses a 3.12 it
@@ -225,13 +225,13 @@ its own is safe: it runs `uv tool upgrade claude-swap`, which keeps the pinned
 commit (measured: `Nothing to upgrade`).
 
 **Do not run a plain `uv tool install claude-swap` over it either**, the line
-a bootstrap script usually carries. Measured with uv 0.12.18 over the install
-line in Quick start: it exits 0, keeps the fork's code (`cswap 0.27.0b1`),
-rewrites the tool's record to PyPI's `claude-swap`, and uninstalls `cswap-pin` and
-`cryptography` from the tool. The pin can then no longer respawn its daemon,
-and the first `cswap pin --ensure` that finds the daemon dead removes the
-wiring. Re-install only with the `git+...@<sha>` line, and make a bootstrap
-script install claude-swap only when it is missing:
+a bootstrap script usually carries. Measured with uv 0.12.18 over an earlier
+install line from Quick start (host `0.27.0b1`): it exits 0, keeps the fork's
+code, rewrites the tool's record to PyPI's `claude-swap`, and uninstalls
+`cswap-pin` and `cryptography` from the tool. The pin can then no longer
+respawn its daemon, and the first `cswap pin --ensure` that finds the daemon
+dead removes the wiring. Re-install only with the `git+...@<sha>` line, and
+make a bootstrap script install claude-swap only when it is missing:
 
 ```sh
 [ -d "$(uv --color never tool dir)/claude-swap" ] || uv tool install -q claude-swap
