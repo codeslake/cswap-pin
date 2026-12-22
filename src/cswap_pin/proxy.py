@@ -28907,7 +28907,11 @@ def _switch_off_walled_account(
                 # every slot still inside the pin's bar, never the live one,
                 # so cswap marks them and leaves the live account where it
                 # is (no usage fetch, no probe, no credential write).
-                if _refused_slots.get(slot, 0.0) > time.time():
+                # A report made while this request waited may have moved cswap
+                # off `slot`: what is known of it then says nothing about the
+                # live account. An unreadable look leaves it standing.
+                if _refused_slots.get(slot, 0.0) > time.time() and (
+                        report is None or _live_account_slot() in (None, slot)):
                     log(
                         f"{said} — the live slot is itself refused, relaying "
                         f"{relay_no}")
@@ -28943,6 +28947,8 @@ def _switch_off_walled_account(
             walled = not grant and (
                 _walled_slots.get(slot, 0.0) > time.time()
                 or report is not None and _marked_walled(slot))
+            if walled and report is not None:  # the refusal's second look
+                walled = _live_account_slot() in (None, slot)
             if walled:
                 cap_epoch = _walled_slots.get(slot)
             # UNKNOWN HEADROOM NO LONGER FAILS CLOSED HERE. It used to: a
@@ -29072,11 +29078,12 @@ def _switch_off_walled_account(
                     return False
             if moved and not grant:
                 _fleet_exhausted = _FLEET_OPEN
-            elif not grant:
-                earliest, all_provable, claim = _fleet_earliest_provable_reset()
+            elif not grant and (until is not None
+                                or _fleet_exhausted[0] <= time.time()):
+                earliest, _, claim = _fleet_earliest_provable_reset()
                 if until is None and earliest is not None:
-                    until = earliest if all_provable else min(
-                        earliest, time.time() + _EXHAUSTED_RESET_CAP_S)
+                    # Nobody said the fleet is full: look again within the cap.
+                    until = min(earliest, time.time() + _EXHAUSTED_RESET_CAP_S)
                 _fleet_exhausted = (
                     _FLEET_OPEN if until is None else (until, claim))
             if not told:

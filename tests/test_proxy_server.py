@@ -26806,7 +26806,7 @@ class TestALimitOrRefusalRescuesTheSession:
     def case_a_stale_bearer_beside_a_marked_full_live_account_gets_no_401(
             self, monkeypatch):
         for host in self._report_host(monkeypatch):
-            host.fill("1", 600)
+            host.fill("1", 200)  # inside the cap, so it is relayed as it is
             host.fill("2", 900)
             host.live = "2"
             host.marked.add("2")
@@ -26915,7 +26915,7 @@ class TestALimitOrRefusalRescuesTheSession:
             assert b"anthropic-ratelimit-" not in got, got
         # no time from cswap: the fleet's earliest provable reset, if any
         for host in self._report_host(monkeypatch, auto=False):
-            host.fill("1", 600)
+            host.fill("1", 200)
             host.until = lambda: None
             got = host.send("1")
             assert head + b"%d\r\n" % host.full["1"] in got, got
@@ -26979,6 +26979,135 @@ class TestALimitOrRefusalRescuesTheSession:
                 f"(until={until}), relaying" in line
                 for line in host.log), host.log
             assert not any("token-" in line for line in host.log), host.log
+
+
+class TestASessionThatWaitedOutAReport:
+    """A session whose live-slot read is older than the report it waited for,
+    and the reset a client is told when cswap gave no time."""
+
+    def test_all(self, request, tmp_path_factory):
+        run_cases(self, request, tmp_path_factory)
+
+    RESET = b"anthropic-ratelimit-unified-reset: "
+
+    def _sent_reset(self, got):
+        assert got.startswith(b"HTTP/1.1 429") and self.RESET in got, got
+        return int(got.split(self.RESET, 1)[1].split(b"\r\n", 1)[0])
+
+    @staticmethod
+    def _behind(monkeypatch, host):
+        """A request on live slot 2's bearer and, while its report runs, one on
+        slot 1's, which has read the live slot and waits for the lock. Returns
+        both answers."""
+        from cswap_pin import proxy as pp
+        read, real = threading.Event(), pp._slot_occupant
+        got = {}
+        waiter = threading.Thread(
+            target=lambda: got.__setitem__("s", host.send("1", session="s")))
+
+        def _occupant(*a):
+            if threading.current_thread() is waiter:
+                read.set()
+            return real(*a)
+
+        class _Hold:
+            def wait(self, timeout):
+                if not waiter.ident:
+                    waiter.start()
+                    assert read.wait(timeout)
+
+        monkeypatch.setattr(pp, "_slot_occupant", _occupant)
+        host.live, host.hold = "2", _Hold()
+        got["a"] = host.send("2", session="a")
+        waiter.join(10)
+        return got["a"], got["s"]
+
+    def case_a_wall_report_that_moved_cswap_gets_the_waiter_a_401(
+            self, monkeypatch):
+        host = _RescueHost(monkeypatch, "report")
+        host.fill("1", 900)
+        host.fill("2", 600)
+        first, waited = self._behind(monkeypatch, host)
+        assert first.startswith(b"HTTP/1.1 401"), first[:60]
+        assert waited.startswith(b"HTTP/1.1 401"), waited[:60]
+        assert host.moves == [("2", "3")] and len(host.reports) == 1, (
+            host.moves, host.reports)
+
+    def case_a_refusal_report_that_moved_cswap_gets_the_waiter_a_401(
+            self, monkeypatch):
+        host = _RescueHost(monkeypatch, "report")
+        host.refusing.update(("1", "2"))
+        host.barred.add("1")
+        first, waited = self._behind(monkeypatch, host)
+        assert first.startswith(b"HTTP/1.1 401"), first[:60]
+        assert waited.startswith(b"HTTP/1.1 401"), waited[:60]
+        assert host.moves == [("2", "3")] and len(host.reports) == 1, (
+            host.moves, host.reports)
+
+    def case_a_report_that_moved_nothing_relays_the_waiter(self, monkeypatch):
+        host = _RescueHost(monkeypatch, "report", auto=False)
+        host.fill("1", 900)
+        host.fill("2", 600)
+        first, waited = self._behind(monkeypatch, host)
+        assert first.startswith(b"HTTP/1.1 429"), first[:60]
+        assert waited.startswith(b"HTTP/1.1 429"), waited[:60]
+        assert len(host.reports) == 1, host.reports
+        host = _RescueHost(monkeypatch, "report", auto=False)
+        host.refusing.update(("1", "2"))
+        first, waited = self._behind(monkeypatch, host)
+        assert first.startswith(b"HTTP/1.1 403"), first[:60]
+        assert waited.startswith(b"HTTP/1.1 403"), waited[:60]
+        assert len(host.reports) == 1, host.reports
+
+    def case_an_unreadable_second_look_relays_as_before(self, monkeypatch):
+        from cswap_pin import proxy as pp
+        host = _RescueHost(monkeypatch, "report")
+        host.fill("1", 600)
+        host.live = "2"
+        host.marked.add("2")
+        reads = iter(["2"])
+        monkeypatch.setattr(pp, "_live_account_slot",
+                            lambda: next(reads, None))
+        got = host.send("1")
+        assert got.startswith(b"HTTP/1.1 429"), got[:60]
+
+    def case_no_time_from_cswap_is_looked_at_again_within_the_cap(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        # nothing reported: nothing yet, then an earlier answer's time passed
+        for earlier in (0.0, time.time() - 5):
+            host = _RescueHost(monkeypatch, "report")
+            host.fill("1", 2000)
+            host.fill("2", 2000)
+            host.live = "2"
+            host.marked.add("2")
+            monkeypatch.setattr(pp, "_fleet_exhausted", (earlier, "five_hour"))
+            before = time.time()
+            sent = self._sent_reset(host.send("1"))
+            assert before + 290 < sent <= time.time() + 300, sent - before
+            assert not host.reports, host.reports
+        # reported, and the answer had no time
+        host = _RescueHost(monkeypatch, "report", auto=False)
+        host.fill("1", 2000)
+        host.until = lambda: None
+        before = time.time()
+        sent = self._sent_reset(host.send("1"))
+        assert before + 290 < sent <= time.time() + 300, sent - before
+
+    def case_an_earlier_answers_time_still_ahead_is_kept(self, monkeypatch):
+        host = _RescueHost(monkeypatch, "report", auto=False)
+        host.fill("1", 1800)
+        until = int(time.time()) + 1200
+        host.until = lambda: until
+        assert self._sent_reset(host.send("1")) == until
+        host.until = lambda: None
+        own = host.full["1"]
+        got = host.send("1", session="s2", reset=b"%d" % (own + 1))
+        assert self._sent_reset(got) == until and len(host.reports) == 2
+        host.live = "2"
+        host.marked.add("2")
+        got = host.send("1", session="s3", reset=b"%d" % (own + 2))
+        assert self._sent_reset(got) == until and len(host.reports) == 2
 
 
 class TestTheEvidenceSurvivesAHandover:
