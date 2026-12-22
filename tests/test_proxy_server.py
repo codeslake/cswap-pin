@@ -22338,7 +22338,9 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
     RESET_HEADER_2 = b"anthropic-ratelimit-unified-reset: 8888888888"
     RETRY_AFTER = b"retry-after: 3600"
     CLAIM = b"anthropic-ratelimit-unified-representative-claim: "
-    UNIFIED_STATUS = b"anthropic-ratelimit-unified-status: allowed_warning"
+    # `rejected` is what makes a 429 a quota wall. Two spaces, so the upstream's
+    # own line is never byte-equal to the one the pin writes itself.
+    UNIFIED_STATUS = b"anthropic-ratelimit-unified-status:  rejected"
     SHOULD_RETRY = b"x-should-retry: true"
     LIVE = "live-account-token"
     HEADROOM = {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 20.0}}
@@ -22752,6 +22754,94 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert self.RESET_HEADER not in got, got[:80]
         assert self.UNIFIED_STATUS not in got, got[:80]
         assert self.SHOULD_RETRY not in got, got[:80]
+
+    # --- a 429 that is no quota wall ------------------------------------
+
+    # A long-context-credits refusal: a reset (the month's end), no status.
+    CREDITS_RESET = b"anthropic-ratelimit-unified-reset: 1798761600"
+    CREDITS_HEADS = (
+        b"anthropic-ratelimit-unified-overage-disabled-reason: "
+        b"org_level_disabled",
+        b"x-should-retry: false",
+    )
+    CREDITS_BODY = (b'{"type":"error","error":{"type":"rate_limit_error",'
+                    b'"message":"Usage credits are required for long context '
+                    b'requests."}}')
+
+    def case_a_429_with_no_rejected_status_is_relayed_untouched(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        calls = self._wire(monkeypatch, switched=True, live_token=self.LIVE,
+                           usage=self.HEADROOM)
+        reason, retry = self.CREDITS_HEADS
+        with monkeypatch.context() as m:
+            m.setattr(type(self), "UNIFIED_STATUS", reason)
+            m.setattr(type(self), "RETRY_AFTER",
+                      b"content-type: application/json")
+            m.setattr(type(self), "SHOULD_RETRY", retry)
+            for _ in range(3):
+                got = self._relay(
+                    reset=self.CREDITS_RESET, auth=f"Bearer {self.LIVE}",
+                    session="one", body=self.CREDITS_BODY)
+                assert got == (
+                    b"HTTP/1.1 429 Too Many Requests\r\n"
+                    + self.CREDITS_RESET + b"\r\ncontent-type: application/json"
+                    b"\r\n" + reason + b"\r\n" + retry
+                    + b"\r\nContent-Length: %d\r\n\r\n" % len(self.CREDITS_BODY)
+                    + self.CREDITS_BODY), got
+        assert not calls, calls
+        assert not pp._walled_slots, pp._walled_slots
+        assert not pp._walled_switch_seen, pp._walled_switch_seen
+        assert not pp._walled_switch_seen_by_session
+        assert pp._fleet_exhausted == pp._FLEET_OPEN
+        got = self._relay(status=b"200 OK", reset=False, body=b"ok",
+                          auth=f"Bearer {self.LIVE}", session="two")
+        assert got.startswith(b"HTTP/1.1 200") and got.endswith(b"ok"), got
+        # control: the same reset WITH the status is a wall
+        got = self._relay(reset=self.CREDITS_RESET,
+                          auth=f"Bearer {self.LIVE}", session="one")
+        assert got.startswith(b"HTTP/1.1 401"), got[:40]
+        assert len(calls) == 1, calls
+
+    def case_one_sessions_second_wall_right_after_a_switch_does_not_switch_again(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        live = {"num": "1", "token": self.LIVE}
+        calls = self._wire(
+            monkeypatch, switched=True, usage=self.HEADROOM,
+            live_num=lambda: live["num"], live_token=lambda: live["token"])
+        lines = []
+        monkeypatch.setattr(pp, "_log_lifecycle", lines.append)
+
+        def wall(reset, session):
+            return self._relay(reset=reset, session=session,
+                               auth=f"Bearer {live['token']}")
+
+        assert wall(self.RESET_HEADER, "one").startswith(b"HTTP/1.1 401")
+        live.update(num="2", token="second-token")
+        got = wall(self.RESET_HEADER_2, "one")
+        assert got.startswith(b"HTTP/1.1 429"), got[:40]
+        assert b"anthropic-ratelimit" not in got and b"retry" not in got, got
+        assert len(calls) == 1, calls
+        assert "2" not in pp._walled_slots, pp._walled_slots
+        assert sum("already switched" in l for l in lines) == 1, lines
+        # another session on that wall still switches
+        assert wall(self.RESET_HEADER_2, "two").startswith(b"HTTP/1.1 401")
+        assert len(calls) == 2, calls
+        # and the first one again once the window is over
+        for key in pp._walled_switch_seen_by_session:
+            pp._walled_switch_seen_by_session[key] = 0.0
+        live.update(num="1", token="third-token")
+        assert wall(b"anthropic-ratelimit-unified-reset: 7777777777",
+                    "one").startswith(b"HTTP/1.1 401")
+        assert len(calls) == 3, calls
+
+    def case_a_second_wall_with_no_session_id_switches_as_before(
+            self, monkeypatch):
+        calls = self._wire(monkeypatch, switched=True)
+        for reset in (self.RESET_HEADER, self.RESET_HEADER_2):
+            assert self._relay(reset=reset).startswith(b"HTTP/1.1 401")
+        assert len(calls) == 2, calls
 
     def case_no_headroom_anywhere_relays_the_429_with_rate_limit_headers_stripped(
         self, monkeypatch,
@@ -24735,7 +24825,8 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         calls = self._wire(monkeypatch, switched=False)
         upstream = _FakeUpstream(certdir, reply=(
             b"HTTP/1.1 429 Too Many Requests\r\n" + self.RESET_HEADER
-            + b"\r\n" + self.RETRY_AFTER + b"\r\nContent-Length: 0\r\n"
+            + b"\r\n" + self.UNIFIED_STATUS + b"\r\n"
+            + self.RETRY_AFTER + b"\r\nContent-Length: 0\r\n"
             b"Connection: close\r\n\r\n"))
         proxy = PinProxy(certdir=certdir,
                          pin_token_provider=lambda: "PIN-TOKEN",
@@ -24774,7 +24865,8 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
                            live_token=self.LIVE, usage=self.HEADROOM)
         upstream = _FakeUpstream(certdir, reply=(
             b"HTTP/1.1 429 Too Many Requests\r\n" + self.RESET_HEADER
-            + b"\r\n" + self.RETRY_AFTER + b"\r\nContent-Length: 0\r\n"
+            + b"\r\n" + self.UNIFIED_STATUS + b"\r\n"
+            + self.RETRY_AFTER + b"\r\nContent-Length: 0\r\n"
             b"Connection: close\r\n\r\n"))
         proxy = PinProxy(certdir=certdir,
                          pin_token_provider=lambda: "PIN-TOKEN",
@@ -24813,7 +24905,8 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
                    live_token=self.LIVE, usage=self.HEADROOM)
         upstream = _FakeUpstream(certdir, reply=(
             b"HTTP/1.1 429 Too Many Requests\r\n" + self.RESET_HEADER
-            + b"\r\n" + self.RETRY_AFTER + b"\r\nContent-Length: 0\r\n"
+            + b"\r\n" + self.UNIFIED_STATUS + b"\r\n"
+            + self.RETRY_AFTER + b"\r\nContent-Length: 0\r\n"
             b"Connection: close\r\n\r\n"))
         proxy = PinProxy(certdir=certdir,
                          pin_token_provider=lambda: "PIN-TOKEN",
@@ -27677,6 +27770,13 @@ class TestSessionAffinityOnMessages:
         return seen
 
     @staticmethod
+    def _wall(reset_in=3600):
+        """The headers of a quota-wall 429."""
+        return (b"anthropic-ratelimit-unified-status: rejected\r\n"
+                b"anthropic-ratelimit-unified-reset: %d\r\n"
+                % (time.time() + reset_in))
+
+    @staticmethod
     def _seed(session, token, age=0.0):
         """The session's last /v1/messages was `age` seconds ago, on `token`."""
         from cswap_pin import proxy as pp
@@ -27933,7 +28033,8 @@ class TestSessionAffinityOnMessages:
             self._seed("S2", "tok-A")
             statuses, auths = self._send(
                 certdir, [("tok-B", "S1"), ("tok-B", "S1"), ("tok-B", "S2")],
-                reject_bearer="tok-A", reject_status=code)
+                reject_bearer="tok-A", reject_status=code,
+                reject_headers=self._wall() if code == 429 else b"")
             assert statuses == [200, 200, 200], (code, statuses)
             assert auths == ["Bearer tok-A"] + ["Bearer tok-B"] * 3, (
                 code, auths)
@@ -28092,7 +28193,8 @@ class TestSessionAffinityOnMessages:
             seen = self._prime_then_rotate(monkeypatch, certdir)
             statuses, auths = self._send(
                 certdir, [("tok-B", "S")], reject_bearer="tok-A",
-                reject_status=code)
+                reject_status=code,
+                reject_headers=self._wall() if code == 429 else b"")
             assert (statuses, auths) == ([200], ["Bearer tok-A", "Bearer tok-B"]), (
                 code, statuses, auths)
             assert len(seen.fetches) == 1 and pp._affinity_rest, (code, seen)
@@ -28168,20 +28270,40 @@ class TestSessionAffinityOnMessages:
         (line,) = [l for l in seen.logs if "session affinity" in l]
         assert "404" in line and "relayed" in line and "resent" not in line, line
 
+    def case_a_429_that_is_no_quota_wall_is_not_taken_back(
+            self, monkeypatch, certdir):
+        from cswap_pin import proxy as pp
+        seen = self._wire(monkeypatch, certdir)
+        self._seed("S", "tok-A")
+        statuses, auths = self._send(
+            certdir, [("tok-B", "S")], reject_bearer="tok-A",
+            reject_status=429, reject_headers=(
+                b"anthropic-ratelimit-unified-reset: %d\r\n"
+                b"x-should-retry: false\r\n" % (time.time() + 86400 * 9)))
+        assert statuses == [429], statuses
+        assert auths == ["Bearer tok-A"], auths
+        assert not pp._affinity_rest, pp._affinity_rest
+        assert pp._affinity["S"][0] == "tok-A", pp._affinity["S"]
+        assert [a[0] for a in seen.walled] == [b""], seen.walled
+        assert not seen.switched, seen.switched
+
     def case_the_429s_reset_decides_how_long_the_account_is_off(
             self, monkeypatch, certdir):
         from cswap_pin import proxy as pp
         ident = ("1", self.EMAIL.format("1"))
-        for headers, lo, hi in (
-                (b"anthropic-ratelimit-unified-reset: %d\r\n"
-                 % (time.time() + 3600), 3000, 3700),
-                (b"", 30, 90)):
-            self._wire(monkeypatch, certdir)
-            self._seed("S", "tok-A")
-            self._send(certdir, [("tok-B", "S")], reject_bearer="tok-A",
-                       reject_status=429, reject_headers=headers)
-            off = pp._affinity_rest[ident] - time.monotonic()
-            assert lo < off < hi, (headers, off)
+        self._wire(monkeypatch, certdir)
+        self._seed("S", "tok-A")
+        self._send(certdir, [("tok-B", "S")], reject_bearer="tok-A",
+                   reject_status=429, reject_headers=self._wall())
+        off = pp._affinity_rest[ident] - time.monotonic()
+        assert 3000 < off < 3700, off
+        # a header-less 429 is no quota wall: relayed, no rest
+        self._wire(monkeypatch, certdir)
+        self._seed("S", "tok-A")
+        statuses, _ = self._send(certdir, [("tok-B", "S")],
+                                 reject_bearer="tok-A", reject_status=429)
+        assert statuses == [429] and not pp._affinity_rest, (
+            statuses, pp._affinity_rest)
 
     def case_other_credentials_and_sessionless_requests_are_untouched(
             self, monkeypatch, certdir):
@@ -28849,8 +28971,7 @@ class TestSessionAffinityOnMessages:
         self._send(certdir, [("tok-B", "S1")], reject_bearer="tok-A",
                    reject_status=429, reject_headers=(
                        b"anthropic-ratelimit-unified-5h-utilization: 1.0\r\n"
-                       b"anthropic-ratelimit-unified-reset: %d\r\n"
-                       % (time.time() + 600)))
+                       + self._wall(600)))
         assert self.IDENT not in pp._affinity_kept, "the 429 did not drop it"
         assert pp._affinity_rest[self.IDENT] - time.monotonic() > 500
         _, auths = self._send(certdir, [("tok-B", "S2")])
@@ -29185,7 +29306,8 @@ class TestSessionAffinityOnMessages:
         _, auths = self._send(
             certdir, [("tok-B", "S")], reject_bearer="tok-A",
             reject_status=429, reject_headers=(
-                b"anthropic-ratelimit-unified-5h-utilization: 1.0\r\n"))
+                b"anthropic-ratelimit-unified-5h-utilization: 1.0\r\n"
+                + self._wall()))
         assert auths == ["Bearer tok-A", "Bearer tok-B"], auths
         assert seen.recorded == ["1", "1"], seen.recorded
 
@@ -29226,9 +29348,7 @@ class TestSessionAffinityOnMessages:
 
         self._seed("S", "tok-A")
         self._send(certdir, [("tok-B", "S")], reject_bearer="tok-A",
-                   reject_status=429, reject_headers=(
-                       b"anthropic-ratelimit-unified-reset: %d\r\n"
-                       % (time.time() + 3600)))
+                   reject_status=429, reject_headers=self._wall())
         assert len(lines()) == 1, seen.logs
         line = lines()[0]
         assert "slot 1" in line and "429" in line, line
@@ -29299,7 +29419,8 @@ class TestSessionAffinityOnMessages:
         _, auths = self._send(
             certdir, [("tok-B", "S")], reject_bearer="tok-A",
             reject_status=429, reject_headers=(
-                b"anthropic-ratelimit-unified-5h-utilization: 1.0\r\n"))
+                b"anthropic-ratelimit-unified-5h-utilization: 1.0\r\n"
+                + self._wall()))
         assert auths == ["Bearer tok-A", "Bearer tok-B"], auths
         assert seen.recorded == ["1"], (
             "the wall the kept account hit never reached the store", seen)
@@ -29311,7 +29432,8 @@ class TestSessionAffinityOnMessages:
         body = json.dumps({"model": "claude-fable-5-1", "messages": [
             {"role": "user", "content": "x" * 200000}]})
         _, auths = self._send(certdir, [("tok-B", "S")], body=body,
-                              reject_bearer="tok-A", reject_status=429)
+                              reject_bearer="tok-A", reject_status=429,
+                              reject_headers=self._wall())
         assert auths == ["Bearer tok-A", "Bearer tok-B"], auths
         assert self.bodies == [body.encode()] * 2, [len(b) for b in self.bodies]
 
@@ -29560,7 +29682,8 @@ class TestSessionAffinityOnMessages:
             self._wire(monkeypatch, certdir)
             self._seed("S", "tok-A")
             self._send(certdir, [("tok-B", "S")], body=body,
-                       reject_bearer="tok-A", reject_status=status)
+                       reject_bearer="tok-A", reject_status=status,
+                       reject_headers=self._wall() if status == 429 else b"")
             assert ("S" not in pp._affinity) is goes, (status, pp._affinity)
             assert "S" not in pp._affinity_last, (
                 status, list(pp._affinity_last))
@@ -32585,7 +32708,8 @@ class TestInferenceFollows:
         monkeypatch.setattr(pp, "_switch_off_walled_account", switch)
         upstream = _FakeUpstream(
             certdir, reject_bearer="WALLED", reject_status=429,
-            reject_headers=b"anthropic-ratelimit-unified-reset: 1788925200\r\n")
+            reject_headers=b"anthropic-ratelimit-unified-status: rejected\r\n"
+                           b"anthropic-ratelimit-unified-reset: 1788925200\r\n")
         proxy = self._proxy(certdir, upstream)
         proxy.start()
         try:
