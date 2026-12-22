@@ -28640,19 +28640,22 @@ def _switch_off_walled_account(
             if session else " session=-")
     heads = heads or {}
     if not reset:
-        status, claim = (
-            heads.get(b"anthropic-ratelimit-unified-" + name, b"-")
-            .decode("latin1", "replace")
-            for name in (b"status", b"representative-claim"))
         # "not an account-level wall" beside "relaying the 429" is how
         # daemon.log's readers tell this line from a wall.
         _log_lifecycle(
-            "429 on /v1/messages: not an account-level wall (unified status "
-            f"{status}, claim {claim}), relaying the 429 unchanged"
+            "429 on /v1/messages: not an account-level wall ("
+            f"{_status_and_claim(heads)}), relaying the 429 unchanged"
             + (f" (retry-after={retry_after.decode('latin1', 'replace')})"
                if retry_after else "")
         )
         return False
+    # Each wall line names the status and claim, so daemon.log shows whether
+    # a wall carried `rejected`. A 403 has neither header.
+    named = "" if grant else f" ({_status_and_claim(heads)})"
+
+    def log(line: str) -> None:
+        _log_lifecycle(line + named)
+
     # BEFORE THE LOCK, AND THE TWO ARE READ TOGETHER. `current_account_number()`
     # resolves through `_live_login_identity`, whose own docstring says
     # "`ask_server=False` for a caller inside the locks" -- and it takes the
@@ -28712,7 +28715,7 @@ def _switch_off_walled_account(
                                   if k[0] == reset and v[0]
                                   and k[1] not in (None, slot)), None)
             if slot is None or stale or not live:
-                _log_lifecycle(
+                log(
                     f"{said} — the live slot is unknown or just changed "
                     f"hands, relaying {relay_no}")
                 return False
@@ -28765,13 +28768,13 @@ def _switch_off_walled_account(
                 redecide = (ok and slot is not None and seen_at > decided_at
                             and _switch_takes_exclude())
                 if not redecide:
-                    _log_lifecycle(
+                    log(
                         f"{said} — debounced repeat of {ident}="
                         f"{reset.decode('latin1', 'replace')}, relaying "
                         f"{'a 401' if ok else relay_no}"
                     )
                     return ok
-                _log_lifecycle(
+                log(
                     f"{said} — {ident}="
                     f"{reset.decode('latin1', 'replace')} is on slot "
                     f"{slot} again after the pin switched off it; "
@@ -28816,7 +28819,7 @@ def _switch_off_walled_account(
             if session_key is not None:
                 _prune_walled_sessions(now2)
                 if session_key in _walled_switch_seen_by_session:
-                    _log_lifecycle(
+                    log(
                         f"{said} — this session already had its bearer "
                         f"converted for {ident}="
                         f"{reset.decode('latin1', 'replace')}, relaying "
@@ -28834,7 +28837,7 @@ def _switch_off_walled_account(
                 # so cswap marks them and leaves the live account where it
                 # is (no usage fetch, no probe, no credential write).
                 if _refused_slots.get(slot, 0.0) > time.time():
-                    _log_lifecycle(
+                    log(
                         f"{said} — the live slot is itself refused, relaying "
                         f"{relay_no}")
                     return False
@@ -28848,7 +28851,7 @@ def _switch_off_walled_account(
                             exclude=marked)
                         _mark_refused(marked)
                     except Exception as exc:  # noqa: BLE001 — never break the relay
-                        _log_lifecycle(
+                        log(
                             f"{said} — marking slot {straggler} again raised "
                             f"{exc.__class__.__name__}")
             # NOT KNOWN WALLED, AND ONLY THEN. `_walled_slots` is this
@@ -28883,7 +28886,7 @@ def _switch_off_walled_account(
                 # is the one just above zero, and `:.0f` printed "0% headroom;
                 # relaying a 401" there -- the only post-hoc evidence
                 # contradicting the decision it was recording.
-                _log_lifecycle(
+                log(
                     f"{said} — the client's bearer is no longer "
                     "the live account, which has "
                     + (f"{headroom:.3g}% headroom"
@@ -28928,7 +28931,7 @@ def _switch_off_walled_account(
             _prune_walled_sessions(time.monotonic())
             if (landed_key in _walled_switch_seen_by_session
                     and not _reads_full(heads)):
-                _log_lifecycle(
+                log(
                     f"{said}: this session's wall already switched the "
                     f"account, relaying {relay_no} and not switching again{sess}")
                 return False
@@ -29011,7 +29014,7 @@ def _switch_off_walled_account(
             if grant:
                 _mark_refused(switch_kwargs["exclude"])  # whatever it returned
         except Exception as exc:  # noqa: BLE001 — never let this break the relay
-            _log_lifecycle(
+            log(
                 f"{said} — the {'refusal' if grant else 'at-limit'} switch raised "
                 f"{exc.__class__.__name__}, relaying {relay_no}"
             )
@@ -29068,14 +29071,14 @@ def _switch_off_walled_account(
         validated = result.get("validated")
         ok = landed and validated is True
         if landed and not ok:
-            _log_lifecycle(
+            log(
                 f"{said} — switch landed but the host did not "
                 "validate the landing credential "
                 f"(validated {'absent' if validated is None else validated}), "
                 f"relaying {relay_no}"
             )
         else:
-            _log_lifecycle(
+            log(
                 f"{said} — "
                 f"{'refused account' if grant else 'walled account'} "
                 "switched off, relaying a 401"
@@ -29254,11 +29257,14 @@ def _heads(lines: list[bytes]) -> dict[bytes, bytes]:
             for k, _, v in (line.partition(b":") for line in lines[1:])}
 
 
-def _reads_full(heads: dict[bytes, bytes]) -> bool:
-    """Whether a 429's head carries a window utilization of 1.0 or more."""
+def _reads_full(heads: dict[bytes, bytes], overage: bool = True) -> bool:
+    """Whether a 429's head carries a window utilization of 1.0 or more.
+    ``overage=False`` leaves the overage cap out."""
     for name, value in heads.items():
         if (name.startswith(b"anthropic-ratelimit-unified-")
-                and name.endswith(b"-utilization")):
+                and name.endswith(b"-utilization")
+                and (overage or name
+                     != b"anthropic-ratelimit-unified-overage-utilization")):
             try:
                 if 1.0 <= float(value) < math.inf:
                     return True
@@ -29269,13 +29275,24 @@ def _reads_full(heads: dict[bytes, bytes]) -> bool:
 
 def _quota_wall(lines: list[bytes]) -> bool:
     """Whether a 429 head is a quota wall: a unified reset, and either unified
-    status `rejected` or a window utilization of 1.0 or more. A reset alone is
-    no quota verdict: a long-context-credits refusal carries one (the month's
-    end) with neither, and every account answers it the same way."""
+    status `rejected` or a utilization of 1.0 or more in a window other than
+    `overage` (a spent overage cap says nothing about the plan's own quota). A
+    reset alone is no quota verdict: a long-context-credits refusal carries one
+    (the month's end) with neither, and every account answers it the same
+    way."""
     heads = _heads(lines)
     return (bool(heads.get(b"anthropic-ratelimit-unified-reset"))
             and (heads.get(b"anthropic-ratelimit-unified-status") == b"rejected"
-                 or _reads_full(heads)))
+                 or _reads_full(heads, overage=False)))
+
+
+def _status_and_claim(heads: dict[bytes, bytes]) -> str:
+    """A 429 head's unified status and claim for daemon.log, "-" when absent."""
+    status, claim = (
+        heads.get(b"anthropic-ratelimit-unified-" + name, b"-")
+        .decode("latin1", "replace")
+        for name in (b"status", b"representative-claim"))
+    return f"unified status {status}, claim {claim}"
 
 
 _LATCH_GUARD_HEADERS = (

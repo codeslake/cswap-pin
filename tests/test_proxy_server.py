@@ -22805,8 +22805,10 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
 
     def case_a_429_with_no_status_is_a_wall_only_when_a_window_reads_full(
             self, monkeypatch):
+        from cswap_pin import proxy as pp
         calls = self._wire(monkeypatch, switched=True, live_token=self.LIVE,
                            usage=self.HEADROOM)
+        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", lambda fn: None)
         monkeypatch.setattr(type(self), "UNIFIED_STATUS",
                             b"content-type: application/json")
         utilization = b"anthropic-ratelimit-unified-5h-utilization: %s\r\n"
@@ -22818,6 +22820,68 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
                           extra_headers=utilization % b"1.0")
         assert got.startswith(b"HTTP/1.1 401"), got[:40]
         assert len(calls) == 1, calls
+
+    def case_a_spent_overage_cap_alone_is_no_wall_without_the_status(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        calls = self._wire(monkeypatch, switched=True, live_token=self.LIVE,
+                           usage=self.HEADROOM)
+        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", lambda fn: None)
+        monkeypatch.setattr(type(self), "UNIFIED_STATUS",
+                            b"content-type: application/json")
+        heads = (b"anthropic-ratelimit-unified-overage-utilization: 1.0\r\n"
+                 b"anthropic-ratelimit-unified-7d-utilization: 0.4\r\n")
+        got = self._relay(auth=f"Bearer {self.LIVE}", session="one",
+                          extra_headers=heads)
+        assert got.startswith(b"HTTP/1.1 429"), got[:40]
+        for kept in (self.RESET_HEADER, self.RETRY_AFTER, self.SHOULD_RETRY,
+                     heads):
+            assert kept in got, (kept, got)
+        assert not calls, calls
+        assert not pp._walled_slots, pp._walled_slots
+        assert not pp._walled_switch_seen, pp._walled_switch_seen
+
+    def case_a_spend_cap_wall_switches_even_as_the_sessions_second(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        live = {"num": "1", "token": self.LIVE}
+        calls = self._wire(
+            monkeypatch, switched=True, usage=self.HEADROOM,
+            live_num=lambda: live["num"], live_token=lambda: live["token"])
+        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", lambda fn: None)
+        cap = (self.CLAIM + b"overage\r\n"
+               b"anthropic-ratelimit-unified-overage-utilization: 1.0\r\n")
+        for num, reset in (("1", self.RESET_HEADER),
+                           ("2", self.RESET_HEADER_2)):
+            live.update(num=num, token="token-" + num)
+            got = self._relay(reset=reset, session="one", extra_headers=cap,
+                              auth="Bearer token-" + num)
+            assert got.startswith(b"HTTP/1.1 401"), (num, got[:40])
+            assert num in pp._walled_slots, pp._walled_slots
+            assert len(calls) == int(num), calls
+
+    def case_a_quota_walls_log_lines_name_its_status_and_claim(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        self._wire(monkeypatch, switched=True, live_token=self.LIVE,
+                   usage=self.HEADROOM)
+        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", lambda fn: None)
+        lines = []
+        monkeypatch.setattr(pp, "_log_lifecycle", lines.append)
+        heads = (self.CLAIM + b"five_hour\r\n"
+                 b"anthropic-ratelimit-unified-5h-utilization: 1.0\r\n")
+        # the decision's line, then the debounced repeat's
+        for status, said in (
+                (self.UNIFIED_STATUS, "unified status rejected, claim five_hour"),
+                (b"content-type: application/json",
+                 "unified status -, claim five_hour")):
+            del lines[:]
+            monkeypatch.setattr(type(self), "UNIFIED_STATUS", status)
+            self._relay(auth=f"Bearer {self.LIVE}", session="one",
+                        extra_headers=heads)
+            (line,) = [l for l in lines if "429 on /v1/messages" in l]
+            assert line.endswith(f" ({said})"), line
+        assert "debounced repeat of wall reset=" in line, line
 
     def case_a_429_that_is_no_quota_wall_says_so_in_the_log(
             self, monkeypatch):
