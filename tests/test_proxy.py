@@ -13952,9 +13952,8 @@ class TestDaemonPortStability:
                 # boots, and a boot is 2.3s on a core shared four ways
                 # (measured), so a 2s wait read that queued request as
                 # dropped: 10 of 12 runs failed with exactly one
-                # "no reply (timeout)". A real hang is tens of seconds
-                # (the 30s held-exit drain in the docstring), so this
-                # still sees it.
+                # "no reply (timeout)". A gap under 10 s is deliberately
+                # not judged; the 30s held-exit drain in the docstring is.
                 s.settimeout(10)
                 s.sendall(b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n"
                           b"Host: api.anthropic.com:443\r\n\r\n")
@@ -13989,7 +13988,7 @@ class TestDaemonPortStability:
         failed the case with the wrong exception instead of a clean
         assertion. `connect_timeout_s` is the spawn wait: these tries fill
         the holder's backlog, so one then waits for the successor to boot
-        and accept.
+        and accept. A hole under 10 s is deliberately not judged here.
         """
         refused = 0
         deadline = time.monotonic() + deadline_s
@@ -16972,7 +16971,7 @@ print("OK", port)
                     continue
                 try:
                     # A QUEUED REQUEST WAITS OUT THE SUCCESSOR'S BOOT, so this
-                    # is the spawn wait: a real hang is tens of seconds.
+                    # is the spawn wait: a gap under 10 s is not judged here.
                     s.settimeout(10)
                     s.sendall(
                         b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n"
@@ -17019,8 +17018,8 @@ print("OK", port)
                 # and it usually lands well inside the old budget — the wait
                 # was 2.4s of the class's runtime for an event that announces
                 # itself. The deadline bounds only a successor that never
-                # comes: a slow boot is the host's load, and the hammer keeps
-                # counting what it costs a request.
+                # comes: a slow boot is the host's load. The 3 s check of a
+                # slow respawn is dropped on purpose (load made it red).
                 assert st, (
                     "no daemon state to kill — the fixture stopped exercising "
                     "the planned-restart path before it began"

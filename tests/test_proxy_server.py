@@ -4725,62 +4725,62 @@ class TestChainRediscovery:
             _sp.Popen = _real_popen
             if not port:
                 _reap()   # a holder that publishes late would live forever
-        assert port, "the daemon did not come up"
-        st = pin_proxy.read_daemon_state(tmp_path)
-        pid = int(st["pid"])
+        held, far = [], socket.socket()
+        try:  # from here on, every exit reaps
+            assert port, "the daemon did not come up"
+            st = pin_proxy.read_daemon_state(tmp_path)
+            pid = int(st["pid"])
 
-        def _threads():
-            try:
-                with open(f"/proc/{pid}/status") as fh:
-                    for line in fh:
-                        if line.startswith("Threads:"):
-                            return int(line.split()[1])
-            except OSError:
-                pass
-            return -1
-
-        if _threads() < 0:
-            return  # not Linux: /proc is the only portable answer here
-
-        # THE FAR END OF THE TUNNEL, local and idle. The outage's connections
-        # were OPEN TUNNELS, not half-finished handshakes: pointing them at
-        # `api.anthropic.com` instead measures `wrap_socket` waiting for a TLS
-        # ClientHello this test never sends, which is a different thread and a
-        # different bug.
-        far = socket.socket()
-        far.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        far.bind(("127.0.0.1", 0))
-        far.listen(512)
-        far_port = far.getsockname()[1]
-
-        def _accept_forever():
-            while True:
+            def _threads():
                 try:
-                    far.accept()
+                    with open(f"/proc/{pid}/status") as fh:
+                        for line in fh:
+                            if line.startswith("Threads:"):
+                                return int(line.split()[1])
                 except OSError:
-                    return
+                    pass
+                return -1
 
-        threading.Thread(target=_accept_forever, daemon=True).start()
+            if _threads() < 0:
+                return  # not Linux: /proc is the only portable answer here
 
-        held, lock = [], threading.Lock()
+            # THE FAR END OF THE TUNNEL, local and idle. The outage's
+            # connections were OPEN TUNNELS, not half-finished handshakes:
+            # pointing them at `api.anthropic.com` instead measures
+            # `wrap_socket` waiting for a TLS ClientHello this test never
+            # sends, which is a different thread and a different bug.
+            far.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            far.bind(("127.0.0.1", 0))
+            far.listen(512)
+            far_port = far.getsockname()[1]
 
-        def _hold():
-            try:
-                s = socket.create_connection(("127.0.0.1", port), timeout=5)
-                s.sendall(
-                    f"CONNECT 127.0.0.1:{far_port} HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{far_port}\r\n\r\n".encode()
-                )
-                if b"200" not in s.recv(200):
-                    return
-                with lock:
-                    held.append(s)
-                s.recv(65536)   # park on an OPEN tunnel
-            except OSError:
-                pass
+            def _accept_forever():
+                while True:
+                    try:
+                        far.accept()
+                    except OSError:
+                        return
 
-        idle = _threads()
-        try:
+            threading.Thread(target=_accept_forever, daemon=True).start()
+
+            lock = threading.Lock()
+
+            def _hold():
+                try:
+                    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+                    s.sendall(
+                        f"CONNECT 127.0.0.1:{far_port} HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{far_port}\r\n\r\n".encode()
+                    )
+                    if b"200" not in s.recv(200):
+                        return
+                    with lock:
+                        held.append(s)
+                    s.recv(65536)   # park on an OPEN tunnel
+                except OSError:
+                    pass
+
+            idle = _threads()
             deadline = time.time() + 20
             while time.time() < deadline and len(held) < 300:
                 want = 300 - len(held)
@@ -30130,9 +30130,12 @@ class TestSessionAffinityOnMessages:
         entry)."""
         from cswap_pin import proxy as pp
         end = time.monotonic() + 5
-        while time.monotonic() < end and any(
+        while any(
                 (e[10] is not None and e[10].body is not None)
                 or e[11] is not None for e in list(pp._affinity_last.values())):
+            assert time.monotonic() < end, (
+                "the pin never settled a reply: a request still awaits one 5 s "
+                "after the client had it")
             time.sleep(0.01)
 
     @classmethod
