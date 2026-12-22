@@ -3751,7 +3751,9 @@ def session_affinity_config(certdir) -> "tuple[float, float, str] | None":
         if getattr(require("autoswitch"), "cache_aware_active",
                    lambda s: s.strategy == "dynamic"
                    and getattr(s, "cache_aware", False) is True)(loaded) is True:
-            # shortcut: one TTL for every conversation, a 5 min tier is held longer than its cache; upgrade when agents on that tier cost moves
+            # shortcut: one TTL for every conversation, a 5 min tier is
+            # held longer than its cache; upgrade when agents on that tier
+            # cost moves
             cfg = (float(getattr(loaded, "cache_ttl_seconds", 3600.0)),
                    float(loaded.threshold), str(loaded.strategy))
     except Exception:  # noqa: BLE001 — a switch must not cost a request
@@ -4116,9 +4118,9 @@ def _affinity_relay_404(conversation: str, ident: tuple) -> None:
     account), and a resend on the live account answered 404 again every time
     it was measured (PR #124: 12 of 12; since then 0 of 40 came back 200). The
     client's own full replay is a new request that routes to the kept slot,
-    where the cache is. The conversation stays bound and the slot is not rested;
-    a main thread's kept body names the thread that is gone, so it is forgotten.
-    One lifecycle line per slot per `_BUSY_REPORT_COOLDOWN_S`, as
+    where the cache is. The conversation stays bound and the slot is not
+    rested; a main thread's kept body names the thread that is gone, so it is
+    forgotten. One lifecycle line per slot per `_BUSY_REPORT_COOLDOWN_S`, as
     `_affinity_take_back`'s."""
     now = time.monotonic()
     with _affinity_lock:
@@ -4203,7 +4205,8 @@ def _conversation_key(headers) -> str:
     if not session or not any(h in got for h in _SUBAGENT_HEADERS):
         return session
     agent, parent = (got.get(h, "") for h in _SUBAGENT_HEADERS)
-    return f"{session}\n{agent or '/' + parent}"  # no header value has a newline
+    # no header value has a newline
+    return f"{session}\n{agent or '/' + parent}"
 
 
 def _affinity_pick(certdir, headers) -> "tuple[str, tuple, str] | None":
@@ -5209,9 +5212,10 @@ def _cache_aware_report(certdir) -> dict:
     """`/health`'s `cache_aware` key. Per slot, over the conversations (main
     threads and subagents) bound to it whose last request is inside the TTL:
     `warm`, how many of those sit on a slot the pin would keep (`kept`,
-    snapshot freshness aside), `prefix_est` the SUM of their kept bodies' estimates in tokens (what rides on the slot),
-    and `ttl_left_min_s` the least TTL left among them (on the kept body's own
-    clock where there is one, the clock the sender acts on, else the binding's).
+    snapshot freshness aside), `prefix_est` the SUM of their kept bodies'
+    estimates in tokens (what rides on the slot), and `ttl_left_min_s` the
+    least TTL left among them (on the kept body's own clock where there is
+    one, the clock the sender acts on, else the binding's).
     `captures`: main-thread bodies kept, and dropped by reason. `pings` also
     splits its counts by `forms` (sent, hit, refused by reason, cost), and
     `rebuilds` counts the held requests a `_Rebuild` took in and the rebuilds
@@ -20552,9 +20556,9 @@ class PinProxy:
         """Park the warm bindings the previous generation left in
         `_AFFINITY_CARRY_FILE` (conversation -> slot, email, wall time of its
         last request; no bearer, no body) and start a snapshot at once, which
-        lands them: a successor otherwise starts every session cold. A row past the
-        cache TTL is useless and dropped. Reads the file and settings, never
-        the store, and never raises: a memo not worth a start."""
+        lands them: a successor otherwise starts every session cold. A row past
+        the cache TTL is useless and dropped. Reads the file and settings,
+        never the store, and never raises: a memo not worth a start."""
         self._affinity_carry_rows, self._affinity_carry_at = None, -math.inf
         try:
             rows = json.loads(
@@ -26325,10 +26329,10 @@ class PinProxy:
         when the switch is off or this process has released its listener to a
         successor (it holds no body then). Idle is the body's own clock, not
         the session's binding, which a request that keeps no body (a side call)
-        refreshes too. The snapshot must be fresh to rule on a slot: when it is not, a session
-        that is due but for that waits one tick while the rebuild runs, and
-        only a form the gate lets through is worth the rebuild. The store is
-        never read here."""
+        refreshes too. The snapshot must be fresh to rule on a slot: when it is
+        not, a session that is due but for that waits one tick while the
+        rebuild runs, and only a form the gate lets through is worth the
+        rebuild. The store is never read here."""
         cfg = session_affinity_config(getattr(self, "_certdir", None))
         if cfg is None or self._stop:
             if getattr(self, "_carry_owed", False):
