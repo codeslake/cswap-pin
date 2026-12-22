@@ -28043,7 +28043,9 @@ class TestSessionAffinityOnMessages:
         assert len(spawned) == 1, "the store is read by one rebuild, off this thread"
         assert not pp._affinity_rest, pp._affinity_rest
         assert pp._affinity["S"][0] == "tok-A", pp._affinity["S"]
-        assert not [l for l in seen.logs if "rested" in l or "live" in l], seen.logs
+        # the take-back line only: a stop's drain line says "delivered"
+        assert not [l for l in seen.logs
+                    if "resent on the live account" in l], seen.logs
         (line,) = [l for l in seen.logs if "rotated" in l]
         assert "slot 1" in line and "tok-" not in line, line
         # the binding is the slot: its next request is sent on the new token
