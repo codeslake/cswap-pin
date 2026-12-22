@@ -27,7 +27,8 @@ This module IS that shape. Listed once:
     autoswitch.last_engine_switch     the engine's latest switch
                                       (optional: an older host has none)
     poll_policy                       reset times of the usage windows
-    macos_keychain                    macOS: whether the Keychain is locked
+    macos_keychain                    macOS: whether this process is
+                                      refused the Keychain
     credentials                       the Keychain service name it asks for
     oauth                             token extraction and refresh
     claude_locks.claude_config_lock   serialize config rewrites
