@@ -4758,6 +4758,13 @@ class _SseReply:
             self._broken = True
             self._buf.clear()
 
+    def ends(self, data: bytes) -> bool:
+        """Whether feeding ``data`` can settle the reply: it, or the open
+        frame it continues, names `message_stop` or `error`. A false positive
+        (the word in a text delta) only moves one feed before its write."""
+        frame = self._buf + data
+        return b"message_stop" in frame or b"error" in frame
+
     def _event(self, raw: bytes) -> None:
         data = b"".join(l[5:].strip() for l in raw.split(b"\n")
                         if l.startswith(b"data:"))
@@ -4808,7 +4815,7 @@ def _tee_guard(method):
     def guarded(self, *args):
         if not self._off:
             try:
-                method(self, *args)
+                return method(self, *args)
             except Exception:  # noqa: BLE001
                 self._off = True
                 with contextlib.suppress(Exception), _affinity_lock:
@@ -4823,9 +4830,9 @@ class _ReplyTee:
     next continue builds on (`_SseReply`), for a held one, and to tell a
     request that failed from one that did not, for either. It settles the
     session's `_Rebuild` (`_rebuild_settle`), or for a full body its entry
-    (`_full_settle`), with what came of it: at `message_stop`, which the relay
-    feeds here before sending it (the client's next continue can arrive on
-    another connection as soon as it has read it), else at ``end``, for a
+    (`_full_settle`), with what came of it: at `message_stop` or an `error`
+    event, which the relay feeds here before sending it (`_relay_write`), for
+    a non-2xx at ``start``, before its head goes out, else at ``end``, for a
     stream that never got there. A relay that never reached a body (the
     request was taken back and resent) settles nothing."""
 
@@ -4839,6 +4846,12 @@ class _ReplyTee:
     def start(self, code: int) -> None:
         self._code = code
         self._reply = _SseReply(_AFFINITY_BODY_MAX) if 200 <= code < 300 else None
+        if self._reply is None:
+            self.end()  # a failed request: its retry may follow the head
+
+    @_tee_guard
+    def ends(self, data: bytes) -> bool:
+        return self._reply is not None and self._reply.ends(data)
 
     @_tee_guard
     def feed(self, data: bytes) -> None:
@@ -4884,10 +4897,10 @@ def _reply_tee(headers, body, path: str) -> "_ReplyTee | None":
 
 
 class _ProfileTee:
-    """`_relay_response`'s tee (`start`, `feed`, `end`, as `_ReplyTee`'s) for a
-    SWAPPED profile answer: a 200 body is kept, whole, as the pinned account's
-    remembered profile (`remember_pin_profile`, T3510). It reads a plain body
-    because the request that arms it asks for identity."""
+    """`_relay_response`'s tee (`start`, `ends`, `feed`, `end`, as
+    `_ReplyTee`'s) for a SWAPPED profile answer: a 200 body is kept, whole, as
+    the pinned account's remembered profile (`remember_pin_profile`, T3510). It
+    reads a plain body because the request that arms it asks for identity."""
 
     _MAX = 65536
 
@@ -4896,6 +4909,9 @@ class _ProfileTee:
 
     def start(self, code: int) -> None:
         self._code = code
+
+    def ends(self, data: bytes) -> bool:
+        return False  # nothing the client does next waits for this one
 
     def feed(self, data: bytes) -> None:
         if len(self._buf) <= self._MAX:
@@ -4947,6 +4963,9 @@ class _SseErrorTap:
     def start(self, code: int) -> None:
         if self._inner is not None:
             self._inner.start(code)
+
+    def ends(self, data: bytes) -> bool:
+        return self._inner is not None and self._inner.ends(data)
 
     def feed(self, data: bytes) -> None:
         if self._inner is not None:
@@ -29334,6 +29353,19 @@ def _nulled_bootstrap(up, lines: list[bytes], rest: bytes, length: "int | None",
     return body, True
 
 
+def _relay_write(tee, data: bytes, send, wire: bytes) -> None:
+    """``send(wire)``, and hand ``tee`` the body bytes ``data`` it carries. A
+    client that has read `message_stop` sends its next `continue` on another
+    connection at once, so a write that can settle the reply (`ends`) is fed
+    first. Any other is sent first: the client does not wait for the parse."""
+    first = tee is not None and tee.ends(data)
+    if first:
+        tee.feed(data)
+    send(wire)
+    if tee is not None and not first:
+        tee.feed(data)
+
+
 def _relay_response(
     up: ssl.SSLSocket,
     client: ssl.SSLSocket,
@@ -29363,10 +29395,11 @@ def _relay_response(
     its body is read whole before the head goes out and re-framed by
     Content-Length.
 
-    ``tee`` is handed the status and every body byte relayed (decoded, if the
-    body is chunked), each before the client gets it, for `_SseReply`: it
-    learns nothing of a response that was taken back above, and what it is
-    handed does not change what the client gets.
+    ``tee`` is handed the status (a non-2xx before the head goes out) and
+    every body byte relayed (decoded, if the body is chunked), around the write
+    that carries it (`_relay_write`), for `_SseReply`: it learns nothing of a
+    response that was taken back above, and what it is handed does not change
+    what the client gets.
 
     ``req_body`` is the model-route request's body (None for any other
     request): a 2xx reply to it is read by `_SseErrorTap`, which names an error
@@ -29843,32 +29876,47 @@ def _relay_response(
     reply_head = b"\r\n".join(out) + b"\r\n\r\n"
     code = _upstream_status_line[9:12]
     code = int(code) if code.isdigit() else 0
+    # THE HEAD AND `rest` GO OUT BEFORE ANY WORK ON THE REPLY, unless they can
+    # settle one. Chunk framing can hide a split marker, but only from the second
+    # chunk on, so more than two CRLFs counts as "can".
+    sent = tee is None or (
+        200 <= code < 300 and b"message_stop" not in rest and b"error" not in rest
+        and (not chunked or rest.count(b"\r\n") <= 2))
+    if sent:
+        _send_head(reply_head + rest)
+
+    def send_first(wire: bytes) -> None:
+        if not sent:
+            _send_head(reply_head + wire)
+
     tap = None
     if req_body is not None and 200 <= code < 300:
         tee = tap = _SseErrorTap(tee, f"c{cid} {code} stream error", rid,
                                  auth, req_body)
-    # THE TEE HAS EVERY BODY BYTE BEFORE THE CLIENT DOES, here and in the
-    # loops below: a client that has read `message_stop` sends its next
-    # `continue` on another connection at once, and that needs the reply settled.
     if tee is not None:
         tee.start(code)
     if not chunked:  # a chunked body, head included, is `_pipe_chunked`'s
-        if tee is not None:
-            tee.feed(rest)
-        _send_head(reply_head + rest)
+        _relay_write(tee, rest, send_first, rest)
 
     # THE BODY RELAY, WATCHED TOO. Each loop below blocks in `up.recv` with no
     # timeout, and a dead client is otherwise noticed only by the next
     # `client.sendall`: an upstream that goes silent mid-reply (a laptop asleep)
     # held both fds for ever. The watch shuts `up`, which lands in these loops
     # as EOF: False, and the caller closes both legs and pays the debt.
-    with _CLIENT_WATCH.over(client, up):
+    with contextlib.ExitStack() as watch:
         if chunked:
+            def send_then_watch(wire: bytes) -> None:
+                # armed once the head is out, so the first byte does not wait;
+                # `_pipe_chunked` writes this before its first `up.recv`
+                send_first(wire)
+                watch.enter_context(_CLIENT_WATCH.over(client, up))
+
             whole = _pipe_chunked(up, client, bytearray(rest), tee, cid, rid,
-                                  lambda data: _send_head(reply_head + data))
+                                  send_then_watch)
             if whole and tap is not None:
                 tap.whole()
             return whole and keep
+        watch.enter_context(_CLIENT_WATCH.over(client, up))
         if length is not None:
             remaining = length - len(rest)
             while remaining > 0:
@@ -29878,9 +29926,7 @@ def _relay_response(
                     return _body_cut(client, cid, rid, length - remaining, e)
                 if not chunk:
                     return _body_cut(client, cid, rid, length - remaining)
-                if tee is not None:
-                    tee.feed(chunk)
-                client.sendall(chunk)
+                _relay_write(tee, chunk, client.sendall, chunk)
                 remaining -= len(chunk)
             if tap is not None:
                 tap.whole()
@@ -29894,9 +29940,7 @@ def _relay_response(
                 return _body_cut(client, cid, rid, relayed, e)
             if not chunk:
                 break
-            if tee is not None:
-                tee.feed(chunk)
-            client.sendall(chunk)
+            _relay_write(tee, chunk, client.sendall, chunk)
             relayed += len(chunk)
         if tap is not None and not _client_left(client):  # a hang-up reads as EOF here
             tap.whole()
@@ -29910,24 +29954,25 @@ def _pipe_chunked(up: ssl.SSLSocket, client: ssl.SSLSocket, buf: bytearray,
 
     Parses only enough to find the end of the body (so the next response on
     this connection starts at the right offset); every byte is relayed as-is.
-    ``tee`` is handed the chunk data as it arrives, a partial chunk too, and
-    before the client is: bytes are held until the next wait on ``up`` or the
-    return, so the relay never waits with bytes unsent. ``send_head``, when
-    given, makes the first of those writes (``buf``, behind the response head).
+    Bytes are held until the next wait on ``up`` or the return, so the relay
+    never waits with bytes unsent, and ``tee`` is handed the chunk data each
+    write carries (a partial chunk's too) around that write (`_relay_write`).
+    ``send_head``, when given, makes the first of those writes (``buf``,
+    behind the response head).
     Ending early logs through `_body_cut`, with ``cid`` and ``rid`` to name
     the request.
     """
     relayed = len(buf)
-    unsent = bytearray(buf)
+    unsent, data = bytearray(buf), bytearray()  # the wire, what it decodes to
 
     def flush() -> None:
         nonlocal send_head
-        if send_head:
-            send_head(bytes(unsent))
+        if send_head or unsent:
+            _relay_write(tee, bytes(data), send_head or client.sendall,
+                         bytes(unsent))
             send_head = None
-        elif unsent:
-            client.sendall(bytes(unsent))
-        unsent.clear()
+            unsent.clear()
+            data.clear()
 
     while True:
         while b"\r\n" not in buf:
@@ -29949,11 +29994,11 @@ def _pipe_chunked(up: ssl.SSLSocket, client: ssl.SSLSocket, buf: bytearray,
             return _body_cut(client, cid, rid, relayed, e)
         need = size + 2  # chunk data + trailing CRLF
         buf = bytearray(tail)
-        fed = 0  # of this chunk's data, what the tee has had
+        had = 0  # of this chunk's data, what `data` has taken
         while True:
-            if tee is not None and (data := bytes(buf[fed:size])):
-                tee.feed(data)
-                fed += len(data)
+            if tee is not None:
+                data += buf[had:size]
+                had = min(len(buf), size)
             if len(buf) >= need:
                 break
             flush()
