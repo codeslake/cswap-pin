@@ -13,6 +13,7 @@ import errno
 import hashlib
 import http.client
 import io
+import itertools
 import json
 import math
 import os
@@ -26595,7 +26596,7 @@ class _RescueHost:
                         "reason": None if moved else "candidates-exhausted"}
 
         class _NoSwitch(_Switcher):
-            def switch(self):
+            def switch(self, *args, **kwargs):
                 host.switch_calls.append(1)
                 raise AssertionError("switch() on a host with report_reply")
 
@@ -26827,6 +26828,55 @@ class TestALimitOrRefusalRescuesTheSession:
             got = host.send("1")
             assert got.startswith(b"HTTP/1.1 401"), got[:60]
             assert not host.reports, host.reports
+
+    def case_the_pins_own_wall_counts_only_without_cswaps_store(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+
+        def _unreadable(num):
+            raise OSError("no usage store")
+
+        for readable, status in ((True, b"401"), (False, b"429")):
+            for host in self._report_host(monkeypatch):
+                host.fill("1", 600)
+                host.live = "2"
+                pp._walled_slots["2"] = time.time() + 900
+                if not readable:
+                    monkeypatch.setattr(host, "entry", _unreadable)
+                got = host.send("1")
+                assert got.startswith(b"HTTP/1.1 " + status), (
+                    readable, got[:60])
+                assert not host.reports and not host.moves, host.reports
+
+    def case_an_unreadable_live_bearer_reports_no_claim(self, monkeypatch):
+        from cswap_pin import proxy as pp
+        later = int(time.time()) + 600
+        for host in self._report_host(monkeypatch, auto=False):
+            monkeypatch.setattr(pp, "_active_oauth_token", lambda: None)
+            host.send("1", reset=b"%d" % later, claim="seven_day")
+            assert host.reports == [("1", "limit", float(later), None)], (
+                host.reports)
+
+    def case_an_engine_too_slow_to_answer_is_asked_again_after_its_time(
+            self, monkeypatch):
+        real_time, real_monotonic, passed = time.time, time.monotonic, [0.0]
+        monkeypatch.setattr(time, "time", lambda: real_time() + passed[0])
+        monkeypatch.setattr(
+            time, "monotonic", lambda: real_monotonic() + passed[0])
+        for host in self._report_host(monkeypatch, auto=False):
+            host.fill("1", 600)
+            # cswap's answer when the engine has not decided in time
+            until = int(time.time()) + 30
+            host.until = lambda: until
+            got = host.send("1")
+            assert got.startswith(b"HTTP/1.1 429"), got[:60]
+            assert (b"anthropic-ratelimit-unified-reset: %d\r\n" % until
+                    in got), got
+            passed[0], host.auto = 31.0, True
+            got = host.send("1")
+            assert got.startswith(b"HTTP/1.1 401"), got[:60]
+            assert len(host.reports) == 2 and host.moves == [("1", "2")], (
+                host.reports, host.moves)
 
     def case_a_later_refusal_is_reported_again_and_a_later_wall_is_not(
             self, monkeypatch):
@@ -27093,6 +27143,27 @@ class TestASessionThatWaitedOutAReport:
         before = time.time()
         sent = self._sent_reset(host.send("1"))
         assert before + 290 < sent <= time.time() + 300, sent - before
+
+    def case_an_unknown_live_slot_keeps_no_earlier_answers_time(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        # no live slot; then one that changes hands between the two reads
+        for name, fake in (
+                ("_live_account_slot", lambda: None),
+                ("_slot_occupant",
+                 lambda *a, who=itertools.count(): (next(who),))):
+            host = _RescueHost(monkeypatch, "report")
+            host.fill("1", 2000)
+            host.fill("2", 2000)
+            monkeypatch.setattr(
+                pp, "_fleet_exhausted", (time.time() + 1800, "five_hour"))
+            with monkeypatch.context() as patch:
+                patch.setattr(pp, name, fake)
+                before = time.time()
+                sent = self._sent_reset(host.send("1"))
+            assert before + 290 < sent <= time.time() + 300, (
+                name, sent - before)
+            assert not host.reports, (name, host.reports)
 
     def case_an_earlier_answers_time_still_ahead_is_kept(self, monkeypatch):
         host = _RescueHost(monkeypatch, "report", auto=False)
