@@ -30221,10 +30221,11 @@ class TestSessionAffinityOnMessages:
             self, monkeypatch):
         """On every framing: at the write that completes `message_stop` or an
         `error` event the reply is settled already, a write that cannot settle
-        it reaches the client before the tee is fed (a head that carries at
-        most the first event, before the tee is even started), and the relay
-        never waits on the upstream while it holds bytes the client has not
-        had (a partial chunk streams)."""
+        it reaches the client before the tee is fed (a head that carries no
+        such word, before the tee is even started), and the relay never waits
+        on the upstream while it holds bytes the client has not had (a partial
+        chunk streams). A non-2xx is settled before its head, which goes out
+        once."""
         from cswap_pin import proxy as pp
         monkeypatch.setattr(pp, "_log_lifecycle", lambda line: None)
         settled = []
@@ -30274,10 +30275,32 @@ class TestSessionAffinityOnMessages:
                           b"0\r\n\r\n"])):
                     table.append((f"{marker.decode()} {how}, {framing}",
                                   final, code, pieces))
+            # every place the head's read can cut the word across two chunks
+            for at in range(1, len(marker)):
+                cut = final.index(marker) + at
+                table.append((
+                    f"{marker.decode()} cut at {at}, chunked, one read", final,
+                    code, [chunked + b"".join(map(chunk, (
+                        start, final[:cut], final[cut:]))) + b"0\r\n\r\n"]))
+        final = event("message_stop")
         table += [
+            ("chunked, head and two chunks", final, 200,
+             [chunked + chunk(start) + chunk(event("ping")),
+              chunk(final), b"0\r\n\r\n"]),
             ("chunked, cut mid-chunk", None, None,
              [chunked, b"a\r\nhel", b""]),
             ("chunked, bad size line", None, None, [chunked, b"zz\r\n"])]
+        busy = b"HTTP/1.1 529 Overloaded\r\n"
+        err = event("error")
+        for framing, header, rest in (
+                ("length", b"Content-Length: %d\r\n\r\n" % len(err), [err]),
+                ("eof", b"\r\n", [err, b""]),
+                ("chunked", b"Transfer-Encoding: chunked\r\n\r\n",
+                 [chunk(err), b"0\r\n\r\n"])):
+            table += [
+                (f"529, {framing}", None, 529, [busy + header, *rest]),
+                (f"529, {framing}, head and body", None, 529,
+                 [busy + header + rest[0], *rest[1:]])]
 
         def body(wire):
             return wire.partition(b"\r\n\r\n")[2]
@@ -30319,7 +30342,11 @@ class TestSessionAffinityOnMessages:
                     head, before = not sent, data(bytes(sent))
                     sent.extend(wire)
                     had = data(bytes(sent))
-                    if head and len(had) <= len(start):
+                    if came.startswith(busy):
+                        assert settled == [529], (
+                            how, "sent before the reply was settled", settled)
+                        return
+                    if head and not any(m in had for m in markers):
                         assert not started, (how, "the head waited for the tee")
                     if final and final in had:
                         assert settled == [code], (
@@ -30342,6 +30369,7 @@ class TestSessionAffinityOnMessages:
 
             tee.feed, tee.start = spy, spy_start
             pp._relay_response(Up(), Client(), 7, tee=tee, req_body=b"{}")
+            assert sent.count(b"HTTP/1.1 ") == 1, (how, "head", bytes(sent))
             assert body(sent) == body(came), (how, "not verbatim")
             assert bytes(fed) == data(bytes(came)), (how, bytes(fed))
             assert settled == ([code] if code else []), (how, settled)

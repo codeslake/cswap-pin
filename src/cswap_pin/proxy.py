@@ -29353,6 +29353,12 @@ def _nulled_bootstrap(up, lines: list[bytes], rest: bytes, length: "int | None",
     return body, True
 
 
+# What a chunk's data ends with when chunk framing cuts one of the two words
+# `_SseReply.ends` looks for.
+_CUT_WORD = tuple(w[:i] for w in (b"message_stop", b"error")
+                  for i in range(1, len(w)))
+
+
 def _relay_write(tee, data: bytes, send, wire: bytes) -> None:
     """``send(wire)``, and hand ``tee`` the body bytes ``data`` it carries. A
     client that has read `message_stop` sends its next `continue` on another
@@ -29877,11 +29883,13 @@ def _relay_response(
     code = _upstream_status_line[9:12]
     code = int(code) if code.isdigit() else 0
     # THE HEAD AND `rest` GO OUT BEFORE ANY WORK ON THE REPLY, unless they can
-    # settle one. Chunk framing can hide a split marker, but only from the second
-    # chunk on, so more than two CRLFs counts as "can".
+    # settle one. Chunk framing can hide a word cut across two chunks, and then
+    # its first part stands right before a CRLF (so does a size line ending in
+    # `e`, which only costs that head the wait).
     sent = tee is None or (
         200 <= code < 300 and b"message_stop" not in rest and b"error" not in rest
-        and (not chunked or rest.count(b"\r\n") <= 2))
+        and not (chunked and any(line.endswith(_CUT_WORD)
+                                 for line in rest.split(b"\r\n")[:-1])))
     if sent:
         _send_head(reply_head + rest)
 
