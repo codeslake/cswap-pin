@@ -18370,6 +18370,9 @@ def _retire_stale_standbys(certdir, keep_pid: int | None = None) -> int:
     SIGHUP, because that is the standby's release signal and the only one it
     honours — it ignores TERM and INT on purpose, so anything else would reach
     it as a SIGKILL escalation with no handler and no log.
+
+    A `ps` THAT TIMES OUT IS SAID AND RUN ONCE MORE. No caller can count on
+    another occasion to sweep, so a silent 0 left the strays with no trace.
     """
     import subprocess
 
@@ -18377,12 +18380,24 @@ def _retire_stale_standbys(certdir, keep_pid: int | None = None) -> int:
         return 0  # no SIGHUP here, so nothing to retire with — see the constant
     target = str(Path(certdir).resolve())
     retired = 0
-    try:
-        out = subprocess.run(
-            ["ps", "-ww", "-axo", "pid=,command="],
-            capture_output=True, text=True, timeout=5,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
+    for then in (
+        "running it once more",
+        "giving up, stray standbys stay until the next holder start",
+    ):
+        try:
+            out = subprocess.run(
+                ["ps", "-ww", "-axo", "pid=,command="],
+                capture_output=True, text=True, timeout=5,
+            ).stdout
+            break
+        except subprocess.TimeoutExpired:
+            _log_lifecycle(
+                "standby sweep: `ps` did not answer in 5s, so no stray standby "
+                f"was looked for; {then}"
+            )
+        except (OSError, subprocess.SubprocessError):
+            return 0
+    else:
         return 0
     for line in out.splitlines():
         line = line.strip()
