@@ -15070,6 +15070,29 @@ print("OK", port)
             assert len(runs) == 2, "a third `ps` was run, or no second"
             assert child.poll() is None, "signalled a standby no `ps` listed"
 
+    def case_a_ps_that_cannot_start_is_logged_and_not_run_again(
+            self, tmp_path, monkeypatch, capsys):
+        import subprocess
+
+        from cswap_pin import proxy as pin_proxy
+
+        runs = []
+
+        def refused(argv, **kwargs):
+            runs.append(argv)
+            raise OSError("fork refused")
+
+        monkeypatch.setattr(subprocess, "run", refused)
+        capsys.readouterr()
+        retired = pin_proxy._retire_stale_standbys(tmp_path)
+        lines = [line for line in capsys.readouterr().err.splitlines()
+                 if "no stray standby was looked for" in line]
+
+        assert retired == 0
+        assert len(lines) == 1, f"the failure was not said once: {lines}"
+        assert "fork refused" in lines[0]
+        assert len(runs) == 1, "a `ps` that cannot start was run again"
+
     def case_orphaned_standby_with_a_recorded_pin_hands_the_live_fd_to_a_fresh_holder(
             self, tmp_path, monkeypatch):
         """T1168 (I): `_standby_revive` -- what an orphaned, silent standby

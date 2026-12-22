@@ -18395,7 +18395,11 @@ def _retire_stale_standbys(certdir, keep_pid: int | None = None) -> int:
                 "standby sweep: `ps` did not answer in 5s, so no stray standby "
                 f"was looked for; {then}"
             )
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError) as exc:
+            _log_lifecycle(
+                f"standby sweep: `ps` failed ({exc!r}), so no stray standby was "
+                "looked for"
+            )
             return 0
     else:
         return 0
