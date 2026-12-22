@@ -3723,7 +3723,7 @@ _KEEPALIVE_MAX_TOKENS = 0
 _KEEPALIVE_TICK_S = 60.0
 _KEEPALIVE_IO_S = 30.0  # one connect, handshake, send or read of a ping
 _KEEPALIVE_MIN_PREFIX = 20000
-_KEEPALIVE_NOT_YET = "not idle long enough"  # cswap's wording; normal, uncounted
+_KEEPALIVE_NOT_YET = "not idle long enough"  # a cswap copy says the same; uncounted
 _KEEPALIVE_ELSEWHERE = "sent on another account"
 _KEEPALIVE_HEADLESS = "a headless session's held thread"
 _KEEPALIVE_NO_REBUILD = "a held thread with no rebuild"
@@ -3744,7 +3744,7 @@ def session_affinity_config(certdir) -> "tuple[float, float, str] | None":
     cfg = None
     try:
         loaded = require("settings").load_settings(Path(certdir).parent)
-        # an older host has no such function: the same rule, inline
+        # the pin's rule, inline; a cswap that ships a copy is asked first
         if getattr(require("autoswitch"), "cache_aware_active",
                    lambda s: s.strategy == "dynamic"
                    and getattr(s, "cache_aware", False) is True)(loaded) is True:
@@ -3758,9 +3758,9 @@ def session_affinity_config(certdir) -> "tuple[float, float, str] | None":
 
 def _keepalive_due_inline(*, idle_s, pings_since_request, ttl_s, prefix_est,
                           slot_kept) -> "tuple[bool, str]":
-    """cswap's `autoswitch.keepalive_due` (991a1055), for a host without it:
-    ``(True, "")`` or ``(False, why)``, the same rules in the same order. Keep
-    it identical; `slot_kept` is `_affinity_slot_kept`, with a fresh snapshot."""
+    """The pin's keep-alive rule: ``(True, "")`` or ``(False, why)``. A cswap
+    `autoswitch.keepalive_due` must agree, rule for rule in this order;
+    `slot_kept` is `_affinity_slot_kept`, with a fresh snapshot."""
     if ttl_s < 3600.0:
         return False, "a 5 min cache tier is not worth a ping"
     if not slot_kept:
@@ -3775,8 +3775,8 @@ def _keepalive_due_inline(*, idle_s, pings_since_request, ttl_s, prefix_est,
 
 
 def _keepalive_due(**kw) -> "tuple[bool, str]":
-    """Whether an idle session's cache is worth a keep-alive ping now. cswap
-    owns the rule; the inline copy answers for a host that has none."""
+    """Whether an idle session's cache is worth a keep-alive ping now, by the
+    pin's rule; a cswap that ships a copy is asked first."""
     return getattr(require("autoswitch"), "keepalive_due",
                    _keepalive_due_inline)(**kw)
 
