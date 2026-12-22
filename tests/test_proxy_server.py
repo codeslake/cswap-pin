@@ -26538,9 +26538,11 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
 class _RescueHost:
     """A fake cswap, and the API in front of it: accounts with a bearer, full
     or refused, and a live one that moves. ``flavour`` is what the host
-    offers the pin: ``switch`` is today's `switch()`."""
+    offers the pin: ``switch`` is today's `switch()`, ``report`` is only
+    `autoswitch.report_reply` with a toy engine behind it (``auto`` off: it
+    moves nothing), and a `switch()` that must never be called."""
 
-    def __init__(self, monkeypatch, flavour, slots=3):
+    def __init__(self, monkeypatch, flavour, slots=3, auto=True):
         from cswap_pin import proxy as pp
 
         self.live = "1"
@@ -26548,8 +26550,18 @@ class _RescueHost:
         self.full = {}  # slot -> the reset its wall names: the API's truth
         self.refusing = set()  # the API answers these a grant 403
         self.barred = set()  # what cswap knows it was refused on
+        self.marked = set()  # what cswap's own store holds at its limit
         self.moves = []
         self.slow = 0.0  # seconds cswap takes to decide
+        self.auto = auto
+        self.reports = []  # (slot, kind, reset, claim)
+        self.switch_calls = []  # on a ``report`` host only
+        self.raises = None  # what `report_reply` raises
+        self.hold = None  # an Event `report_reply` waits for
+        self.until = lambda: (
+            min(self.full.values(), default=None) if self.auto
+            else self.full.get(self.live))
+        self.log = []
         host = self
 
         class _Switcher:
@@ -26582,15 +26594,23 @@ class _RescueHost:
                         "needsLogin": False,
                         "reason": None if moved else "candidates-exhausted"}
 
+        class _NoSwitch(_Switcher):
+            def switch(self):
+                host.switch_calls.append(1)
+                raise AssertionError("switch() on a host with report_reply")
+
         poll_policy = types.SimpleNamespace(
             parse_reset_ts=lambda r: r,
             limiting_reset_ts=lambda u, models=(): max(
                 (r for _, pct, r in pp.oauth.relevant_windows(u, models)
                  if pct >= 100.0), default=None))
+        report = flavour == "report"
         modules = {
             "switcher": types.SimpleNamespace(
-                ClaudeAccountSwitcher=_Switcher),
+                ClaudeAccountSwitcher=_NoSwitch if report else _Switcher),
             "poll_policy": poll_policy,
+            "autoswitch": types.SimpleNamespace(
+                **({"report_reply": self.report_reply} if report else {})),
         }
         monkeypatch.setattr(
             pp, "require",
@@ -26601,6 +26621,22 @@ class _RescueHost:
                      pp._usage_header_seen, pp._usage_header_spawn_seen):
             memo.clear()
         monkeypatch.setattr(pp, "_fleet_exhausted", pp._FLEET_OPEN)
+        monkeypatch.setattr(pp, "_log_lifecycle", self.log.append)
+
+    def report_reply(self, switcher, number, kind, *, reset=None, claim=None,
+                     headers=None, errors=0, calls=0):
+        self.reports.append((number, kind, reset, claim))
+        time.sleep(self.slow)
+        if self.hold is not None:
+            self.hold.wait(10)
+        if self.raises is not None:
+            raise self.raises
+        (self.barred if kind == "refused" else self.marked).add(number)
+        if number == self.live and self.auto:
+            self.move()
+        moved = (self.live != number and self.live not in self.full
+                 and self.live not in self.barred)
+        return {"moved": moved, "until": None if moved else self.until()}
 
     @staticmethod
     def token(num):
@@ -26616,7 +26652,7 @@ class _RescueHost:
                  "seven_day": {"pct": 20.0, "resets_at": None}}
         return types.SimpleNamespace(
             decision_value=lambda models=(): usage, last_good=usage,
-            walled=False)
+            walled=num in self.marked)
 
     def move(self, exclude=()):
         """To the first account neither full nor refused, if there is one."""
@@ -26628,18 +26664,25 @@ class _RescueHost:
                 return True
         return False
 
-    def send(self, num, session="s1"):
+    def send(self, num, session="s1", reset=None, claim=None):
         """A `/v1/messages` on slot ``num``'s bearer, answered as the API
-        answers that account and relayed by the pin."""
+        answers that account and relayed by the pin. ``reset`` (bytes) makes
+        the answer a quota wall naming it; ``claim`` adds its claim header."""
         relay = TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount._relay
         sent = dict(auth="Bearer " + self.token(num), session=session)
+        if claim:
+            sent["extra_headers"] = (
+                b"anthropic-ratelimit-unified-representative-claim: %s\r\n"
+                % claim.encode())
         if num in self.refusing:
             return relay(status=b"403 Forbidden", reset=False,
                          body=TestAnAccessGrant403OnMessagesBecomesA401
                          .GRANT_BODY, **sent)
-        if num in self.full:
-            return relay(reset=b"anthropic-ratelimit-unified-reset: %d"
-                         % self.full[num], **sent)
+        if reset is None and num in self.full:
+            reset = b"%d" % self.full[num]
+        if reset is not None:
+            return relay(reset=b"anthropic-ratelimit-unified-reset: " + reset,
+                         **sent)
         return relay(status=b"200 OK", reset=False, **sent)
 
 
@@ -26649,15 +26692,23 @@ class TestALimitOrRefusalRescuesTheSession:
     live. Each row runs on every flavour of host (`_RescueHost`).
     """
 
-    FLAVOURS = ("switch",)
+    FLAVOURS = ("switch", "report")
 
     def test_all(self, request, tmp_path_factory):
         run_cases(self, request, tmp_path_factory)
 
+    def _hosts(self, monkeypatch, flavours=FLAVOURS, **kw):
+        for flavour in flavours:
+            host = _RescueHost(monkeypatch, flavour, **kw)
+            yield flavour, host
+            assert not host.switch_calls, "switch() beside report_reply"
+
+    def _report_host(self, monkeypatch, **kw):
+        yield from (h for _, h in self._hosts(monkeypatch, ("report",), **kw))
+
     def case_a_full_account_is_left_with_one_401_and_the_retry_goes_through(
             self, monkeypatch):
-        for flavour in self.FLAVOURS:
-            host = _RescueHost(monkeypatch, flavour)
+        for flavour, host in self._hosts(monkeypatch):
             host.fill("1", 600)
             got = host.send("1")
             assert got.startswith(b"HTTP/1.1 401"), (flavour, got[:60])
@@ -26668,8 +26719,7 @@ class TestALimitOrRefusalRescuesTheSession:
 
     def case_a_full_fleet_relays_the_429_with_its_earliest_reset(
             self, monkeypatch):
-        for flavour in self.FLAVOURS:
-            host = _RescueHost(monkeypatch, flavour)
+        for flavour, host in self._hosts(monkeypatch):
             for num, seconds in (("1", 900), ("2", 600), ("3", 1200)):
                 host.fill(num, seconds)
             got = host.send("1")
@@ -26682,18 +26732,17 @@ class TestALimitOrRefusalRescuesTheSession:
 
     def case_a_stale_bearer_with_a_healthy_live_account_gets_a_401(
             self, monkeypatch):
-        for flavour in self.FLAVOURS:
-            host = _RescueHost(monkeypatch, flavour)
+        for flavour, host in self._hosts(monkeypatch):
             host.fill("1", 600)
             host.live = "2"
             got = host.send("1")
             assert got.startswith(b"HTTP/1.1 401"), (flavour, got[:60])
             assert (host.live, host.moves) == ("2", []), flavour
+            assert not host.reports, (flavour, host.reports)
 
     def case_a_refusing_account_is_left_once_and_not_chosen_again(
             self, monkeypatch):
-        for flavour in self.FLAVOURS:
-            host = _RescueHost(monkeypatch, flavour, slots=2)
+        for flavour, host in self._hosts(monkeypatch, slots=2):
             host.refusing.add("1")
             got = host.send("1")
             assert got.startswith(b"HTTP/1.1 401"), (flavour, got[:60])
@@ -26709,8 +26758,7 @@ class TestALimitOrRefusalRescuesTheSession:
 
     def case_several_sessions_on_one_full_account_move_it_once(
             self, monkeypatch):
-        for flavour in self.FLAVOURS:
-            host = _RescueHost(monkeypatch, flavour)
+        for flavour, host in self._hosts(monkeypatch):
             host.fill("1", 600)
             host.slow = 0.2
             got = {}
@@ -26726,6 +26774,211 @@ class TestALimitOrRefusalRescuesTheSession:
             assert all(r.startswith(b"HTTP/1.1 401") for r in got.values()), (
                 flavour, [r[:20] for r in got.values()])
             assert host.moves == [("1", "2")], flavour
+
+    def case_auto_off_moves_nothing_and_relays_the_accounts_own_reset(
+            self, monkeypatch):
+        for host in self._report_host(monkeypatch, auto=False):
+            host.fill("1", 600)
+            got = host.send("1")
+            assert got.startswith(b"HTTP/1.1 429"), got[:60]
+            assert (b"anthropic-ratelimit-unified-reset: %d\r\n"
+                    % host.full["1"]) in got, got
+            assert (host.live, host.moves) == ("1", [])
+            assert len(host.reports) == 1, host.reports
+
+    def case_each_report_says_what_the_pin_saw(self, monkeypatch):
+        later = int(time.time()) + 600
+        for reset, claim, at in (
+                (b"%d" % later, "seven_day", float(later)),
+                (b"%d" % later, None, float(later)),
+                (b"inf", "five_hour", None),
+                (b"nan", None, None),
+                (b"soon", None, None)):
+            for host in self._report_host(monkeypatch, auto=False):
+                host.send("1", reset=reset, claim=claim)
+                assert host.reports == [("1", "limit", at, claim)], (
+                    reset, host.reports)
+        for host in self._report_host(monkeypatch):
+            host.refusing.add("1")
+            host.send("1")
+            assert host.reports == [("1", "refused", None, None)]
+
+    def case_a_stale_bearer_beside_a_marked_full_live_account_gets_no_401(
+            self, monkeypatch):
+        for host in self._report_host(monkeypatch):
+            host.fill("1", 600)
+            host.fill("2", 900)
+            host.live = "2"
+            host.marked.add("2")
+            got = host.send("1")
+            assert got.startswith(b"HTTP/1.1 429"), got[:60]
+            assert (b"anthropic-ratelimit-unified-reset: %d\r\n"
+                    % host.full["1"]) in got, got
+            assert not host.reports and not host.moves, host.reports
+            assert any("nothing to report on the active account" in line
+                       for line in host.log), host.log
+
+    def case_a_live_account_only_read_full_does_not_stop_the_401(
+            self, monkeypatch):
+        for host in self._report_host(monkeypatch):
+            host.fill("1", 600)
+            host.fill("2", 900)
+            host.live = "2"
+            got = host.send("1")
+            assert got.startswith(b"HTTP/1.1 401"), got[:60]
+            assert not host.reports, host.reports
+
+    def case_a_later_refusal_is_reported_again_and_a_later_wall_is_not(
+            self, monkeypatch):
+        for host in self._report_host(monkeypatch, auto=False):
+            host.refusing.add("1")
+            for session in ("s1", "s2"):
+                got = host.send("1", session=session)
+                assert got.startswith(b"HTTP/1.1 403"), got[:60]
+            assert len(host.reports) == 2, host.reports
+            assert not any("again after the pin switched off" in line
+                           for line in host.log), host.log
+        for host in self._report_host(monkeypatch, auto=False):
+            host.fill("1", 600)
+            for session in ("s1", "s2"):
+                got = host.send("1", session=session)
+                assert got.startswith(b"HTTP/1.1 429"), got[:60]
+            assert len(host.reports) == 1, host.reports
+
+    def case_a_storm_of_refusals_is_reported_once(self, monkeypatch):
+        from cswap_pin import proxy as pp
+        for host in self._report_host(monkeypatch, auto=False):
+            host.refusing.add("1")
+            # the report is held until all four have read the slot: each
+            # reads the occupant next, before the lock
+            read, real, release = set(), pp._slot_occupant, threading.Event()
+
+            def _occupant(*a):
+                read.add(threading.get_ident())
+                if len(read) == 4:
+                    release.set()
+                return real(*a)
+
+            monkeypatch.setattr(pp, "_slot_occupant", _occupant)
+            host.hold = release
+            got = {}
+            threads = [
+                threading.Thread(target=lambda i=i: got.__setitem__(
+                    i, host.send("1", session=f"s{i}")))
+                for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=20)
+            assert release.is_set(), len(read)
+            assert len(got) == 4 and all(
+                r.startswith(b"HTTP/1.1 403") for r in got.values()), got
+            assert len(host.reports) == 1, host.reports
+
+    def case_a_wall_on_the_account_cswap_moved_back_to_is_reported_again(
+            self, monkeypatch):
+        for host in self._report_host(monkeypatch):
+            host.fill("1", 600)
+            assert host.send("1").startswith(b"HTTP/1.1 401")
+            host.live = "1"
+            got = host.send("1", session="s2")
+            assert got.startswith(b"HTTP/1.1 401"), got[:60]
+            assert len(host.reports) == 2, host.reports
+
+    def case_a_stragglers_refusal_marks_its_own_slot_and_leaves_the_live_one(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        for host in self._report_host(monkeypatch):
+            host.refusing.add("1")
+            assert host.send("1").startswith(b"HTTP/1.1 401")
+            assert set(pp._refused_slots) == {"1"}, pp._refused_slots
+            pp._refused_slots.clear()  # the pin's own bar lapsed
+            got = host.send("1", session="s2")
+            assert got.startswith(b"HTTP/1.1 401"), got[:60]
+            assert host.reports == [("1", "refused", None, None)] * 2
+            assert (host.live, host.moves) == ("2", [("1", "2")])
+            assert set(pp._refused_slots) == {"1"}, pp._refused_slots
+
+    def case_cswaps_until_is_the_reset_relayed(self, monkeypatch):
+        head = b"anthropic-ratelimit-unified-reset: "
+        for host in self._report_host(monkeypatch, auto=False):
+            host.fill("1", 600)
+            soon = int(time.time()) + 120
+            host.until = lambda: soon
+            got = host.send("1")
+            assert head + b"%d\r\n" % soon in got, got
+        for host in self._report_host(monkeypatch, auto=False):
+            host.fill("1", 600)
+            host.until = lambda: time.time() - 5
+            got = host.send("1")
+            assert got.startswith(b"HTTP/1.1 429"), got[:60]
+            assert b"anthropic-ratelimit-" not in got, got
+        # no time from cswap: the fleet's earliest provable reset, if any
+        for host in self._report_host(monkeypatch, auto=False):
+            host.fill("1", 600)
+            host.until = lambda: None
+            got = host.send("1")
+            assert head + b"%d\r\n" % host.full["1"] in got, got
+        for host in self._report_host(monkeypatch, auto=False):
+            host.until = lambda: None
+            got = host.send("1", reset=b"9999999999")
+            assert got.startswith(b"HTTP/1.1 429"), got[:60]
+            assert b"anthropic-ratelimit-" not in got, got
+        # one full account proves no reset: the fleet's is capped
+        for host in self._report_host(monkeypatch, auto=False):
+            host.fill("1", 1000)
+            host.fill("2", -5)
+            host.until = lambda: None
+            before = time.time()
+            got = host.send("1")
+            sent = int(got.split(head, 1)[1].split(b"\r\n", 1)[0])
+            assert before + 290 < sent <= time.time() + 300, sent - before
+
+    def case_a_raising_report_relays_the_refusal_as_it_came(
+            self, monkeypatch):
+        for host in self._report_host(monkeypatch):
+            host.raises = RuntimeError("no engine")
+            host.fill("1", 600)
+            got = host.send("1")
+            assert got.startswith(b"HTTP/1.1 429"), got[:60]
+            assert b"anthropic-ratelimit-" not in got, got
+            host.refusing.add("1")
+            got = host.send("1")
+            assert got.startswith(b"HTTP/1.1 403"), got[:60]
+            assert host.live == "1" and len(host.reports) == 2, host.reports
+            assert sum("the report to cswap raised RuntimeError" in line
+                       for line in host.log) == 2, host.log
+
+    def case_a_second_wall_right_after_a_move_is_not_reported(
+            self, monkeypatch):
+        for host in self._report_host(monkeypatch):
+            host.fill("1", 600)
+            assert host.send("1").startswith(b"HTTP/1.1 401")
+            got = host.send("2", reset=b"9999999999")
+            assert got.startswith(b"HTTP/1.1 429"), got[:60]
+            assert len(host.reports) == 1 and host.live == "2", host.reports
+
+    def case_the_log_says_cswap_decided_and_never_a_bearer(
+            self, monkeypatch):
+        for host in self._report_host(monkeypatch):
+            host.fill("1", 600)
+            host.send("1")
+            host.refusing.add("2")
+            host.send("2", session="s2")
+            assert any("walled account switched off by cswap" in line
+                       for line in host.log), host.log
+            assert any("refused account switched off by cswap" in line
+                       for line in host.log), host.log
+        for host in self._report_host(monkeypatch, auto=False):
+            host.fill("1", 600)
+            host.send("1")
+            until = time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                  time.gmtime(host.full["1"]))
+            assert any(
+                "reported to cswap, which keeps the active account "
+                f"(until={until}), relaying" in line
+                for line in host.log), host.log
+            assert not any("token-" in line for line in host.log), host.log
 
 
 class TestTheEvidenceSurvivesAHandover:
