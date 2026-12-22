@@ -30125,8 +30125,9 @@ class TestSessionAffinityOnMessages:
 
     @staticmethod
     def _await_settled():
-        """The relay settles a reply just after the client has it: wait for
-        every request that awaits one (a held body's rebuild, a full body's
+        """A reply with no `message_stop` (a plain body, an error status, a cut
+        stream) is settled just after the client has it: wait for every
+        request that awaits one (a held body's rebuild, a full body's
         entry)."""
         from cswap_pin import proxy as pp
         end = time.monotonic() + 5
@@ -30140,12 +30141,13 @@ class TestSessionAffinityOnMessages:
 
     @classmethod
     def _turns(cls, certdir, bodies, replies, session="S", got=None,
-               between=None, paths=None, **headers):
+               between=None, paths=None, await_settle=True, **headers):
         """Each of ``bodies`` through a real MITM on `tok-A` as one held
         client session, answered by ``replies`` in order. Returns the
         statuses and the (stopped) upstream, whose heads and bodies it kept;
         ``got`` (a list) gets each reply body the client read, ``between``
-        (a callable) runs after each request but the last."""
+        (a callable) runs after each request but the last, ``await_settle``
+        False sends the next request as soon as the client has its reply."""
         from cswap_pin.proxy import PinProxy
         up = _FakeUpstream(certdir, replies=replies)
         proxy = PinProxy(certdir=certdir, pin_token_provider=lambda: "PIN-TOKEN",
@@ -30160,12 +30162,119 @@ class TestSessionAffinityOnMessages:
                     proxy.port, certdir / "ca.pem",
                     paths[n] if paths else "/v1/messages?beta=true",
                     body=b, body_out=got, **cls._held_call(session, **headers)))
-                # EVERY TURN, or the next one overtakes this reply's settle.
-                cls._await_settled()
+                # EVERY TURN, or the next one overtakes the settle of a reply
+                # with no `message_stop`.
+                if await_settle:
+                    cls._await_settled()
         finally:
             proxy.stop()
             up.stop()
         return statuses, up
+
+    def case_a_continue_sent_on_message_stop_chains(self, monkeypatch, certdir):
+        """The client sends its next continue on another connection as soon as
+        it has read `message_stop`: the reply is settled by then, however long
+        the settle takes, or the continue finds no reply to name and the
+        session's pings stop."""
+        from cswap_pin import proxy as pp
+        bodies, replies, _ = self._talk()
+        self._wire(monkeypatch, certdir)
+        settle = pp._rebuild_settle
+
+        def slow(*args):
+            time.sleep(0.5)
+            settle(*args)
+
+        monkeypatch.setattr(pp, "_rebuild_settle", slow)
+        statuses, _ = self._turns(
+            certdir, bodies[:2], replies[:2], await_settle=False)
+        self._await_settled()
+        assert statuses == [200, 200], statuses
+        assert pp._rebuild_counts["dropped"] == {}, pp._rebuild_counts
+        rb = pp._affinity_last["S"][10]
+        assert rb.ready() and rb.reply and rb.reply[0] == "msg_2", rb.reply
+
+    def case_no_byte_reaches_the_client_before_the_tee_has_it(
+            self, monkeypatch):
+        """On every framing: each write's body bytes (decoded, if chunked) are
+        with the tee already, and the relay never waits on the upstream while
+        it holds bytes the client has not had (a partial chunk streams)."""
+        from cswap_pin import proxy as pp
+        monkeypatch.setattr(pp, "_log_lifecycle", lambda line: None)
+        chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        length = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n"
+        eof = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+        table = {
+            "length, body in the head's recv": [length + b"0123456789"],
+            "chunked, body in the head's recv": [
+                chunked + b"5\r\nhello\r\n", b"0\r\n\r\n"],
+            "eof, body in the head's recv": [eof + b"hello", b"world", b""],
+            "length": [length, b"01234", b"56789"],
+            "eof": [eof, b"hello", b"world", b""],
+            "chunked, whole chunks": [
+                chunked, b"5\r\nhello\r\n", b"5\r\nworld\r\n0\r\n\r\n"],
+            "chunked, late CRLF": [
+                chunked, b"5\r\nhello", b"\r\n", b"0\r\n\r\n"],
+            "chunked, partial chunks": [
+                chunked, b"a\r\nhel", b"lo", b"world\r\n0\r\n", b"\r\n"],
+            "chunked, cut mid-chunk": [chunked, b"a\r\nhel", b""],
+            "chunked, bad size line": [chunked, b"zz\r\n"],
+        }
+
+        def body(wire):
+            return wire.partition(b"\r\n\r\n")[2]
+
+        def data(wire):
+            """The body bytes in ``wire``, decoded as far as it goes."""
+            rest = body(wire)
+            if b"chunked" not in wire:
+                return rest
+            out = b""
+            while b"\r\n" in rest:
+                line, _, rest = rest.partition(b"\r\n")
+                if line == b"zz":
+                    break
+                size = int(line, 16)
+                out, rest = out + rest[:size], rest[size + 2:]
+                if not size:
+                    break
+            return out
+
+        for how, pieces in table.items():
+            came, sent, fed = bytearray(), bytearray(), bytearray()
+            left = list(pieces)
+
+            class Up:
+                def recv(self, n):
+                    if b"\r\n\r\n" in came:
+                        assert b"\r\n\r\n" in sent and body(sent) == body(came), (
+                            how, "bytes held over an upstream wait",
+                            bytes(sent), bytes(came))
+                    out = left.pop(0)
+                    came.extend(out)
+                    return out
+
+            class Client:
+                def sendall(self, wire):
+                    sent.extend(wire)
+                    assert fed.startswith(data(bytes(sent))), (
+                        how, "sent before the tee had it", data(bytes(sent)),
+                        bytes(fed))
+
+            class Tee:
+                def start(self, code):
+                    assert code == 200
+
+                def feed(self, piece):
+                    fed.extend(piece)
+
+                def end(self):
+                    pass
+
+            pp._relay_response(Up(), Client(), 7, tee=Tee())
+            assert body(sent) == body(came), (how, "not verbatim")
+            assert bytes(fed) == data(bytes(came)), (how, bytes(fed))
+            assert left == [], (how, left)
 
     def case_an_idle_held_session_is_pinged_with_a_create_rebuilt_from_its_replies(
             self, monkeypatch, certdir):
