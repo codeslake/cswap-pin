@@ -14969,6 +14969,130 @@ print("OK", port)
             "INT on purpose, so anything else escalates to SIGKILL"
         )
 
+    @contextlib.contextmanager
+    def _a_stray_standby_and_a_hanging_ps(
+            self, tmp_path, monkeypatch, *, second_run_answers):
+        """A stand-in standby this test started, behind a `ps` that hangs.
+
+        Yields `(certdir, child, runs)`, `runs` counting the calls of `ps`. The
+        stand-in `ps` hangs, or from its second run on (`second_run_answers`)
+        prints the child's row and no other, so the sweep can only ever signal a
+        process started here.
+        """
+        import signal
+        import subprocess
+        import sys
+
+        from cswap_pin import proxy as pin_proxy
+
+        certdir = tmp_path / "pin-proxy"
+        certdir.mkdir()
+        shim = tmp_path / "bin"
+        shim.mkdir()
+        listing = shim / "listing"
+        # `exec`, so the timeout's kill lands on the sleeper: no grandchild.
+        (shim / "ps").write_text(
+            f'#!/bin/sh\n[ -f "{listing}" ] && exec cat "{listing}"\n'
+            "exec sleep 60\n"
+        )
+        (shim / "ps").chmod(0o755)
+        monkeypatch.setenv("PATH", f"{shim}{os.pathsep}{os.environ['PATH']}")
+
+        child = subprocess.Popen(
+            [sys.executable, "-c",
+             # An inherited SIG_IGN would survive the SIGHUP this waits for.
+             "import signal, time; signal.signal(signal.SIGHUP, signal.SIG_DFL);"
+             " print(flush=True); time.sleep(120)",
+             pin_proxy._DAEMON_MODULE, pin_proxy._STANDBY_MODULE_ARG,
+             "1", "a@b.c", str(certdir.resolve())],
+            stdout=subprocess.PIPE, start_new_session=True,
+        )
+        real_run = subprocess.run
+        runs = []
+
+        def shortened(argv, **kwargs):
+            if argv[0] != "ps":
+                return real_run(argv, **kwargs)
+            assert kwargs["timeout"] == 5, "the bound on `ps` moved"
+            runs.append(argv)
+            if second_run_answers and len(runs) == 2:
+                # The run that must answer keeps the whole 5s: a loaded host
+                # must not time it out.
+                listing.write_text(f"{child.pid} {' '.join(child.args)}\n")
+            else:
+                kwargs["timeout"] = 1
+            return real_run(argv, **kwargs)
+
+        try:
+            child.stdout.readline()
+            monkeypatch.setattr(subprocess, "run", shortened)
+            yield certdir, child, runs
+        finally:
+            child.kill()
+            child.wait()
+            child.stdout.close()
+
+    def case_a_ps_that_times_out_once_is_logged_and_run_again(
+            self, tmp_path, monkeypatch, capsys):
+        import signal
+
+        from cswap_pin import proxy as pin_proxy
+
+        with self._a_stray_standby_and_a_hanging_ps(
+                tmp_path, monkeypatch, second_run_answers=True) as (
+                    certdir, child, runs):
+            capsys.readouterr()
+            retired = pin_proxy._retire_stale_standbys(certdir)
+            lines = [line for line in capsys.readouterr().err.splitlines()
+                     if "`ps` did not answer" in line]
+
+            assert len(lines) == 1, f"the timeout was not said once: {lines}"
+            assert "running it once more" in lines[0]
+            assert retired == 1, "the sweep did not get its work done"
+            assert child.wait(timeout=30) == -signal.SIGHUP
+            assert len(runs) == 2
+
+    def case_a_ps_that_always_times_out_is_given_up_after_two_runs(
+            self, tmp_path, monkeypatch, capsys):
+        from cswap_pin import proxy as pin_proxy
+
+        with self._a_stray_standby_and_a_hanging_ps(
+                tmp_path, monkeypatch, second_run_answers=False) as (
+                    certdir, child, runs):
+            capsys.readouterr()
+            retired = pin_proxy._retire_stale_standbys(certdir)
+            lines = [line for line in capsys.readouterr().err.splitlines()
+                     if "`ps` did not answer" in line]
+
+            assert retired == 0
+            assert len(lines) == 2, f"each timeout must be said: {lines}"
+            assert "giving up" in lines[1]
+            assert len(runs) == 2, "a third `ps` was run, or no second"
+            assert child.poll() is None, "signalled a standby no `ps` listed"
+
+    def case_a_ps_that_cannot_start_is_logged_and_not_run_again(
+            self, tmp_path, monkeypatch, capsys):
+        import subprocess
+
+        from cswap_pin import proxy as pin_proxy
+
+        runs = []
+
+        def refused(argv, **kwargs):
+            runs.append(argv)
+            raise OSError("fork refused")
+
+        monkeypatch.setattr(subprocess, "run", refused)
+        capsys.readouterr()
+        retired = pin_proxy._retire_stale_standbys(tmp_path)
+        lines = [line for line in capsys.readouterr().err.splitlines()
+                 if "no stray standby was looked for" in line]
+
+        assert retired == 0
+        assert len(lines) == 1, f"the failure was not said once: {lines}"
+        assert "fork refused" in lines[0]
+        assert len(runs) == 1, "a `ps` that cannot start was run again"
+
     def case_orphaned_standby_with_a_recorded_pin_hands_the_live_fd_to_a_fresh_holder(
             self, tmp_path, monkeypatch):
         """T1168 (I): `_standby_revive` -- what an orphaned, silent standby
