@@ -22803,6 +22803,22 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert got.startswith(b"HTTP/1.1 401"), got[:40]
         assert len(calls) == 1, calls
 
+    def case_a_429_with_no_status_is_a_wall_only_when_a_window_reads_full(
+            self, monkeypatch):
+        calls = self._wire(monkeypatch, switched=True, live_token=self.LIVE,
+                           usage=self.HEADROOM)
+        monkeypatch.setattr(type(self), "UNIFIED_STATUS",
+                            b"content-type: application/json")
+        utilization = b"anthropic-ratelimit-unified-5h-utilization: %s\r\n"
+        got = self._relay(auth=f"Bearer {self.LIVE}", session="one",
+                          extra_headers=utilization % b"0.99")
+        assert got.startswith(b"HTTP/1.1 429"), got[:40]
+        assert self.RESET_HEADER in got and not calls, (got, calls)
+        got = self._relay(auth=f"Bearer {self.LIVE}", session="one",
+                          extra_headers=utilization % b"1.0")
+        assert got.startswith(b"HTTP/1.1 401"), got[:40]
+        assert len(calls) == 1, calls
+
     def case_a_429_that_is_no_quota_wall_says_so_in_the_log(
             self, monkeypatch):
         from cswap_pin import proxy as pp
@@ -28335,6 +28351,21 @@ class TestSessionAffinityOnMessages:
         assert pp._affinity["S"][0] == "tok-A", pp._affinity["S"]
         assert [a[0] for a in seen.walled] == [b""], seen.walled
         assert not seen.switched, seen.switched
+
+    def case_a_429_with_a_full_window_and_no_status_is_taken_back(
+            self, monkeypatch, certdir):
+        from cswap_pin import proxy as pp
+        self._wire(monkeypatch, certdir)
+        self._seed("S", "tok-A")
+        statuses, auths = self._send(
+            certdir, [("tok-B", "S")], reject_bearer="tok-A",
+            reject_status=429, reject_headers=(
+                b"anthropic-ratelimit-unified-5h-utilization: 1.0\r\n"
+                b"anthropic-ratelimit-unified-reset: %d\r\n"
+                % (time.time() + 3600)))
+        assert statuses == [200], statuses
+        assert auths == ["Bearer tok-A", "Bearer tok-B"], auths
+        assert pp._affinity_rest, pp._affinity_rest
 
     def case_the_429s_reset_decides_how_long_the_account_is_off(
             self, monkeypatch, certdir):

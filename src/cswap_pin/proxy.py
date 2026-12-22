@@ -29268,13 +29268,14 @@ def _reads_full(heads: dict[bytes, bytes]) -> bool:
 
 
 def _quota_wall(lines: list[bytes]) -> bool:
-    """Whether a 429 head is a quota wall: unified status `rejected` with a
-    reset. A reset alone is no quota verdict: a long-context-credits refusal
-    carries one (the month's end) and no status, and every account answers it
-    the same way."""
+    """Whether a 429 head is a quota wall: a unified reset, and either unified
+    status `rejected` or a window utilization of 1.0 or more. A reset alone is
+    no quota verdict: a long-context-credits refusal carries one (the month's
+    end) with neither, and every account answers it the same way."""
     heads = _heads(lines)
-    return (heads.get(b"anthropic-ratelimit-unified-status") == b"rejected"
-            and bool(heads.get(b"anthropic-ratelimit-unified-reset")))
+    return (bool(heads.get(b"anthropic-ratelimit-unified-reset"))
+            and (heads.get(b"anthropic-ratelimit-unified-status") == b"rejected"
+                 or _reads_full(heads)))
 
 
 _LATCH_GUARD_HEADERS = (
@@ -29439,9 +29440,10 @@ def _relay_response(
     active credential, and an unstamped one still gets its identity written.
 
     ``affinity`` is the (slot, email) a session-affinity request was sent as
-    (`_affinity_pick`): a 401/403/429 from that account is returned as
-    `_AuthRejected` before a byte reaches the client, and an answer's usage
-    headers are recorded to that slot rather than the live one.
+    (`_affinity_pick`): a 401/403, or a quota-wall 429 (`_quota_wall`), from
+    that account is returned as `_AuthRejected` before a byte reaches the
+    client, and an answer's usage headers are recorded to that slot rather
+    than the live one.
 
     ``follow`` marks a request re-billed to the active account
     (`_follow_token`): its 401/403 is returned as `_AuthRejected` too, for the
@@ -29525,7 +29527,8 @@ def _relay_response(
     # still be taken back. 401/403/404 are the three the client treats as
     # permanent; anything else is the origin's own answer and belongs to it.
     # A KEPT session's 404 is not a refusal of the account (see
-    # `_affinity_relay_404`): it is relayed, and its 429 is taken back instead.
+    # `_affinity_relay_404`): it is relayed, and its quota-wall 429 is taken
+    # back instead.
     # THE SETTINGS FETCH'S 404 IS RELAYED TOO: on the pin's token it is that
     # account's "no settings" (CC then writes `{}`), and taken back it would
     # be answered by the live login's org.
