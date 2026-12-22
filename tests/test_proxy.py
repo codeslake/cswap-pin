@@ -13975,7 +13975,7 @@ class TestDaemonPortStability:
 
     @staticmethod
     def _probe_no_refusal_window(addr, other_pid_seen, deadline_s=5,
-                                 connect_timeout_s=3):
+                                 connect_timeout_s=10):
         """Poll `addr` until `other_pid_seen()` is truthy or `deadline_s`
         elapses, with NO SLEEP between tries — a structural window here is
         narrow, and a probe that pauses is looking away for most of what
@@ -13987,8 +13987,9 @@ class TestDaemonPortStability:
         T1274 did not change the respawn timing before or after. Bare
         `except ConnectionRefusedError` let that escape uncaught and
         failed the case with the wrong exception instead of a clean
-        assertion. `connect_timeout_s` is also raised past the daemon
-        case's old 2s so a slow runner is less likely to hit it at all.
+        assertion. `connect_timeout_s` is the spawn wait: these tries fill
+        the holder's backlog, so one then waits for the successor to boot
+        and accept.
         """
         refused = 0
         deadline = time.monotonic() + deadline_s
