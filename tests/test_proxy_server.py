@@ -26535,6 +26535,199 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
             r"  ua=claude-code/2.1.290", other), other
 
 
+class _RescueHost:
+    """A fake cswap, and the API in front of it: accounts with a bearer, full
+    or refused, and a live one that moves. ``flavour`` is what the host
+    offers the pin: ``switch`` is today's `switch()`."""
+
+    def __init__(self, monkeypatch, flavour, slots=3):
+        from cswap_pin import proxy as pp
+
+        self.live = "1"
+        self.nums = [str(n) for n in range(1, slots + 1)]
+        self.full = {}  # slot -> the reset its wall names: the API's truth
+        self.refusing = set()  # the API answers these a grant 403
+        self.barred = set()  # what cswap knows it was refused on
+        self.moves = []
+        self.slow = 0.0  # seconds cswap takes to decide
+        host = self
+
+        class _Switcher:
+            def current_account_number(self):
+                return host.live
+
+            def _read_credentials(self):
+                return json.dumps({"claudeAiOauth": {
+                    "accessToken": host.token(host.live)}})
+
+            def resolve_account(self, num):
+                return (num, f"acct-{num}@example.com", "org")
+
+            def is_account_disabled(self, num):
+                return False
+
+            def usage_entries_by_account(self, fetch=None):
+                return {n: host.entry(n) for n in host.nums}
+
+            def switch(self, strategy=None, json_output=False, models=None,
+                       current_at_limit=False, current_refused=False,
+                       exclude=(), wall_until=None):
+                time.sleep(host.slow)
+                if current_refused:
+                    host.barred |= set(exclude)
+                    if host.live not in exclude:  # a straggler's mark
+                        return {"switched": False, "reason": "not-the-live-one"}
+                moved = host.move(exclude)
+                return {"switched": moved, "validated": True,
+                        "needsLogin": False,
+                        "reason": None if moved else "candidates-exhausted"}
+
+        poll_policy = types.SimpleNamespace(
+            parse_reset_ts=lambda r: r,
+            limiting_reset_ts=lambda u, models=(): max(
+                (r for _, pct, r in pp.oauth.relevant_windows(u, models)
+                 if pct >= 100.0), default=None))
+        modules = {
+            "switcher": types.SimpleNamespace(
+                ClaudeAccountSwitcher=_Switcher),
+            "poll_policy": poll_policy,
+        }
+        monkeypatch.setattr(
+            pp, "require",
+            lambda name: modules.get(name, types.SimpleNamespace()))
+        for memo in (pp._walled_switch_seen, pp._walled_slots,
+                     pp._refused_slots, pp._walled_switch_seen_by_session,
+                     pp._walled_headroom_seen, pp._walled_slot_occupant,
+                     pp._usage_header_seen, pp._usage_header_spawn_seen):
+            memo.clear()
+        monkeypatch.setattr(pp, "_fleet_exhausted", pp._FLEET_OPEN)
+
+    @staticmethod
+    def token(num):
+        return f"token-{num}"
+
+    def fill(self, num, seconds):
+        self.full[num] = int(time.time()) + seconds
+
+    def entry(self, num):
+        reset = self.full.get(num)
+        usage = {"five_hour": {"pct": 100.0 if reset else 10.0,
+                               "resets_at": reset},
+                 "seven_day": {"pct": 20.0, "resets_at": None}}
+        return types.SimpleNamespace(
+            decision_value=lambda models=(): usage, last_good=usage,
+            walled=False)
+
+    def move(self, exclude=()):
+        """To the first account neither full nor refused, if there is one."""
+        for num in self.nums:
+            if (num != self.live and num not in self.full
+                    and num not in self.barred and num not in exclude):
+                self.moves.append((self.live, num))
+                self.live = num
+                return True
+        return False
+
+    def send(self, num, session="s1"):
+        """A `/v1/messages` on slot ``num``'s bearer, answered as the API
+        answers that account and relayed by the pin."""
+        relay = TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount._relay
+        sent = dict(auth="Bearer " + self.token(num), session=session)
+        if num in self.refusing:
+            return relay(status=b"403 Forbidden", reset=False,
+                         body=TestAnAccessGrant403OnMessagesBecomesA401
+                         .GRANT_BODY, **sent)
+        if num in self.full:
+            return relay(reset=b"anthropic-ratelimit-unified-reset: %d"
+                         % self.full[num], **sent)
+        return relay(status=b"200 OK", reset=False, **sent)
+
+
+class TestALimitOrRefusalRescuesTheSession:
+    """The rescue a session gets at a full or refusing account, end to end
+    through `_relay_response`: what the client is sent and which account is
+    live. Each row runs on every flavour of host (`_RescueHost`).
+    """
+
+    FLAVOURS = ("switch",)
+
+    def test_all(self, request, tmp_path_factory):
+        run_cases(self, request, tmp_path_factory)
+
+    def case_a_full_account_is_left_with_one_401_and_the_retry_goes_through(
+            self, monkeypatch):
+        for flavour in self.FLAVOURS:
+            host = _RescueHost(monkeypatch, flavour)
+            host.fill("1", 600)
+            got = host.send("1")
+            assert got.startswith(b"HTTP/1.1 401"), (flavour, got[:60])
+            assert host.live == "2", flavour
+            retry = host.send(host.live)
+            assert retry.startswith(b"HTTP/1.1 200"), (flavour, retry[:60])
+            assert host.moves == [("1", "2")], flavour
+
+    def case_a_full_fleet_relays_the_429_with_its_earliest_reset(
+            self, monkeypatch):
+        for flavour in self.FLAVOURS:
+            host = _RescueHost(monkeypatch, flavour)
+            for num, seconds in (("1", 900), ("2", 600), ("3", 1200)):
+                host.fill(num, seconds)
+            got = host.send("1")
+            assert got.startswith(b"HTTP/1.1 429"), (flavour, got[:60])
+            assert b"anthropic-ratelimit-unified-status: rejected\r\n" in got, (
+                flavour, got)
+            assert (b"anthropic-ratelimit-unified-reset: %d\r\n"
+                    % host.full["2"]) in got, (flavour, got)
+            assert (host.live, host.moves) == ("1", []), flavour
+
+    def case_a_stale_bearer_with_a_healthy_live_account_gets_a_401(
+            self, monkeypatch):
+        for flavour in self.FLAVOURS:
+            host = _RescueHost(monkeypatch, flavour)
+            host.fill("1", 600)
+            host.live = "2"
+            got = host.send("1")
+            assert got.startswith(b"HTTP/1.1 401"), (flavour, got[:60])
+            assert (host.live, host.moves) == ("2", []), flavour
+
+    def case_a_refusing_account_is_left_once_and_not_chosen_again(
+            self, monkeypatch):
+        for flavour in self.FLAVOURS:
+            host = _RescueHost(monkeypatch, flavour, slots=2)
+            host.refusing.add("1")
+            got = host.send("1")
+            assert got.startswith(b"HTTP/1.1 401"), (flavour, got[:60])
+            assert host.live == "2", flavour
+            # both refuse now: account 1 rests, so the 403 goes out as it came
+            host.refusing.add("2")
+            got = host.send("2")
+            assert got.startswith(b"HTTP/1.1 403"), (flavour, got[:60])
+            assert b"x-should-retry: true" in got, (flavour, got)
+            assert got.endswith(TestAnAccessGrant403OnMessagesBecomesA401
+                                .GRANT_BODY), (flavour, got[-80:])
+            assert (host.live, host.moves) == ("2", [("1", "2")]), flavour
+
+    def case_several_sessions_on_one_full_account_move_it_once(
+            self, monkeypatch):
+        for flavour in self.FLAVOURS:
+            host = _RescueHost(monkeypatch, flavour)
+            host.fill("1", 600)
+            host.slow = 0.2
+            got = {}
+            threads = [
+                threading.Thread(target=lambda i=i: got.__setitem__(
+                    i, host.send("1", session=f"s{i}")))
+                for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=20)
+            assert sorted(got) == [0, 1, 2, 3], (flavour, sorted(got))
+            assert all(r.startswith(b"HTTP/1.1 401") for r in got.values()), (
+                flavour, [r[:20] for r in got.values()])
+            assert host.moves == [("1", "2")], flavour
+
+
 class TestTheEvidenceSurvivesAHandover:
     """THE DEFECT THE IN-MEMORY MAP HAD, and it is not a tuning problem.
 
