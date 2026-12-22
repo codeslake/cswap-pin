@@ -27144,26 +27144,61 @@ class TestASessionThatWaitedOutAReport:
         sent = self._sent_reset(host.send("1"))
         assert before + 290 < sent <= time.time() + 300, sent - before
 
-    def case_an_unknown_live_slot_keeps_no_earlier_answers_time(
+    @staticmethod
+    def _unknown_slot():
+        """No live slot; then one that changes hands between the two reads."""
+        yield "_live_account_slot", lambda: None
+        yield ("_slot_occupant",
+               lambda *a, who=itertools.count(): (next(who),))
+
+    def case_an_unknown_live_slot_bounds_an_earlier_answers_time(
             self, monkeypatch):
         from cswap_pin import proxy as pp
-        # no live slot; then one that changes hands between the two reads
-        for name, fake in (
-                ("_live_account_slot", lambda: None),
-                ("_slot_occupant",
-                 lambda *a, who=itertools.count(): (next(who),))):
+        for name, fake in self._unknown_slot():
             host = _RescueHost(monkeypatch, "report")
             host.fill("1", 2000)
             host.fill("2", 2000)
             monkeypatch.setattr(
-                pp, "_fleet_exhausted", (time.time() + 1800, "five_hour"))
+                pp, "_fleet_exhausted", (time.time() + 1800, "seven_day"))
             with monkeypatch.context() as patch:
                 patch.setattr(pp, name, fake)
                 before = time.time()
-                sent = self._sent_reset(host.send("1"))
+                got = host.send("1")
+            sent = self._sent_reset(got)
             assert before + 290 < sent <= time.time() + 300, (
                 name, sent - before)
+            assert b"representative-claim: seven_day\r\n" in got, (name, got)
             assert not host.reports, (name, host.reports)
+
+    def case_an_unknown_live_slot_does_not_lengthen_an_earlier_time(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        for name, fake in self._unknown_slot():
+            host = _RescueHost(monkeypatch, "report")
+            host.fill("1", 2000)
+            host.fill("2", 2000)
+            until = int(time.time()) + 30
+            monkeypatch.setattr(pp, "_fleet_exhausted", (until, "seven_day"))
+            with monkeypatch.context() as patch:
+                patch.setattr(pp, name, fake)
+                got = host.send("1")
+            assert self._sent_reset(got) == until, (name, got)
+
+    def case_an_unreadable_roster_does_not_erase_an_earlier_time(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        host = _RescueHost(monkeypatch, "report")
+        monkeypatch.setattr(
+            pp, "_fleet_exhausted", (time.time() + 1800, "seven_day"))
+
+        def _unreadable(*a):
+            raise OSError("no roster")
+
+        monkeypatch.setattr(pp, "_slot_occupant", lambda *a: None)
+        monkeypatch.setattr(host, "entry", _unreadable)
+        before = time.time()
+        sent = self._sent_reset(host.send("1", reset=b"9999999999"))
+        assert before + 290 < sent <= time.time() + 300, sent - before
 
     def case_an_earlier_answers_time_still_ahead_is_kept(self, monkeypatch):
         host = _RescueHost(monkeypatch, "report", auto=False)

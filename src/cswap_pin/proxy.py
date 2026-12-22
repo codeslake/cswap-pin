@@ -28360,7 +28360,8 @@ def _report_entry():
 
 def _marked_walled(num: str) -> "bool | None":
     """Whether cswap's own store holds slot ``num`` at its limit. Store rows
-    only; None when unreadable."""
+    only. A missing or corrupt usage file reads as not marked (False); None on
+    a roster or host failure."""
     try:
         sw = require("switcher").ClaudeAccountSwitcher()
         entry = sw.usage_entries_by_account(fetch=set())[num]
@@ -28604,8 +28605,8 @@ def _switch_off_walled_account(
     `switch()`, and relays the answer; "switched" below then reads "cswap
     moved". The pin does not read headroom there, a later refusal is reported
     again, a re-decide needs no `exclude`, and cswap's mark alone says whether
-    the live account is known full (`_walled_slots` only when the store cannot
-    be read). A host without the entry is switched by the pin, as the rest of
+    the live account is known full (`_walled_slots` only on a roster or host
+    failure). A host without the entry is switched by the pin, as the rest of
     this says.
 
     ``kind="grant"`` is the same guard for an access-grant 403 on a healthy
@@ -28949,8 +28950,9 @@ def _switch_off_walled_account(
             # still run across a pin-recorded clear -- at most 2 per key per
             # `_WALLED_SWITCH_RAISE_TTL`.
             # On a `report_reply` host cswap's mark decides: the pin's record
-            # outlives a mark cswap lifted, so it answers only for a store
-            # that cannot be read.
+            # outlives a mark cswap lifted, so it answers only on a roster or
+            # host failure. A missing or corrupt usage file reads as not
+            # marked.
             walled = False
             if not grant:
                 mark = None if report is None else _marked_walled(slot)
@@ -29091,9 +29093,14 @@ def _switch_off_walled_account(
                     return False
             if moved and not grant:
                 _fleet_exhausted = _FLEET_OPEN
-            # With the live slot unknown, an earlier answer's time may hold a
-            # session asleep while an account serves: it is not kept.
-            elif not grant and (until is not None or unknown
+            # With the live slot unknown, an earlier answer's time still ahead
+            # is only bounded: longer, it may hold a session asleep while an
+            # account serves.
+            elif not grant and unknown and _fleet_exhausted[0] > time.time():
+                earlier, claim = _fleet_exhausted
+                _fleet_exhausted = (
+                    min(earlier, time.time() + _EXHAUSTED_RESET_CAP_S), claim)
+            elif not grant and (until is not None
                                 or _fleet_exhausted[0] <= time.time()):
                 earliest, _, claim = _fleet_earliest_provable_reset()
                 if until is None and earliest is not None:
