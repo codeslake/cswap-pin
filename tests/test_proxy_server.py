@@ -27715,13 +27715,16 @@ class TestSessionAffinityOnMessages:
         try:
             if trace is not None:
                 proxy._trace_tick()  # the only thing that opens the handle
-            statuses = [_request_through_proxy(
-                proxy.port, certdir / "ca.pem", path,
-                body=body or cls.BODY,
-                **(c if isinstance(c, dict) else dict(
-                    bearer=c[0], extra_headers=(
-                        {"x-claude-code-session-id": c[1]} if c[1] else None)))
-            ) for c in calls]
+            statuses = []
+            for c in calls:
+                statuses.append(_request_through_proxy(
+                    proxy.port, certdir / "ca.pem", path,
+                    body=body or cls.BODY,
+                    **(c if isinstance(c, dict) else dict(
+                        bearer=c[0], extra_headers=(
+                            {"x-claude-code-session-id": c[1]}
+                            if c[1] else None)))))
+                cls._await_settled()  # as `_turns` does
         finally:
             proxy.stop()
             upstream.stop()
