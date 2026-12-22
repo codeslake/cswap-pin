@@ -26829,12 +26829,12 @@ class TestALimitOrRefusalRescuesTheSession:
             assert got.startswith(b"HTTP/1.1 401"), got[:60]
             assert not host.reports, host.reports
 
-    def case_the_pins_own_wall_counts_only_without_cswaps_store(
+    def case_the_pins_own_wall_counts_only_on_a_roster_or_host_failure(
             self, monkeypatch):
         from cswap_pin import proxy as pp
 
         def _unreadable(num):
-            raise OSError("no usage store")
+            raise OSError("roster or host failure")
 
         for readable, status in ((True, b"401"), (False, b"429")):
             for host in self._report_host(monkeypatch):
