@@ -22803,6 +22803,27 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert got.startswith(b"HTTP/1.1 401"), got[:40]
         assert len(calls) == 1, calls
 
+    def case_a_429_that_is_no_quota_wall_says_so_in_the_log(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        self._wire(monkeypatch, switched=True)
+        monkeypatch.setattr(type(self), "UNIFIED_STATUS",
+                            b"content-type: application/json")
+        lines = []
+        monkeypatch.setattr(pp, "_log_lifecycle", lines.append)
+        for heads, said in (
+                (b"", "unified status -, claim -"),
+                (b"anthropic-ratelimit-unified-status: allowed_warning\r\n"
+                 b"anthropic-ratelimit-unified-representative-claim: "
+                 b"five_hour\r\n",
+                 "unified status allowed_warning, claim five_hour")):
+            del lines[:]
+            self._relay(extra_headers=heads)
+            # the fleet's log reader tells a non-wall from a wall by both
+            (line,) = [l for l in lines if "429 on /v1/messages" in l]
+            assert "not an account-level wall" in line, line
+            assert "relaying the 429" in line and said in line, line
+
     def case_one_sessions_second_wall_right_after_a_switch_does_not_switch_again(
             self, monkeypatch):
         from cswap_pin import proxy as pp
@@ -22813,13 +22834,19 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         lines = []
         monkeypatch.setattr(pp, "_log_lifecycle", lines.append)
 
-        def wall(reset, session):
+        def wall(reset, session, extra=b""):
             return self._relay(reset=reset, session=session,
+                               extra_headers=extra,
                                auth=f"Bearer {live['token']}")
 
+        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", lambda fn: None)
         assert wall(self.RESET_HEADER, "one").startswith(b"HTTP/1.1 401")
         live.update(num="2", token="second-token")
-        got = wall(self.RESET_HEADER_2, "one")
+        # no window at 1.0, and a malformed value is no evidence either
+        got = wall(self.RESET_HEADER_2, "one", b"".join(
+            b"anthropic-ratelimit-unified-%s-utilization: %s\r\n" % pair
+            for pair in ((b"5h", b"0.99"), (b"7d", b"full"),
+                         (b"7d_oi", b"inf"), (b"overage", b"nan"))))
         assert got.startswith(b"HTTP/1.1 429"), got[:40]
         assert b"anthropic-ratelimit" not in got and b"retry" not in got, got
         assert len(calls) == 1, calls
@@ -22835,6 +22862,28 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert wall(b"anthropic-ratelimit-unified-reset: 7777777777",
                     "one").startswith(b"HTTP/1.1 401")
         assert len(calls) == 3, calls
+
+    def case_a_second_wall_whose_account_reads_full_switches_again(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        live = {"num": "1", "token": self.LIVE}
+        for window, utilization in ((b"7d", b"1.0"), (b"overage", b"1.02")):
+            calls = self._wire(
+                monkeypatch, switched=True, usage=self.HEADROOM,
+                live_num=lambda: live["num"],
+                live_token=lambda: live["token"])
+            monkeypatch.setattr(
+                pp, "_spawn_usage_header_recorder", lambda fn: None)
+            full = (b"anthropic-ratelimit-unified-%s-utilization: %s\r\n"
+                    % (window, utilization))
+            for num, reset in (("1", self.RESET_HEADER),
+                               ("2", self.RESET_HEADER_2)):
+                live.update(num=num, token="token-" + num)
+                got = self._relay(
+                    reset=reset, session="one", extra_headers=full,
+                    auth="Bearer token-" + num)
+                assert got.startswith(b"HTTP/1.1 401"), (window, num, got[:40])
+            assert len(calls) == 2, (window, calls)
 
     def case_a_second_wall_with_no_session_id_switches_as_before(
             self, monkeypatch):
@@ -28304,6 +28353,13 @@ class TestSessionAffinityOnMessages:
                                  reject_bearer="tok-A", reject_status=429)
         assert statuses == [429] and not pp._affinity_rest, (
             statuses, pp._affinity_rest)
+        # a refusal that names no reset rests the account briefly
+        self._wire(monkeypatch, certdir)
+        self._seed("S", "tok-A")
+        self._send(certdir, [("tok-B", "S")], reject_bearer="tok-A",
+                   reject_status=403)
+        off = pp._affinity_rest[ident] - time.monotonic()
+        assert 30 < off < 90, off
 
     def case_other_credentials_and_sessionless_requests_are_untouched(
             self, monkeypatch, certdir):
@@ -32656,7 +32712,8 @@ class TestInferenceFollows:
         ctx = self._arm(monkeypatch, certdir)
         queued, switched = [], []
 
-        def switch(reset, retry_after, auth="", session="", kind="wall"):
+        def switch(reset, retry_after, auth="", session="", kind="wall",
+                   **_):
             switched.append((auth, kind))
             ctx.cell[0] = "NEXT"
             return True
@@ -32701,7 +32758,8 @@ class TestInferenceFollows:
 
         ctx = self._arm(monkeypatch, certdir, token="WALLED")
 
-        def switch(reset, retry_after, auth="", session="", kind="wall"):
+        def switch(reset, retry_after, auth="", session="", kind="wall",
+                   **_):
             ctx.cell[0] = "NEXT"
             return True
 
