@@ -30125,9 +30125,9 @@ class TestSessionAffinityOnMessages:
 
     @staticmethod
     def _await_settled():
-        """The relay settles a reply just after the client has it: wait for
-        every request that awaits one (a held body's rebuild, a full body's
-        entry)."""
+        """A reply with no `message_stop` (a plain body, a cut stream) is
+        settled just after the client has it: wait for every request that
+        awaits one (a held body's rebuild, a full body's entry)."""
         from cswap_pin import proxy as pp
         end = time.monotonic() + 5
         while any(
@@ -30140,12 +30140,13 @@ class TestSessionAffinityOnMessages:
 
     @classmethod
     def _turns(cls, certdir, bodies, replies, session="S", got=None,
-               between=None, paths=None, **headers):
+               between=None, paths=None, await_settle=True, **headers):
         """Each of ``bodies`` through a real MITM on `tok-A` as one held
         client session, answered by ``replies`` in order. Returns the
         statuses and the (stopped) upstream, whose heads and bodies it kept;
         ``got`` (a list) gets each reply body the client read, ``between``
-        (a callable) runs after each request but the last."""
+        (a callable) runs after each request but the last, ``await_settle``
+        False sends the next request as soon as the client has its reply."""
         from cswap_pin.proxy import PinProxy
         up = _FakeUpstream(certdir, replies=replies)
         proxy = PinProxy(certdir=certdir, pin_token_provider=lambda: "PIN-TOKEN",
@@ -30160,12 +30161,237 @@ class TestSessionAffinityOnMessages:
                     proxy.port, certdir / "ca.pem",
                     paths[n] if paths else "/v1/messages?beta=true",
                     body=b, body_out=got, **cls._held_call(session, **headers)))
-                # EVERY TURN, or the next one overtakes this reply's settle.
-                cls._await_settled()
+                # EVERY TURN, or the next one overtakes the settle of a reply
+                # with no `message_stop`.
+                if await_settle:
+                    cls._await_settled()
         finally:
             proxy.stop()
             up.stop()
         return statuses, up
+
+    def case_a_continue_sent_on_message_stop_chains(self, monkeypatch, certdir):
+        """The client sends its next continue on another connection as soon as
+        it has read `message_stop`: the reply is settled by then, however long
+        the settle takes, or the continue finds no reply to name and the
+        session's pings stop."""
+        from cswap_pin import proxy as pp
+        bodies, replies, _ = self._talk()
+        self._wire(monkeypatch, certdir)
+        settle = pp._rebuild_settle
+
+        def slow(*args):
+            time.sleep(0.5)
+            settle(*args)
+
+        monkeypatch.setattr(pp, "_rebuild_settle", slow)
+        statuses, _ = self._turns(
+            certdir, bodies[:2], replies[:2], await_settle=False)
+        self._await_settled()
+        assert statuses == [200, 200], statuses
+        assert pp._rebuild_counts["dropped"] == {}, pp._rebuild_counts
+        rb = pp._affinity_last["S"][10]
+        assert rb.ready() and rb.reply and rb.reply[0] == "msg_2", rb.reply
+
+    def case_a_failed_continue_retried_on_its_head_chains(
+            self, monkeypatch, certdir):
+        """A failed continue is settled before its head goes out: the retry,
+        sent at once, names the reply the rebuild still holds, however long
+        the settle takes."""
+        from cswap_pin import proxy as pp
+        bodies, replies, _ = self._talk()
+        self._wire(monkeypatch, certdir)
+        settle = pp._rebuild_settle
+
+        def slow(rb, entry, body, code, message):
+            if code == 529:
+                time.sleep(0.5)
+            settle(rb, entry, body, code, message)
+
+        monkeypatch.setattr(pp, "_rebuild_settle", slow)
+        statuses, _ = self._turns(
+            certdir, [bodies[0], bodies[1], bodies[1]],
+            [replies[0], self._reply({}, status=b"529 Overloaded"),
+             replies[1]], await_settle=False)
+        self._await_settled()
+        assert statuses == [200, 529, 200], statuses
+        assert pp._rebuild_counts["dropped"] == {}, pp._rebuild_counts
+
+    def case_only_a_write_that_can_settle_a_reply_waits_for_the_tee(
+            self, monkeypatch):
+        """On every framing: at the write that completes `message_stop` or an
+        `error` event the reply is settled already, a write that cannot settle
+        it reaches the client before the tee is fed (a head that holds no such
+        word, nor both sides of one that chunk framing cut, before the tee is
+        even started), and the relay never waits on the upstream while it holds
+        bytes the client has not had (a partial chunk streams). A non-2xx is
+        settled before its head, which goes out once."""
+        from cswap_pin import proxy as pp
+        monkeypatch.setattr(pp, "_log_lifecycle", lambda line: None)
+        settled = []
+        monkeypatch.setattr(pp, "_full_settle",
+                            lambda entry, session, code: settled.append(code))
+        ok = b"HTTP/1.1 200 OK\r\n"
+        chunked = ok + b"Transfer-Encoding: chunked\r\n\r\n"
+        eof = ok + b"Content-Type: text/event-stream\r\n\r\n"
+        markers = (b"message_stop", b"error")
+
+        def event(kind, **more):
+            return b"data: %s\n\n" % json.dumps({"type": kind, **more}).encode()
+
+        def chunk(piece):
+            return b"%x\r\n%s\r\n" % (len(piece), piece)
+
+        start = event("message_start", message={"id": "msg_1"})
+        table = []
+        for marker, code in zip(markers, (200, 529)):
+            final = event(marker.decode())
+            cut = final.index(marker) + 3
+            for how, tail in (("whole", [final]),
+                              ("split", [final[:cut], final[cut:]]),
+                              ("late newline", [final[:-1], final[-1:]])):
+                events = [start, *tail]
+                stream = b"".join(events)
+                length = ok + b"Content-Length: %d\r\n\r\n" % len(stream)
+                chunks = [*map(chunk, events), b"0\r\n\r\n"]
+                for framing, pieces in (
+                        ("length", [length, *events]),
+                        ("length, head and body",
+                         [length + events[0], *events[1:]]),
+                        ("length, one read", [length + stream]),
+                        ("eof", [eof, *events, b""]),
+                        ("eof, head and body",
+                         [eof + events[0], *events[1:], b""]),
+                        ("chunked", [chunked, *chunks]),
+                        ("chunked, head and body",
+                         [chunked + chunks[0], *chunks[1:]]),
+                        ("chunked, one read", [chunked + b"".join(chunks)]),
+                        ("chunked, one chunk in pieces",
+                         [chunked, b"%x\r\n" % len(stream) + events[0],
+                          *events[1:], b"\r\n0\r\n\r\n"]),
+                        ("chunked, late CRLF",
+                         [chunked, *(x for e in events for x in (
+                             b"%x\r\n%s" % (len(e), e), b"\r\n")),
+                          b"0\r\n\r\n"])):
+                    table.append((f"{marker.decode()} {how}, {framing}",
+                                  final, code, pieces))
+            # every place the head's read can cut the word across two chunks
+            for at in range(1, len(marker)):
+                cut = final.index(marker) + at
+                table.append((
+                    f"{marker.decode()} cut at {at}, chunked, one read", final,
+                    code, [chunked + b"".join(map(chunk, (
+                        start, final[:cut], final[cut:]))) + b"0\r\n\r\n"]))
+            at = final.index(marker) + 2
+            for how, cut_up in (
+                    ("chunk extension", chunk(final[:at]) + b"%x;a=b\r\n%s\r\n"
+                     % (len(final) - at, final[at:])),
+                    ("one-byte chunks", b"".join(
+                        chunk(final[i:i + 1]) for i in range(len(final)))),
+                    ("cut into three", b"".join(map(chunk, (
+                        final[:at], final[at:at + 2], final[at + 2:]))))):
+                table.append((
+                    f"{marker.decode()} {how}, chunked, one read", final, code,
+                    [chunked + chunk(start) + cut_up + b"0\r\n\r\n"]))
+        # one size in 16 ends in `e`, which is also how `error` starts
+        plain = event("message_start", message={"id": "msg_1"}, pad="")
+        plain = event("message_start", message={"id": "msg_1"},
+                      pad="x" * ((14 - len(plain)) % 16))
+        assert chunk(plain).partition(b"\r\n")[0].endswith(b"e")
+        final = event("message_stop")
+        table += [
+            ("chunked, plain head, size ends in e", final, 200,
+             [chunked + chunk(plain), chunk(final), b"0\r\n\r\n"]),
+            ("chunked, head and two chunks", final, 200,
+             [chunked + chunk(start) + chunk(event("ping")),
+              chunk(final), b"0\r\n\r\n"]),
+            ("chunked, cut mid-chunk", None, None,
+             [chunked, b"a\r\nhel", b""]),
+            ("chunked, bad size line", None, None, [chunked, b"zz\r\n"])]
+        busy = b"HTTP/1.1 529 Overloaded\r\n"
+        err = event("error")
+        for framing, header, rest in (
+                ("length", b"Content-Length: %d\r\n\r\n" % len(err), [err]),
+                ("eof", b"\r\n", [err, b""]),
+                ("chunked", b"Transfer-Encoding: chunked\r\n\r\n",
+                 [chunk(err), b"0\r\n\r\n"])):
+            table += [
+                (f"529, {framing}", None, 529, [busy + header, *rest]),
+                (f"529, {framing}, head and body", None, 529,
+                 [busy + header + rest[0], *rest[1:]])]
+
+        def body(wire):
+            return wire.partition(b"\r\n\r\n")[2]
+
+        def data(wire):
+            """The body bytes in ``wire``, decoded as far as it goes."""
+            rest = body(wire)
+            if b"chunked" not in wire:
+                return rest
+            out = b""
+            while b"\r\n" in rest:
+                line, _, rest = rest.partition(b"\r\n")
+                if line == b"zz":
+                    break
+                size = int(line.split(b";")[0], 16)
+                out, rest = out + rest[:size], rest[size + 2:]
+                if not size:
+                    break
+            return out
+
+        for how, final, code, pieces in table:
+            came, sent, fed = bytearray(), bytearray(), bytearray()
+            left = list(pieces)
+            settled.clear()
+            started = []
+
+            class Up:
+                def recv(self, n):
+                    if b"\r\n\r\n" in came:
+                        assert b"\r\n\r\n" in sent and body(sent) == body(came), (
+                            how, "bytes held over an upstream wait",
+                            bytes(sent), bytes(came))
+                    out = left.pop(0)
+                    came.extend(out)
+                    return out
+
+            class Client:
+                def sendall(self, wire):
+                    head, before = not sent, data(bytes(sent))
+                    sent.extend(wire)
+                    had = data(bytes(sent))
+                    if came.startswith(busy):
+                        assert settled == [529], (
+                            how, "sent before the reply was settled", settled)
+                        return
+                    if head and not any(m in had for m in markers):
+                        assert not started, (how, "the head waited for the tee")
+                    if final and final in had:
+                        assert settled == [code], (
+                            how, "sent before the reply was settled", settled)
+                    elif not any(m in had for m in markers):
+                        assert bytes(fed) == before, (
+                            how, "parsed before it was sent", bytes(fed),
+                            before)
+
+            tee = pp._ReplyTee([None] * 11, "S", b"body")
+            feed = tee.feed
+
+            def spy(piece, feed=feed):
+                fed.extend(piece)
+                feed(piece)
+
+            def spy_start(status, start=tee.start):
+                started.append(status)
+                start(status)
+
+            tee.feed, tee.start = spy, spy_start
+            pp._relay_response(Up(), Client(), 7, tee=tee, req_body=b"{}")
+            assert sent.count(b"HTTP/1.1 ") == 1, (how, "head", bytes(sent))
+            assert body(sent) == body(came), (how, "not verbatim")
+            assert bytes(fed) == data(bytes(came)), (how, bytes(fed))
+            assert settled == ([code] if code else []), (how, settled)
+            assert left == [], (how, left)
 
     def case_an_idle_held_session_is_pinged_with_a_create_rebuilt_from_its_replies(
             self, monkeypatch, certdir):
