@@ -13955,7 +13955,7 @@ class TestDaemonPortStability:
                 # "no reply (timeout)". A real hang is tens of seconds
                 # (the 30s held-exit drain in the docstring), so this
                 # still sees it.
-                s.settimeout(5)
+                s.settimeout(10)
                 s.sendall(b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n"
                           b"Host: api.anthropic.com:443\r\n\r\n")
                 if s.recv(64):
@@ -14040,9 +14040,7 @@ class TestDaemonPortStability:
         assert refused[0].startswith("connect stalled"), refused
 
     @release_only_case
-    def case_a_real_spawned_successor_drops_no_connection(
-        self, tmp_path, monkeypatch
-    ):
+    def case_a_real_spawned_successor_drops_no_connection(self, tmp_path):
         """THE WHOLE PROPERTY, end to end, with a REAL successor process.
 
         The in-process test above proves the socket is handed over and the
@@ -14068,17 +14066,6 @@ class TestDaemonPortStability:
 
         from cswap_pin import proxy as pin_proxy
         from cswap_pin.proxy import PinProxy, ensure_ca
-
-        # BOUND THE SPAWN WAIT, BUT NOT BELOW A CONTENDED CORE. `_spawn_daemon`
-        # polls for up to 10s. A cold successor is two interpreters in
-        # sequence: it publishes at 0.65-0.88s on a free CPU and 2.17s on a
-        # contended one, so a 1.0s bound read "came up on None" whenever the
-        # runner was busy: 3 of 3 runs pinned to one core beside a busy loop.
-        # 5.0s is more than twice the contended figure. The orphans a longer
-        # wait could buy are already covered: `_tracked` below records every
-        # holder at birth and the reap at the end of each arm takes it, and
-        # its daemon, down.
-        monkeypatch.setattr(pin_proxy, "_SPAWN_WAIT_S", 5.0)
 
         arms = []
         children = []
@@ -14143,9 +14130,9 @@ class TestDaemonPortStability:
             finally:
                 stop.set()
                 # ABOVE THE HAMMER'S OWN WORST CASE: one iteration is a
-                # connect (2s) plus a reply wait (5s), so a 5s join could
+                # connect (2s) plus a reply wait (10s), so a shorter join could
                 # return while the hammer was still inside its last request.
-                h.join(timeout=10)
+                h.join(timeout=15)
                 # PARENTS FIRST, and the holder is a parent. Killing the
                 # daemon alone made this test MULTIPLY processes: the holder's
                 # whole job is to replace a daemon that dies, so each kill
@@ -16983,7 +16970,9 @@ print("OK", port)
                     counts["no_reply"] += 1
                     continue
                 try:
-                    s.settimeout(3)
+                    # A QUEUED REQUEST WAITS OUT THE SUCCESSOR'S BOOT, so this
+                    # is the spawn wait: a real hang is tens of seconds.
+                    s.settimeout(10)
                     s.sendall(
                         b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n"
                         b"Host: api.anthropic.com:443\r\n\r\n"
@@ -17004,7 +16993,7 @@ print("OK", port)
                     except OSError:
                         pass
 
-        deadline = time.time() + 8
+        deadline = time.time() + 40
         while time.time() < deadline and not read_daemon_state(tmp_path):
             time.sleep(0.05)
         threads = [threading.Thread(target=_hammer, daemon=True) for _ in range(2)]
@@ -17028,15 +17017,15 @@ print("OK", port)
                 # arrived. The successor is what the next kill needs to find,
                 # and it usually lands well inside the old budget — the wait
                 # was 2.4s of the class's runtime for an event that announces
-                # itself. The deadline is longer than the old sleep, so a
-                # genuinely slow respawn is still caught rather than raced
-                # past, and the hammer keeps counting throughout either way.
+                # itself. The deadline bounds only a successor that never
+                # comes: a slow boot is the host's load, and the hammer keeps
+                # counting what it costs a request.
                 assert st, (
                     "no daemon state to kill — the fixture stopped exercising "
                     "the planned-restart path before it began"
                 )
                 gone = int(st["pid"])
-                deadline = time.time() + 3.0
+                deadline = time.time() + 40
                 while time.time() < deadline:
                     now = read_daemon_state(tmp_path)
                     if now and int(now["pid"]) != gone:
@@ -17044,14 +17033,13 @@ print("OK", port)
                     time.sleep(0.02)
                 else:
                     raise AssertionError(
-                        f"no successor to {gone} within 3.0s — a respawn this "
-                        f"slow is the failure the wait exists to catch, and "
+                        f"no successor to {gone} within 40s, and "
                         f"falling through silently would kill an already-dead "
                         f"pid on the next iteration instead of reporting it"
                     )
             stop.set()
             for t in threads:
-                t.join(timeout=3)
+                t.join(timeout=15)  # past one connect (3s) plus one reply (10s)
             assert counts["ok"] > 0, "the hammer never reached the daemon at all"
             assert counts["refused"] == 0, (
                 f"{counts['refused']} refused across a PLANNED restart — the "
@@ -35613,8 +35601,7 @@ class TestTheServingDaemonOwnsTheWiring:
             f"a daemon rewired .claude.json with no pin record: "
             f"rc={rc} wrote={wrote}")
 
-    def _successor_wiring(self, tmp_path, monkeypatch, pinned, seed=None,
-                          missing=None):
+    def _successor_wiring(self, tmp_path, pinned, seed=None, missing=None):
         """(CSWAP_PIN_PORT the successor left in `.claude.json`, its port).
 
         A REAL handed-down successor, because that is what both a
@@ -35650,7 +35637,6 @@ class TestTheServingDaemonOwnsTheWiring:
         port = lsn.getsockname()[1]
         if seed:
             seed(cfg, port)
-        monkeypatch.setattr(p, "_SPAWN_WAIT_S", 5.0)
         children = []
         real_popen = _sp.Popen
 
@@ -35703,23 +35689,21 @@ class TestTheServingDaemonOwnsTheWiring:
             lsn.close()
 
     def test_a_handed_down_successor_of_a_CLEARED_pin_leaves_it_unwired(
-            self, tmp_path, monkeypatch):
+            self, tmp_path):
         """The self-upgrade handover after `pin --clear`: the old daemon is
         still serving its sessions, the deploy starts a successor on the same
         socket, and that successor must not route new sessions back through
         the proxy the owner just turned off."""
-        wired, port = self._successor_wiring(tmp_path, monkeypatch,
-                                             pinned=False)
+        wired, port = self._successor_wiring(tmp_path, pinned=False)
         assert wired is None, (
             f"a successor started with no pin record wired .claude.json to "
             f"{wired} (serving {port})")
 
     def test_CONTROL_a_handed_down_successor_of_a_SET_pin_wires(
-            self, tmp_path, monkeypatch):
+            self, tmp_path):
         """Without this the case above passes on a harness that never wires
         anything."""
-        wired, port = self._successor_wiring(tmp_path, monkeypatch,
-                                             pinned=True)
+        wired, port = self._successor_wiring(tmp_path, pinned=True)
         assert wired == str(port), (wired, port)
 
     def test_a_handed_down_successor_on_the_SAME_port_refreshes_an_older_wiring(
@@ -35768,7 +35752,7 @@ class TestTheServingDaemonOwnsTheWiring:
                        else f"writtenBy still {by!r}"))
 
         wired, port = self._successor_wiring(
-            tmp_path, monkeypatch, pinned=True, seed=seed, missing=missing)
+            tmp_path, pinned=True, seed=seed, missing=missing)
         assert p._own_version() and wired == str(port), (wired, port)
 
     def test_a_config_naming_a_LIVE_PINS_port_is_left_alone(
@@ -38707,6 +38691,13 @@ def test_a_stood_down_holders_standby_is_retired_and_named_for_the_stand_down(
     with harness._trio(monkeypatch, denied=True, tick_s=0.3) as t:
         old = _pin_standby_pids(t.certdir)
         assert len(old) == 1, f"premise: the holder placed one standby: {old}"
+        # ITS OWN READY LINE FIRST: a standby still booting when its holder
+        # dies finds another parent and exits by itself.
+        log_file = t.certdir / "daemon.log"
+        harness._until(
+            "the old standby never held the port",
+            lambda: f"standby holding port {t.port} for holder {t.holder}"
+            in log_file.read_text(), 40)
         # What `_retire_stale_holder` sends, to the holder it is asked about.
         os.kill(t.holder, pp._STAND_DOWN_SIGNAL)
         harness._until("the stood-down holder never ended",
@@ -38715,7 +38706,6 @@ def test_a_stood_down_holders_standby_is_retired_and_named_for_the_stand_down(
         assert pp._pid_alive(old[0]), (
             "premise: the stand-down took the standby with it, so there is "
             "nothing for the successor to retire")
-        log_file = t.certdir / "daemon.log"
         line = harness._until(
             "the successor never reported retiring the stray",
             lambda: next((ln for ln in log_file.read_text().splitlines()

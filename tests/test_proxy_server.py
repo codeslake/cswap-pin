@@ -4646,7 +4646,7 @@ class TestChainRediscovery:
             "reading — one stalled connection stops them all"
         )
 
-    def case_connections_do_not_become_threads(self, tmp_path, monkeypatch):
+    def case_connections_do_not_become_threads(self, tmp_path):
         """CONNECTIONS MUST NOT BECOME THREADS.
 
         MEASURED OUTAGE, host-a: the cache hop died and the pin served 27,491
@@ -4686,10 +4686,6 @@ class TestChainRediscovery:
         from cswap_pin.proxy import ensure_ca
 
         ensure_ca(tmp_path, "api.anthropic.com")
-        # BOUND THE SPAWN WAIT. The default polls 10s for the child to
-        # publish, and a holder that appears after this case has reaped lives
-        # forever — measured, 2 orphans a run from exactly that window.
-        monkeypatch.setattr(pin_proxy, "_SPAWN_WAIT_S", 1.5)
         # TRACK THE CHILD AT BIRTH. Reaping by certdir afterwards races the
         # spawn — `_spawn_daemon` returns when the state file appears, but the
         # HOLDER it started keeps going, and one born a moment later was in no
@@ -4704,11 +4700,31 @@ class TestChainRediscovery:
             started.append(proc)
             return proc
 
+        def _reap():
+            # PARENTS FIRST. `_spawn_daemon` starts a HOLDER, whose job is
+            # to replace a daemon that dies, so killing `pid` alone gets it
+            # replaced, and this case leaked 38 processes in one suite run.
+            for proc in started:          # PARENTS FIRST: these are holders
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=10)
+                except Exception:  # noqa: BLE001 (gone, or too slow)
+                    try:
+                        proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+            from conftest import _reap_pin_processes
+
+            _reap_pin_processes(tmp_path)
+
+        port = None
         _sp.Popen = _tracked
         try:
             port = pin_proxy._spawn_daemon("1", "a@example.com", tmp_path)
         finally:
             _sp.Popen = _real_popen
+            if not port:
+                _reap()   # a holder that publishes late would live forever
         assert port, "the daemon did not come up"
         st = pin_proxy.read_daemon_state(tmp_path)
         pid = int(st["pid"])
@@ -4794,21 +4810,7 @@ class TestChainRediscovery:
                     s.close()
                 except OSError:
                     pass
-            # PARENTS FIRST. `_spawn_daemon` starts a HOLDER, whose job is
-            # to replace a daemon that dies — so killing `pid` alone gets it
-            # replaced, and this case leaked 38 processes in one suite run.
-            for proc in started:          # PARENTS FIRST: these are holders
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=10)
-                except Exception:  # noqa: BLE001 — gone, or too slow
-                    try:
-                        proc.kill()
-                    except Exception:  # noqa: BLE001
-                        pass
-            from conftest import _reap_pin_processes
-
-            _reap_pin_processes(tmp_path)
+            _reap()
             far.close()
 
     def case_health_reports_the_chain_the_relay_would_use(self, certdir):
@@ -30152,7 +30154,8 @@ class TestSessionAffinityOnMessages:
                     proxy.port, certdir / "ca.pem",
                     paths[n] if paths else "/v1/messages?beta=true",
                     body=b, body_out=got, **cls._held_call(session, **headers)))
-            cls._await_settled()
+                # EVERY TURN, or the next one overtakes this reply's settle.
+                cls._await_settled()
         finally:
             proxy.stop()
             up.stop()
