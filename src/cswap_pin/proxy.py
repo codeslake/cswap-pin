@@ -26340,8 +26340,8 @@ class PinProxy:
                 idle_s=idle_s, pings_since_request=pings, ttl_s=ttl_s,
                 # unknown (a held body's): ping 1 measures it, ping 2 needs it
                 prefix_est=prefix or (0 if pings else _KEEPALIVE_MIN_PREFIX),
-                # cswap asks `slot_kept` before idle, so the counter held every
-                # tick of a session that needs no ping: ask it last, here
+                # the keep-alive rule asks `slot_kept` before idle, so the counter
+                # held every tick of a session that needs no ping: ask it last, here
                 slot_kept=True)
             if ok and fresh and not kept:
                 ok, why = False, "its slot is not kept"

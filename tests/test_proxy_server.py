@@ -27748,8 +27748,8 @@ class TestBulkTunnelsHaveTheirOwnPump:
 class TestSessionAffinityOnMessages:
     """A warm session keeps the account it was on after cswap switches the
     live one: the pin sends its `/v1/messages` with the kept slot's STORED
-    token. Opt-in, off by default (`_wire` arms these cases the way cswap
-    does: `dynamic` plus `cache_aware`; the arming cases cover the rule). Anything the
+    token. Opt-in, off by default (`_wire` arms these cases by cswap's
+    settings: `dynamic` plus `cache_aware`; the arming cases cover the rule). Anything the
     pin cannot vouch for (cold, new, no headroom, expired, unknown slot)
     forwards the client's bearer exactly as it always did.
 
@@ -27880,7 +27880,7 @@ class TestSessionAffinityOnMessages:
         pp._rebuild_counts["dropped"].clear()
         pp._form_pings.clear()
         pp._affinity_carry.update(sent=0, landed=0)
-        # ARMED THE WAY CSWAP ARMS IT: dynamic + cache_aware. The CI host's
+        # ARMED BY CSWAP'S SETTINGS: dynamic + cache_aware. The CI host's
         # claude-swap has no `cache_aware` and turns `dynamic` into `best`, so
         # the loaded settings are faked; `seen.loaded` is what a case flips.
         # The real modules are patched, not replaced: other cases patch
