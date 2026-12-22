@@ -3604,7 +3604,9 @@ _AFFINITY_STALE_S = 120.0
 _AFFINITY_STALE_MAX_S = 3600.0
 _AFFINITY_STALE_MARGIN = 10.0
 _AFFINITY_STUCK_MAX = 3
-_AFFINITY_BACKOFF_S = 60.0  # a refusing account's rest when its 429 names no reset
+# a refusing account's rest when its refusal gives no future reset (a 401, a
+# 403, or a quota 429 whose reset is unparsable or past)
+_AFFINITY_BACKOFF_S = 60.0
 # A kept 401 may be a token cswap rotated since the snapshot (its refresh
 # revokes the old one): `_affinity_reread` forces one rebuild and waits this
 # long for it, never longer; past it the session is taken back as ever.
@@ -28039,10 +28041,12 @@ _REFUSAL_BAR_S = 900.0
 # Sharing the key made N stale sessions take N * 30s to all recover (one
 # converts, the other N-1 read its memo and relay raw 429s until it
 # expires); keying on the session too gives each its own one-401-per-TTL
-# instead. Pruned in `_switch_off_walled_account`'s bearer branch, every
-# time a session key is checked there — before the membership test, not
-# tied to a write — so no cap is needed: it self-limits to sessions that
-# hit a stale bearer within the last TTL.
+# instead. `(b"landed", None, session)` is the other entry: that session's
+# own wall just switched the account, so its next one inside the TTL does
+# not, unless it carries a utilization of 1.0 or more. Pruned
+# (`_prune_walled_sessions`) every time a session key is checked, before
+# the membership test and not tied to a write, so no cap is needed: it
+# self-limits to sessions that hit a wall within the last TTL.
 _walled_switch_seen_by_session: dict[tuple[bytes, str | None, str], float] = {}
 
 # ~ the cross-process lock timeouts this daemon and cswap itself use: long
@@ -28050,6 +28054,13 @@ _walled_switch_seen_by_session: dict[tuple[bytes, str | None, str], float] = {}
 # short enough that a genuinely transient failure (the config lock held by
 # an install or a TUI swap) gets a fresh attempt well inside the wall.
 _WALLED_SWITCH_RAISE_TTL = 30.0
+
+
+def _prune_walled_sessions(now: float) -> None:
+    """Drop the expired entries. Call under `_walled_switch_lock`."""
+    for expired in [k for k, exp in _walled_switch_seen_by_session.items()
+                    if exp <= now]:
+        del _walled_switch_seen_by_session[expired]
 
 
 def _remember_walled_switch(
@@ -28562,7 +28573,7 @@ def _fleet_earliest_provable_reset() -> tuple[float | None, bool, str]:
 
 def _switch_off_walled_account(
     reset: bytes, retry_after: bytes, auth: str = "", session: str = "",
-    kind: str = "wall",
+    kind: str = "wall", heads: "dict[bytes, bytes] | None" = None,
 ) -> bool:
     """Switch cswap off the account that just 429'd, at most once per wall.
 
@@ -28594,11 +28605,11 @@ def _switch_off_walled_account(
 
     ``reset`` is the wall's own ``anthropic-ratelimit-unified-reset`` value —
     unique per (account, window) already, so it needs no identity lookup and
-    no expiry: an epoch never recurs. Empty means this 429 is not an
-    account-level unified wall (an edge/gateway 429, or an org/key-scoped
-    limit) — nothing to key on and nothing `switch()` can fix, so relay it
-    untouched rather than debounce every header-less 429 against one shared
-    empty key.
+    no expiry: an epoch never recurs. Empty means this 429 is no quota wall
+    (`_quota_wall` said so: an edge/gateway 429, an org/key-scoped limit, a
+    long-context-credits refusal): no quota verdict, nothing `switch()` can
+    fix, so relay it untouched rather than debounce every such 429 against
+    one shared empty key. ``heads`` is the 429's own head (`_heads`).
 
     A 401 ASKS THE CLIENT TO RETRY, so it is only ever right when the retry
     has somewhere to land, and 5h/7d headroom does not say that. On 2026-09-07
@@ -28631,7 +28642,9 @@ def _switch_off_walled_account(
     this same mistake; a cold cache stalling a good retry is the direction
     this reverses). False (a KNOWN wall on the live account, `switch()`
     raised, `switch()` landed a credential it never validated, this session
-    already spent its own bearer-branch 401 for this wall, or a repeat of a
+    already spent its own bearer-branch 401 for this wall, had its own wall
+    switch the account within the TTL and this one carries no utilization of
+    1.0 or more, or a repeat of a
     wall that never earned a 401 and whose expiry has not passed) means relay
     the 429 with its rate-limit headers stripped, so the client backs off and
     retries instead of sleeping the wall's own reset window; a 401 onto a
@@ -28663,14 +28676,24 @@ def _switch_off_walled_account(
     ident = "refusal key" if grant else "wall reset"
     sess = (" session=" + hashlib.sha256(session.encode()).hexdigest()[:12]
             if session else " session=-")
+    heads = heads or {}
     if not reset:
+        # "not an account-level wall" beside "relaying the 429" is how
+        # daemon.log's readers tell this line from a wall.
         _log_lifecycle(
-            "429 on /v1/messages — no reset header, not an account-level "
-            "wall, relaying the 429 unchanged"
+            "429 on /v1/messages: not an account-level wall ("
+            f"{_status_and_claim(heads)}), relaying the 429 unchanged"
             + (f" (retry-after={retry_after.decode('latin1', 'replace')})"
                if retry_after else "")
         )
         return False
+    # Each wall line names the status and claim, so daemon.log shows whether
+    # a wall carried `rejected`. A 403 has neither header.
+    named = "" if grant else f" ({_status_and_claim(heads)})"
+
+    def log(line: str) -> None:
+        _log_lifecycle(line + named)
+
     # BEFORE THE LOCK, AND THE TWO ARE READ TOGETHER. `current_account_number()`
     # resolves through `_live_login_identity`, whose own docstring says
     # "`ask_server=False` for a caller inside the locks" -- and it takes the
@@ -28730,7 +28753,7 @@ def _switch_off_walled_account(
                                   if k[0] == reset and v[0]
                                   and k[1] not in (None, slot)), None)
             if slot is None or stale or not live:
-                _log_lifecycle(
+                log(
                     f"{said} — the live slot is unknown or just changed "
                     f"hands, relaying {relay_no}")
                 return False
@@ -28783,13 +28806,13 @@ def _switch_off_walled_account(
                 redecide = (ok and slot is not None and seen_at > decided_at
                             and _switch_takes_exclude())
                 if not redecide:
-                    _log_lifecycle(
+                    log(
                         f"{said} — debounced repeat of {ident}="
                         f"{reset.decode('latin1', 'replace')}, relaying "
                         f"{'a 401' if ok else relay_no}"
                     )
                     return ok
-                _log_lifecycle(
+                log(
                     f"{said} — {ident}="
                     f"{reset.decode('latin1', 'replace')} is on slot "
                     f"{slot} again after the pin switched off it; "
@@ -28832,12 +28855,9 @@ def _switch_off_walled_account(
                            if session and not stale else None)
             now2 = time.monotonic()
             if session_key is not None:
-                for expired in [k for k, exp in
-                                 _walled_switch_seen_by_session.items()
-                                 if exp <= now2]:
-                    del _walled_switch_seen_by_session[expired]
+                _prune_walled_sessions(now2)
                 if session_key in _walled_switch_seen_by_session:
-                    _log_lifecycle(
+                    log(
                         f"{said} — this session already had its bearer "
                         f"converted for {ident}="
                         f"{reset.decode('latin1', 'replace')}, relaying "
@@ -28855,7 +28875,7 @@ def _switch_off_walled_account(
                 # so cswap marks them and leaves the live account where it
                 # is (no usage fetch, no probe, no credential write).
                 if _refused_slots.get(slot, 0.0) > time.time():
-                    _log_lifecycle(
+                    log(
                         f"{said} — the live slot is itself refused, relaying "
                         f"{relay_no}")
                     return False
@@ -28869,7 +28889,7 @@ def _switch_off_walled_account(
                             exclude=marked)
                         _mark_refused(marked)
                     except Exception as exc:  # noqa: BLE001 — never break the relay
-                        _log_lifecycle(
+                        log(
                             f"{said} — marking slot {straggler} again raised "
                             f"{exc.__class__.__name__}")
             # NOT KNOWN WALLED, AND ONLY THEN. `_walled_slots` is this
@@ -28904,7 +28924,7 @@ def _switch_off_walled_account(
                 # is the one just above zero, and `:.0f` printed "0% headroom;
                 # relaying a 401" there -- the only post-hoc evidence
                 # contradicting the decision it was recording.
-                _log_lifecycle(
+                log(
                     f"{said} — the client's bearer is no longer "
                     "the live account, which has "
                     + (f"{headroom:.3g}% headroom"
@@ -28940,6 +28960,19 @@ def _switch_off_walled_account(
                 if not grant:
                     _fleet_exhausted = _FLEET_OPEN
                 return True
+        # This session's wall already moved the account: another one right
+        # after is relayed, unless it carries a utilization of 1.0 or more.
+        # Keyed with no slot, which the slot-change sweep never drops.
+        landed_key = ((b"landed", None, session)
+                      if session and not grant else None)
+        if landed_key is not None:
+            _prune_walled_sessions(time.monotonic())
+            if (landed_key in _walled_switch_seen_by_session
+                    and not _reads_full(heads)):
+                log(
+                    f"{said}: this session's wall already switched the "
+                    f"account, relaying {relay_no} and not switching again{sess}")
+                return False
         # THE WALL ITSELF, RECORDED — only for a 429 whose bearer is the
         # live slot's OWN token: a bearer-branch 429 (handled above) is
         # someone else's frozen credential and its reset belongs to another
@@ -29019,7 +29052,7 @@ def _switch_off_walled_account(
             if grant:
                 _mark_refused(switch_kwargs["exclude"])  # whatever it returned
         except Exception as exc:  # noqa: BLE001 — never let this break the relay
-            _log_lifecycle(
+            log(
                 f"{said} — the {'refusal' if grant else 'at-limit'} switch raised "
                 f"{exc.__class__.__name__}, relaying {relay_no}"
             )
@@ -29076,14 +29109,14 @@ def _switch_off_walled_account(
         validated = result.get("validated")
         ok = landed and validated is True
         if landed and not ok:
-            _log_lifecycle(
+            log(
                 f"{said} — switch landed but the host did not "
                 "validate the landing credential "
                 f"(validated {'absent' if validated is None else validated}), "
                 f"relaying {relay_no}"
             )
         else:
-            _log_lifecycle(
+            log(
                 f"{said} — "
                 f"{'refused account' if grant else 'walled account'} "
                 "switched off, relaying a 401"
@@ -29095,6 +29128,9 @@ def _switch_off_walled_account(
                 f"relaying {relay_no}"
             )
         _remember_walled_switch(key, ok, cap_epoch)
+        if ok and landed_key is not None:
+            _walled_switch_seen_by_session[landed_key] = (
+                time.monotonic() + _WALLED_SWITCH_RAISE_TTL)
         return ok
 
 
@@ -29251,6 +29287,50 @@ def _unified_reset(lines: list[bytes]) -> "float | None":
             if l.lower().startswith(b"anthropic-ratelimit-unified-reset:")))
     except (StopIteration, ValueError):
         return None
+
+
+def _heads(lines: list[bytes]) -> dict[bytes, bytes]:
+    """A response head's headers by lowercased name; the last copy wins."""
+    return {k.strip().lower(): v.strip()
+            for k, _, v in (line.partition(b":") for line in lines[1:])}
+
+
+def _reads_full(heads: dict[bytes, bytes], overage: bool = True) -> bool:
+    """Whether a 429's head carries a window utilization of 1.0 or more.
+    ``overage=False`` leaves the overage cap out."""
+    for name, value in heads.items():
+        if (name.startswith(b"anthropic-ratelimit-unified-")
+                and name.endswith(b"-utilization")
+                and (overage or name
+                     != b"anthropic-ratelimit-unified-overage-utilization")):
+            try:
+                if 1.0 <= float(value) < math.inf:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def _quota_wall(lines: list[bytes]) -> bool:
+    """Whether a 429 head is a quota wall: a unified reset, and either unified
+    status `rejected` or a utilization of 1.0 or more in a window other than
+    `overage` (a spent overage cap says nothing about the plan's own quota). A
+    reset alone is no quota verdict: a long-context-credits refusal carries one
+    (the month's end) with neither, and every account answers it the same
+    way."""
+    heads = _heads(lines)
+    return (bool(heads.get(b"anthropic-ratelimit-unified-reset"))
+            and (heads.get(b"anthropic-ratelimit-unified-status") == b"rejected"
+                 or _reads_full(heads, overage=False)))
+
+
+def _status_and_claim(heads: dict[bytes, bytes]) -> str:
+    """A 429 head's unified status and claim for daemon.log, "-" when absent."""
+    status, claim = (
+        heads.get(b"anthropic-ratelimit-unified-" + name, b"-")
+        .decode("latin1", "replace")
+        for name in (b"status", b"representative-claim"))
+    return f"unified status {status}, claim {claim}"
 
 
 _LATCH_GUARD_HEADERS = (
@@ -29439,9 +29519,10 @@ def _relay_response(
     active credential, and an unstamped one still gets its identity written.
 
     ``affinity`` is the (slot, email) a session-affinity request was sent as
-    (`_affinity_pick`): a 401/403/429 from that account is returned as
-    `_AuthRejected` before a byte reaches the client, and an answer's usage
-    headers are recorded to that slot rather than the live one.
+    (`_affinity_pick`): a 401/403, or a quota-wall 429 (`_quota_wall`), from
+    that account is returned as `_AuthRejected` before a byte reaches the
+    client, and an answer's usage headers are recorded to that slot rather
+    than the live one.
 
     ``follow`` marks a request re-billed to the active account
     (`_follow_token`): its 401/403 is returned as `_AuthRejected` too, for the
@@ -29525,7 +29606,8 @@ def _relay_response(
     # still be taken back. 401/403/404 are the three the client treats as
     # permanent; anything else is the origin's own answer and belongs to it.
     # A KEPT session's 404 is not a refusal of the account (see
-    # `_affinity_relay_404`): it is relayed, and its 429 is taken back instead.
+    # `_affinity_relay_404`): it is relayed, and its quota-wall 429 is taken
+    # back instead.
     # THE SETTINGS FETCH'S 404 IS RELAYED TOO: on the pin's token it is that
     # account's "no settings" (CC then writes `{}`), and taken back it would
     # be answered by the live login's org.
@@ -29564,7 +29646,8 @@ def _relay_response(
                 _follow_clear(certdir)
     if (reject_on_auth_error or affinity or following) and not _walled_401 and any(
         status_line.startswith(b"HTTP/1.1 " + c)
-        for c in ((b"401", b"403", b"429") if kept
+        for c in ((b"401", b"403") + ((b"429",) if _quota_wall(lines) else ())
+                  if kept
                   else (b"401", b"403")
                   if following or _is_settings_route(path or "")
                   else (b"401", b"403", b"404"))
@@ -29608,17 +29691,20 @@ def _relay_response(
     _wall_relay = False
     if (status_line.startswith(b"HTTP/1.1 429") and not _probe
             and _model_route(path or "")):
+        # No reset for a 429 that is no quota wall: relayed as it came, with
+        # no state touched.
         reset = next(
             (l.split(b":", 1)[1].strip() for l in lines[1:]
              if l.lower().startswith(b"anthropic-ratelimit-unified-reset:")),
             b"",
-        )
+        ) if _quota_wall(lines) else b""
         retry_after = next(
             (l.split(b":", 1)[1].strip() for l in lines[1:]
              if l.lower().startswith(b"retry-after:")),
             b"",
         )
-        _walled_401 = _switch_off_walled_account(reset, retry_after, auth, session)
+        _walled_401 = _switch_off_walled_account(
+            reset, retry_after, auth, session, heads=_heads(lines))
         if _walled_401:  # the switch moved the active account off the wall
             _follow_clear(certdir)
         _wall_relay = bool(reset) and not _walled_401
