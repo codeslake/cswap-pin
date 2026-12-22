@@ -30221,11 +30221,11 @@ class TestSessionAffinityOnMessages:
             self, monkeypatch):
         """On every framing: at the write that completes `message_stop` or an
         `error` event the reply is settled already, a write that cannot settle
-        it reaches the client before the tee is fed (a head that carries no
-        such word, before the tee is even started), and the relay never waits
-        on the upstream while it holds bytes the client has not had (a partial
-        chunk streams). A non-2xx is settled before its head, which goes out
-        once."""
+        it reaches the client before the tee is fed (a head that holds no such
+        word, nor both sides of one that chunk framing cut, before the tee is
+        even started), and the relay never waits on the upstream while it holds
+        bytes the client has not had (a partial chunk streams). A non-2xx is
+        settled before its head, which goes out once."""
         from cswap_pin import proxy as pp
         monkeypatch.setattr(pp, "_log_lifecycle", lambda line: None)
         settled = []
@@ -30282,8 +30282,26 @@ class TestSessionAffinityOnMessages:
                     f"{marker.decode()} cut at {at}, chunked, one read", final,
                     code, [chunked + b"".join(map(chunk, (
                         start, final[:cut], final[cut:]))) + b"0\r\n\r\n"]))
+            at = final.index(marker) + 2
+            for how, cut_up in (
+                    ("chunk extension", chunk(final[:at]) + b"%x;a=b\r\n%s\r\n"
+                     % (len(final) - at, final[at:])),
+                    ("one-byte chunks", b"".join(
+                        chunk(final[i:i + 1]) for i in range(len(final)))),
+                    ("cut into three", b"".join(map(chunk, (
+                        final[:at], final[at:at + 2], final[at + 2:]))))):
+                table.append((
+                    f"{marker.decode()} {how}, chunked, one read", final, code,
+                    [chunked + chunk(start) + cut_up + b"0\r\n\r\n"]))
+        # one size in 16 ends in `e`, which is also how `error` starts
+        plain = event("message_start", message={"id": "msg_1"}, pad="")
+        plain = event("message_start", message={"id": "msg_1"},
+                      pad="x" * ((14 - len(plain)) % 16))
+        assert chunk(plain).partition(b"\r\n")[0].endswith(b"e")
         final = event("message_stop")
         table += [
+            ("chunked, plain head, size ends in e", final, 200,
+             [chunked + chunk(plain), chunk(final), b"0\r\n\r\n"]),
             ("chunked, head and two chunks", final, 200,
              [chunked + chunk(start) + chunk(event("ping")),
               chunk(final), b"0\r\n\r\n"]),
@@ -30315,7 +30333,7 @@ class TestSessionAffinityOnMessages:
                 line, _, rest = rest.partition(b"\r\n")
                 if line == b"zz":
                     break
-                size = int(line, 16)
+                size = int(line.split(b";")[0], 16)
                 out, rest = out + rest[:size], rest[size + 2:]
                 if not size:
                     break

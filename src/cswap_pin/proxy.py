@@ -29353,10 +29353,14 @@ def _nulled_bootstrap(up, lines: list[bytes], rest: bytes, length: "int | None",
     return body, True
 
 
-# What a chunk's data ends with when chunk framing cuts one of the two words
-# `_SseReply.ends` looks for.
-_CUT_WORD = tuple(w[:i] for w in (b"message_stop", b"error")
-                  for i in range(1, len(w)))
+# A word `_SseReply.ends` looks for, cut by chunk framing with both sides in
+# hand: its first part, CRLF, the next size line, CRLF, its next byte. The
+# charset drops most CRLFs before any of the cuts is tried.
+_CUTS = [(w[:i], w[i:i + 1])
+         for w in (b"message_stop", b"error") for i in range(1, len(w))]
+_CUT_WORD = re.compile(rb"\r\n(?<=[%s]\r\n)(?:%s)" % (
+    b"".join(sorted({head[-1:] for head, _ in _CUTS})),
+    b"|".join(rb"(?<=%s\r\n)(?=[^\r\n]*\r\n%s)" % cut for cut in _CUTS)))
 
 
 def _relay_write(tee, data: bytes, send, wire: bytes) -> None:
@@ -29883,13 +29887,12 @@ def _relay_response(
     code = _upstream_status_line[9:12]
     code = int(code) if code.isdigit() else 0
     # THE HEAD AND `rest` GO OUT BEFORE ANY WORK ON THE REPLY, unless they can
-    # settle one. Chunk framing can hide a word cut across two chunks, and then
-    # its first part stands right before a CRLF (so does a size line ending in
-    # `e`, which only costs that head the wait).
+    # settle one: they name a word `_SseReply.ends` looks for, or hold one that
+    # chunk framing cut (`_CUT_WORD`). A cut whose second half is not read yet
+    # settles nothing with this write.
     sent = tee is None or (
         200 <= code < 300 and b"message_stop" not in rest and b"error" not in rest
-        and not (chunked and any(line.endswith(_CUT_WORD)
-                                 for line in rest.split(b"\r\n")[:-1])))
+        and not (chunked and _CUT_WORD.search(rest)))
     if sent:
         _send_head(reply_head + rest)
 
