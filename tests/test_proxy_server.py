@@ -31926,7 +31926,10 @@ class TestSessionAffinityOnMessages:
             pp._affinity_last["C"] = own
             pp._affinity_snap["at"] = time.monotonic()
             end = time.monotonic() + 5
-            while pp._affinity_carry["landed"] < 2 and time.monotonic() < end:
+            # the sender starts after the count moves, on the carry thread
+            while ((pp._affinity_carry["landed"] < 2
+                    or getattr(succ, "_keepalive_thread", None) is None)
+                   and time.monotonic() < end):
                 time.sleep(0.02)
             assert pp._affinity_carry == {"sent": 3, "landed": 2}, pp._affinity_carry
             assert pp._affinity_last["C"] is own, "its own capture lost"
