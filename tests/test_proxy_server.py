@@ -4848,10 +4848,16 @@ class TestChainRediscovery:
         assert _ambient_proxy(env) == "http://127.0.0.1:9901"
 
     def _dead_port(self) -> int:
+        """A port that refuses every dial: bound, never listening, and HELD.
+
+        Closed, the number went back to the kernel, where another xdist
+        worker's `bind(0)` could take it. The dial then succeeded, no hop was
+        noted and the case read an empty log (T5610, load 102).
+        """
         s = socket.socket()
         s.bind(("127.0.0.1", 0))
+        self.__dict__.setdefault("_held", []).append(s)
         port = s.getsockname()[1]
-        s.close()
         assert port != 36301, port
         return port
 
@@ -4924,6 +4930,11 @@ class TestChainRediscovery:
         proxy.start()
         assert proxy.port != 36301, proxy.port
         return proxy, upstream
+
+    def case_a_dead_port_cannot_be_taken_while_a_case_relies_on_it(self):
+        dead = self._dead_port()
+        with socket.socket() as other, pytest.raises(OSError):
+            other.bind(("127.0.0.1", dead))
 
     def case_the_log_names_the_hop_that_carried_and_stays_quiet_after(
         self, certdir
@@ -5230,7 +5241,7 @@ class TestChainRediscovery:
         lines = buf.getvalue().splitlines()
         unusable = [i for i, l in enumerate(lines) if f"{dead} unusable" in l]
         refused = [i for i, l in enumerate(lines) if "egress REFUSED" in l]
-        assert unusable, f"no hop-unusable line at all: {buf.getvalue()!r}"
+        assert unusable, f"no hop-unusable line at all: {buf.getvalue()!r} {resp!r}"
         assert refused, f"no REFUSED line at all: {buf.getvalue()!r}"
         assert "dial failed" in lines[unusable[0]], lines[unusable[0]]
         assert unusable[0] < refused[0], (
@@ -7843,9 +7854,7 @@ class TestChainRediscovery:
         assert f"127.0.0.1:{dead}" not in pp._ASKED_NOHEALTH, (
             "a hop that never answered was memoized as 4xx")
 
-        srv = socket.socket()
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", dead))
+        srv = self._held[-1]  # the socket holding `dead`, so no gap
         srv.listen(4)
 
         def serve():
