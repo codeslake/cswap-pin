@@ -3868,7 +3868,7 @@ def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
         base = 100.0 - wall if wall is not None else getattr(
             require("autoswitch"), "proactive_switch_bar_pct",
             lambda _strategy, t: t)(strategy, threshold)
-        try:  # (slot, trigger) of the engine's last switch, or None
+        try:  # (slot, trigger) of the latest switch on record, or None
             switch = getattr(require("autoswitch"), "last_engine_switch",
                              lambda _dir: None)(sw.backup_dir)
         except Exception:  # noqa: BLE001 — no switch is honoured
