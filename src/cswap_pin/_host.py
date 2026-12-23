@@ -26,8 +26,9 @@ This module IS that shape. Listed once:
     autoswitch.cache_aware_active     whether session affinity applies
                                       (optional: the pin has the rule itself
                                       and asks cswap's copy first)
-    autoswitch.last_engine_switch     the engine's latest switch
-                                      (optional: an older host has none)
+    autoswitch.last_engine_switch     the latest switch on record, with its
+                                      trigger (optional: an older host has
+                                      none)
     poll_policy                       reset times of the usage windows
     macos_keychain                    macOS: whether this process is
                                       refused the Keychain
