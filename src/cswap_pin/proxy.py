@@ -10273,8 +10273,10 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
         from silence.
         """
         answers = getattr(_PIN_STAGES, "login", None)  # this request's
-        if answers is not None and num in answers:
-            return answers[num]
+        if answers is not None:
+            known = answers.get(num, answers.get(None))
+            if known is not None:
+                return known
         try:
             recorded = (switcher._get_sequence_data() or {}).get(
                 "activeAccountNumber")
@@ -24386,6 +24388,9 @@ class PinProxy:
         worker.start()
         worker.join(_PROFILE_MINT_WAIT_S)
         if not box:
+            # STOP ASKING: unanswered reads "no" here, as `memo` is the pin's own.
+            if answers is not None:
+                _PIN_STAGES.login = {None: False, **answers}
             return None, memo
         token = box[0]
         return token, memo if token is None and _pin_is_noop(provider) else None

@@ -21222,6 +21222,39 @@ class TestTheProfileQuestionIsNeverAnsweredAsAnotherAccount:
             status, seen)
         assert len(asked) == 1, len(asked)
 
+    def case_a_stalled_live_login_read_is_not_asked_a_second_time(
+            self, certdir, monkeypatch):
+        """The read outlasts the deadline unanswered: the remembered body goes
+        out then, and the request thread starts no read of its own."""
+        import cswap_pin.proxy as pp
+
+        monkeypatch.setattr(pp.PinProxy, "_warm_mint_cache", lambda self: None)
+        raw = self._seed(certdir)
+        monkeypatch.setattr(pp, "_PROFILE_MINT_WAIT_S", 0.3)
+        release = threading.Event()
+        reads = []
+
+        class Stalled(list):
+            def append(self, x):
+                super().append(x)
+                release.wait(3)
+
+        def provider():
+            reads.append(Stalled())
+            return self.h._provider(
+                certdir, monkeypatch, active="2", asked=reads[-1])
+
+        try:
+            got = self._asks(certdir, provider)
+        finally:
+            release.set()
+            for t in threading.enumerate():
+                if t.name == "pin-profile-mint":
+                    t.join(5)
+        for (form, (status, body, _h, seen)), asked in zip(got.items(), reads):
+            assert (status, body, seen, len(asked)) == (200, raw, [], 1), (
+                form, status, body[:60], seen, len(asked))
+
     def case_an_earlier_stall_on_the_connection_does_not_refuse_the_memo(
             self, certdir, monkeypatch):
         """`mint_stalled()` is per THREAD and the provider runs on its own
