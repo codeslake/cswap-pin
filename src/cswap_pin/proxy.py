@@ -4296,11 +4296,11 @@ def _affinity_pick(certdir, headers) -> "tuple[str, tuple, str] | None":
         # An `expiring-window` switch or a hand switch (`manual`) moves the
         # work to its target: a session whose client now sends the target's
         # bearer is not held back on the slot that was left (T3321). So does
-        # an `overloaded` one (also a reported refusal): the account that was
-        # left answers 529, which the pin relays and never takes back, so a
-        # session kept there gets no answer. The record names no source slot, so
-        # a session warm on a third account moves too (one cache rewrite,
-        # accepted). Any other trigger keeps.
+        # an `overloaded` one: the account that was left answers 529, which the
+        # pin relays and never takes back, so a session kept there gets no
+        # answer. The record names no source slot, so a session warm on a third
+        # account moves too (one cache rewrite, accepted). Any other trigger
+        # keeps.
         switch = _affinity_snap["switch"]
         moved = (held in _affinity_kept and mine and switch
                  and switch[1] in ("expiring-window", "manual", "overloaded")
