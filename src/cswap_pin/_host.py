@@ -18,6 +18,8 @@ This module IS that shape. Listed once:
     switcher.switch_off_at_limit_account   walls the account a 429 just hit
     autoswitch.proactive_switch_bar_pct    the used-% the engine switches at
                                       (optional: an older host has none)
+    autoswitch.PRIMARY_WALL_PCT       points short of full the keep bar sits
+                                      under `dynamic` (optional)
     autoswitch.keepalive_due          when an idle cache is worth a ping
                                       (optional: the pin has the rule itself
                                       and asks cswap's copy first)

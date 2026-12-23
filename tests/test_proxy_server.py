@@ -27895,6 +27895,9 @@ class TestSessionAffinityOnMessages:
         # means to the installed claude-swap
         monkeypatch.setattr(autoswitch, "proactive_switch_bar_pct",
                             lambda _strategy, t: t, raising=False)
+        # and `dynamic`'s keep bar is 90 too, in points of headroom
+        monkeypatch.setattr(autoswitch, "PRIMARY_WALL_PCT", 10.0,
+                            raising=False)
         # cswap's last engine switch (T3320): none unless a case says
         monkeypatch.setattr(autoswitch, "last_engine_switch",
                             lambda _dir: None, raising=False)
@@ -28500,12 +28503,14 @@ class TestSessionAffinityOnMessages:
         """The engine leaves a slot at its own policy `threshold`, whichever
         side of the global 90 that is, so the pin keeps a session there only
         under that slot's own bar."""
+        from claude_swap import autoswitch
         for policies, pct, want in (
                 ({"1": self._pol(60.0)}, 70.0, "tok-B"),
                 ({"1": self._pol(60.0)}, 50.0, "tok-A"),
                 ({"1": self._pol(95.0)}, 92.0, "tok-A"),
                 ({"2": self._pol(60.0)}, 70.0, "tok-A")):
             self._wire(monkeypatch, certdir, pct=pct, policies=policies)
+            monkeypatch.setattr(autoswitch, "PRIMARY_WALL_PCT", 1.0)
             self._seed("S", "tok-A")
             _, auths = self._send(certdir, [("tok-B", "S")])
             assert auths == [f"Bearer {want}"], (policies, pct, auths)
@@ -28549,6 +28554,7 @@ class TestSessionAffinityOnMessages:
         del sw.account_policies, sw.is_account_disabled
         monkeypatch.delattr(poll_policy, "parse_reset_ts")
         monkeypatch.delattr(autoswitch, "last_engine_switch")
+        monkeypatch.delattr(autoswitch, "PRIMARY_WALL_PCT")
         for _ in range(3):
             pp._affinity_snap.update(tried=float("-inf"), busy=False)
             pp._affinity_kick(90.0, "dynamic")
@@ -28557,7 +28563,8 @@ class TestSessionAffinityOnMessages:
                 ("account_policies", "the global bar for every slot"),
                 ("is_account_disabled", "no slot disabled"),
                 ("parse_reset_ts", "no window roll known"),
-                ("last_engine_switch", "no switch is honoured")):
+                ("last_engine_switch", "no switch is honoured"),
+                ("PRIMARY_WALL_PCT", "the strategy's bar")):
             assert f"{hook} (falls back to {fallback})" in line, line
         assert "proactive_switch_bar_pct" not in line, line
         assert "threshold as the bar" not in line, line
@@ -28565,15 +28572,24 @@ class TestSessionAffinityOnMessages:
             "the global bar keeps it: the fallback ran")
 
     def case_the_dynamic_strategys_bar_applies(self, monkeypatch, certdir):
-        """Under `dynamic` the engine switches at 97, not at the configured
-        threshold. The released host has no `proactive_switch_bar_pct`, so this
-        one stands in for it."""
+        """A host without `PRIMARY_WALL_PCT` keeps the engine's switch bar
+        (97 under `dynamic`, not the configured threshold), and any other
+        strategy keeps it with or without the constant. The released host has
+        no `proactive_switch_bar_pct`, so this one stands in for it."""
         from claude_swap import autoswitch
         from cswap_pin import proxy as pp
-        for strategy, pct, want in (
-                ("dynamic", 93.0, "tok-A"), ("dynamic", 97.0, "tok-B"),
-                ("best", 93.0, "tok-B")):
-            self._wire(monkeypatch, certdir, pct=pct)
+        for strategy, wall, pct, own, want in (
+                ("dynamic", False, 96.0, None, "tok-A"),
+                ("dynamic", False, 97.0, None, "tok-B"),
+                ("best", True, 93.0, None, "tok-B"),
+                ("best", True, 93.0, 95.0, "tok-A")):
+            self._wire(monkeypatch, certdir, pct=pct, policies=(
+                None if own is None else {"1": self._pol(own)}))
+            if wall:
+                monkeypatch.setattr(autoswitch, "PRIMARY_WALL_PCT", 1.0,
+                                    raising=False)
+            else:
+                monkeypatch.delattr(autoswitch, "PRIMARY_WALL_PCT")
             monkeypatch.setattr(
                 autoswitch, "proactive_switch_bar_pct",
                 lambda strategy, t: 97.0 if strategy == "dynamic" else t,
@@ -28583,6 +28599,34 @@ class TestSessionAffinityOnMessages:
             self._seed("S", "tok-A")
             _, auths = self._send(certdir, [("tok-B", "S")])
             assert auths == [f"Bearer {want}"], (strategy, pct, auths)
+
+    def case_dynamic_keeps_a_slot_up_to_the_engines_primary_wall(
+            self, monkeypatch, certdir):
+        """The engine spends its primary to `PRIMARY_WALL_PCT` points of
+        headroom (99% used), so the pin keeps a slot to there: at 98 kept, at
+        99 moved, by the snapshot and by a reply's own headers. The slot's own
+        threshold or weekly cap applies when it is lower."""
+        from claude_swap import autoswitch
+        from cswap_pin import proxy as pp
+        pol = self._pol
+        for policies, pct, want in (
+                (None, 98.0, "tok-A"), (None, 99.0, "tok-B"),
+                ({"1": pol(100.0)}, 99.0, "tok-B"),
+                ({"1": pol(90.0)}, 89.0, "tok-A"),
+                ({"1": pol(90.0)}, 90.0, "tok-B"),
+                ({"1": pol(weekly_cap=90.0)}, 89.0, "tok-A"),
+                ({"1": pol(weekly_cap=90.0)}, 90.0, "tok-B")):
+            self._wire(monkeypatch, certdir, pct=pct, policies=policies)
+            monkeypatch.setattr(autoswitch, "PRIMARY_WALL_PCT", 1.0)
+            self._seed("S", "tok-A")
+            _, auths = self._send(certdir, [("tok-B", "S")])
+            assert auths == [f"Bearer {want}"], (policies, pct, auths)
+        for used, kept in ((0.98, True), (0.99, False)):
+            self._wire(monkeypatch, certdir)
+            monkeypatch.setattr(autoswitch, "PRIMARY_WALL_PCT", 1.0)
+            self._send(certdir, [("tok-A", "S0")], reply=self._util(used))
+            assert (self.IDENT in pp._affinity_kept) is kept, (
+                used, pp._affinity_why)
 
     def case_an_engine_or_hand_switch_moves_the_warm_session(
             self, monkeypatch, certdir):
@@ -29023,9 +29067,9 @@ class TestSessionAffinityOnMessages:
             self, monkeypatch, certdir):
         """A subagent (or an in-process teammate) shares its parent's session
         id but carries none of the parent's cache: Claude Code 2.1.304 puts
-        `x-claude-code-agent-id` on every non-main request. One declined
-        because the parent's slot is resting, at its bar, walled or holding an
-        expired token goes out on its own bearer and leaves the binding
+        `x-claude-code-agent-id` on every non-main request. While the parent's
+        slot is resting, at its bar, walled or holding an expired token, its
+        request goes out on its own bearer and leaves the parent's binding
         exactly as it was (bearer and clock); moving the parent to the
         subagent's account sent its next request there too, 404 and a full
         replay (window 2: 327,805 and 379,420 tokens written)."""
@@ -29113,6 +29157,150 @@ class TestSessionAffinityOnMessages:
             proxy._keepalive_tick()
         assert len(up.bodies_seen) == 1, up.bodies_seen
         assert up.seen_auth == "Bearer tok-A2", up.seen_auth
+
+    @staticmethod
+    def _agent(token, session="S", agent="agent-1"):
+        """A request of the subagent ``agent`` of ``session``."""
+        return dict(bearer=token, extra_headers={
+            "x-claude-code-session-id": session,
+            "x-claude-code-agent-id": agent})
+
+    def case_a_subagent_and_its_parent_sit_on_two_accounts_at_once(
+            self, monkeypatch, certdir):
+        """Each conversation stays on the account of its own cache: a new
+        agent binds to the account its request arrives on while its parent is
+        kept on another, and the reverse. Remote Control is untouched: a
+        pinned route of the same session goes out on the pin's token."""
+        self._wire(monkeypatch, certdir)
+        self._seed("S", "tok-A")
+        _, auths = self._send(certdir, [
+            self._agent("tok-B"), ("tok-B", "S"), self._agent("tok-B")])
+        assert auths == ["Bearer tok-B", "Bearer tok-A", "Bearer tok-B"], auths
+        _, auths = self._send(certdir, [("tok-B", "S"), self._agent("tok-B")],
+                              path="/v1/code/sessions")
+        assert set(auths) == {"Bearer PIN-TOKEN"}, auths
+        self._wire(monkeypatch, certdir)
+        _, auths = self._send(certdir, [
+            self._agent("tok-A"), ("tok-B", "S"), self._agent("tok-B"),
+            ("tok-B", "S")])
+        assert auths == ["Bearer tok-A", "Bearer tok-B"] * 2, auths
+
+    def case_two_subagents_of_one_session_do_not_share_a_binding(
+            self, monkeypatch, certdir):
+        self._wire(monkeypatch, certdir)
+        _, auths = self._send(certdir, [
+            self._agent("tok-A", agent="a1"), self._agent("tok-B", agent="a2"),
+            self._agent("tok-B", agent="a1"), self._agent("tok-B", agent="a2")])
+        assert auths == ["Bearer tok-A", "Bearer tok-B"] * 2, auths
+
+    def case_an_unnamed_subagent_is_neither_the_main_thread_nor_its_parent_agent(
+            self, monkeypatch, certdir):
+        """A request with an empty agent id, or only the parent's, is still a
+        subagent's: it gets neither the main thread's binding nor the parent
+        agent's."""
+        self._wire(monkeypatch, certdir)
+        self._seed("S", "tok-A")
+        self._send(certdir, [self._agent("tok-A", agent="p1")])
+        for headers in ({"x-claude-code-agent-id": ""},
+                        {"x-claude-code-parent-agent-id": "p1"}):
+            _, auths = self._send(certdir, [dict(bearer="tok-B", extra_headers={
+                "x-claude-code-session-id": "S", **headers})])
+            assert auths == ["Bearer tok-B"], (headers, auths)
+
+    def case_a_subagents_expired_cache_moves_the_subagent_alone(
+            self, monkeypatch, certdir):
+        from cswap_pin import proxy as pp
+        self._wire(monkeypatch, certdir)
+        self._seed("S", "tok-A")
+        self._send(certdir, [self._agent("tok-A")])
+        for key, (token, _) in list(pp._affinity.items()):
+            if key != "S":
+                self._seed(key, token, age=7200)
+        parent = pp._affinity["S"]
+        _, auths = self._send(certdir, [self._agent("tok-B")] * 2)
+        assert auths == ["Bearer tok-B"] * 2, auths
+        assert pp._affinity["S"] == parent, "the agent moved its parent"
+
+    def case_a_subagents_take_back_leaves_the_parents_binding_and_body(
+            self, monkeypatch, certdir):
+        from cswap_pin import proxy as pp
+        for code in (401, 403, 429):
+            self._wire(monkeypatch, certdir)
+            self._send(certdir, [("tok-A", "S")], body=self._body(pad=10))
+            self._send(certdir, [self._agent("tok-A")])
+            _, auths = self._send(
+                certdir, [self._agent("tok-B")], reject_bearer="tok-A",
+                reject_status=code,
+                reject_headers=self._wall() if code == 429 else b"")
+            assert auths == ["Bearer tok-A", "Bearer tok-B"], (code, auths)
+            assert "S" in pp._affinity_last, (code, "the parent's body is gone")
+            pp._affinity_rest.clear()
+            _, auths = self._send(certdir, [
+                self._agent("tok-B"), ("tok-B", "S")])
+            assert auths == ["Bearer tok-B", "Bearer tok-A"], (code, auths)
+
+    def case_a_subagents_kept_404_leaves_the_parents_body(
+            self, monkeypatch, certdir):
+        from cswap_pin import proxy as pp
+        self._wire(monkeypatch, certdir)
+        self._send(certdir, [("tok-A", "S")], body=self._body(pad=10))
+        self._send(certdir, [self._agent("tok-A")])
+        statuses, auths = self._send(
+            certdir, [self._agent("tok-B")], reject_bearer="tok-A",
+            reject_status=404)
+        assert (statuses, auths) == ([404], ["Bearer tok-A"]), (statuses, auths)
+        assert "S" in pp._affinity_last, "the parent's body is gone"
+
+    def case_a_switch_that_moves_the_work_moves_a_warm_subagent_too(
+            self, monkeypatch, certdir):
+        """`expiring-window` and `manual` move a warm subagent as they move a
+        main thread, and its binding with it: it stays there once the switch
+        record is gone. Any other trigger keeps it."""
+        from claude_swap import autoswitch
+        from cswap_pin import proxy as pp
+        for trigger, want in (("expiring-window", "Bearer tok-B"),
+                              ("manual", "Bearer tok-B"),
+                              ("alternation", "Bearer tok-A")):
+            self._wire(monkeypatch, certdir)
+            monkeypatch.setattr(autoswitch, "last_engine_switch",
+                                lambda _dir: ("2", trigger))
+            self._seed("S", "tok-A")
+            _, auths = self._send(certdir, [
+                self._agent("tok-A"), self._agent("tok-B")])
+            assert auths == ["Bearer tok-A", want], (trigger, auths)
+            monkeypatch.setattr(autoswitch, "last_engine_switch",
+                                lambda _dir: None)
+            pp._affinity_snap.update(tried=float("-inf"), at=float("-inf"))
+            _, auths = self._send(certdir, [self._agent("tok-B")])
+            assert auths == [want], (trigger, "after the record", auths)
+
+    def case_a_successor_brings_each_conversation_back_to_its_slot(
+            self, monkeypatch, certdir):
+        """A file written by this pin brings a subagent back to its own slot;
+        one of session rows only, the older pin's, is main threads."""
+        from cswap_pin import proxy as pp
+        self._wire(monkeypatch, certdir, carry=True)
+        self._send(certdir, [self._agent("tok-A"), ("tok-B", "S")])
+        self._successor(certdir)._carry_affinity_tick()
+        assert "tok-" not in (certdir / pp._AFFINITY_CARRY_FILE).read_text()
+        for state in (pp._affinity, pp._affinity_idents, pp._affinity_kept):
+            state.clear()
+        pp._affinity_snap.update(tried=float("-inf"), at=float("-inf"))
+        self._successor(certdir)
+        _, auths = self._send(certdir, [self._agent("tok-B"), ("tok-B", "S")])
+        assert auths == ["Bearer tok-A", "Bearer tok-B"], auths
+        self._wire(monkeypatch, certdir)
+        (certdir / pp._AFFINITY_CARRY_FILE).write_text(json.dumps(
+            {"v": 1, "rows": {"S": [*self.IDENT, time.time() - 100]}}))
+        self._successor(certdir)
+        _, auths = self._send(certdir, [self._agent("tok-B"), ("tok-B", "S")])
+        assert auths == ["Bearer tok-B", "Bearer tok-A"], auths
+
+    def case_the_pin_says_it_holds_conversations(self, monkeypatch, certdir):
+        """cswap's engine reads this before it drains an account."""
+        import importlib
+        assert importlib.import_module(
+            "cswap_pin.proxy").HOLDS_CONVERSATIONS is True
 
     def case_a_kept_429_at_the_wall_does_not_hold_the_other_sessions_on_the_slot(
             self, monkeypatch, certdir):
@@ -29961,14 +30149,14 @@ class TestSessionAffinityOnMessages:
 
     def case_health_ttl_left_reads_the_bodys_clock_where_there_is_one(
             self, monkeypatch, certdir):
-        """A subagent's request renews the binding, not the main thread's
-        cache: the least TTL left is the clock the sender acts on."""
+        """A request that keeps no body renews the binding, not the kept
+        body's cache: the least TTL left is the clock the sender acts on."""
         from cswap_pin import proxy as pp
         self._wire(monkeypatch, certdir)
         now = time.monotonic()
         pp._affinity_idents["tok-A"] = self.IDENT
         pp._affinity_kept[self.IDENT] = ("tok-A", self.FAR, 90.0, None, 10.0)
-        pp._affinity["S1"] = ("tok-A", now - 10)  # a subagent, just now
+        pp._affinity["S1"] = ("tok-A", now - 10)  # a side call, just now
         pp._affinity_last["S1"] = [[], b"", 3600.0, 100, now - 3000, 0]
         pp._affinity["S2"] = ("tok-A", now - 100)  # no body: the binding's
         left = self._health(certdir)["slots"]["1"]
@@ -31467,18 +31655,18 @@ class TestSessionAffinityOnMessages:
         assert not thread.is_alive(), "the sender outlived its pin"
 
     def case_idle_is_the_bodys_own_clock(self, monkeypatch, certdir):
-        """A subagent's request refreshes the session's binding, not the main
-        thread's cache: a main thread waiting on one is pinged on ITS body's
-        age, and a body past its TTL is not pinged however fresh the binding."""
+        """A request that keeps no body refreshes the session's binding, not
+        the kept body's cache: the session is pinged on ITS body's age, and a
+        body past its TTL is not pinged however fresh the binding."""
         from cswap_pin import proxy as pp
         usage = {"cache_read_input_tokens": 30000,
                  "cache_creation_input_tokens": 0}
         self._armed(monkeypatch, certdir)
-        pp._affinity["S"] = ("tok-A", time.monotonic())  # a subagent, just now
+        pp._affinity["S"] = ("tok-A", time.monotonic())  # a side call, just now
         with self._pair(certdir, reply=self._reply(usage)) as (proxy, up):
             proxy._keepalive_tick()
         assert len(up.bodies_seen) == 1, (
-            "a subagent's request hid the main thread's idle time")
+            "a fresh binding hid the body's idle time")
         self._armed(monkeypatch, certdir)
         pp._affinity["S"] = ("tok-A", time.monotonic())
         pp._affinity_last["S"][4] = time.monotonic() - 4000
