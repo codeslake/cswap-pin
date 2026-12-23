@@ -1182,8 +1182,9 @@ process hands its listener to a successor. It sends that body once more with `ma
 `stream` false, on the kept slot's stored token, so the API's cache is renewed
 before it expires: at most two per real request, and none for a prefix under
 20,000 tokens (a held body's is unknown, so its first ping goes out and the
-reply measures it; cswap's `autoswitch.keepalive_due` has the rule; the pin has
-a copy for a cswap without it). A body is `held` when it carries a `thread`
+reply measures it; the rule is the pin's, and a cswap that ships
+`autoswitch.keepalive_due` is asked first and must agree). A body is `held` when
+it carries a `thread`
 (a `message-threads-` request whose history the server holds) and `full`
 otherwise, whatever the beta header says. A full body is replayed as it was. A
 held body is never replayed: the server refuses a `continue` it has already
