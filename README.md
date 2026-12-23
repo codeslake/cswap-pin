@@ -1121,8 +1121,8 @@ The keep bar under the `dynamic` strategy is where cswap leaves its primary,
 99% used (its `PRIMARY_WALL_PCT`); the slot's own switch threshold or weekly cap
 applies when it is lower, and a cswap without the constant keeps the strategy's
 switch bar. So a warm conversation stays through the engine's other moves until
-its slot reaches that bar. A switch for an `expiring-window` or one made by hand
-moves it to the target.
+its slot reaches that bar. A switch for an `expiring-window`, one away from an
+`overloaded` account or one made by hand moves it to the target.
 
 It is armed by cswap, not by a file here: `autoswitch.strategy` is `dynamic`
 and `autoswitch.cacheAware` is true (the `c` key of the auto-switch screen in
