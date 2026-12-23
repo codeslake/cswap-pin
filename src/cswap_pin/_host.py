@@ -14,8 +14,11 @@ This module IS that shape. Eight symbols, eight modules, listed once:
     exceptions.AccountNotFoundError   pin resolution failures
     exceptions.ConfigError            ...
     switcher.ClaudeAccountSwitcher    the account store
-    autoswitch.report_reply           takes a wall or a refusal and decides
-                                      (optional: else the pin switches)
+    autoswitch.report_reply           takes a wall, a refusal or an overload
+                                      and decides (optional: else the pin
+                                      switches and reports no overload)
+    autoswitch._message_error_burst   probed only: while cswap has it, the pin
+                                      reports no overload
     autoswitch.proactive_switch_bar_pct    the used-% the engine switches at
                                       (optional: an older host has none)
     oauth                             token extraction and refresh

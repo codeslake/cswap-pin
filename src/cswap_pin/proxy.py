@@ -28379,8 +28379,9 @@ def _switch_takes_refused() -> bool:
 
 
 def _report_entry():
-    """cswap's `autoswitch.report_reply`, which takes a limit or a refusal and
-    decides about the active account itself; None on a host without it."""
+    """cswap's `autoswitch.report_reply`, which takes a limit, a refusal or an
+    overload and decides about the active account itself; None on a host
+    without it."""
     try:
         return getattr(require("autoswitch"), "report_reply", None)
     except Exception:  # noqa: BLE001 (never let this break the relay)
@@ -29501,7 +29502,10 @@ def _report_overloads() -> None:
             if report is None or hasattr(
                     require("autoswitch"), "_message_error_burst"):
                 continue
-            # Slot first: a switch between the two fails the token match.
+            # Slot first: a switch between the two fails the token match. The
+            # other direction (a 529 of the new account under the old slot's
+            # number) is dropped by cswap, which compares the number with the
+            # active account.
             slot = _live_account_slot()
             if slot is None or token != _active_oauth_token():
                 continue
@@ -30067,9 +30071,9 @@ def _relay_response(
         except Exception:  # noqa: BLE001 — never let a statistic break a reply
             pass
     try:
+        _note_overload(_upstream_status_line, path, auth, ua, affinity)
         _note_usage_headers(_upstream_status_line, lines, path, auth,
                             kept=affinity)
-        _note_overload(_upstream_status_line, path, auth, ua, affinity)
     except Exception:  # noqa: BLE001 — never let a statistic break a reply
         pass
     out = [status_line]

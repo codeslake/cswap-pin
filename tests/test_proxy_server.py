@@ -27484,9 +27484,44 @@ class TestAnOverloadIsReportedToCswap:
     def case_at_most_eight_bearers_are_counted(self, monkeypatch):
         from cswap_pin import proxy as pp
         host = _OverloadHost(monkeypatch)
-        for n in range(10):
+        for n in (*range(8), 0, 8, 9):  # bearer 0 is used again when full
             host.answer(200, num=str(n))
-        assert list(pp._overload_seen) == [host.token(str(n)) for n in range(2, 10)]
+        assert list(pp._overload_seen) == [
+            host.token(str(n)) for n in (3, 4, 5, 6, 7, 0, 8, 9)]
+
+    def case_a_slot_unknown_or_moved_between_the_reads_reports_nothing(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        host = _OverloadHost(monkeypatch)
+        with monkeypatch.context() as patch:
+            # cswap switches as whichever read comes first returns
+            for name in ("_live_account_slot", "_active_oauth_token"):
+                def read(real=getattr(pp, name)):
+                    got, host.live = real(), "2"
+                    return got
+
+                patch.setattr(pp, name, read)
+            host.answer(529)
+        assert (host.live, host.spawns, host.reports) == ("2", 1, [])
+        host = _OverloadHost(monkeypatch)
+        monkeypatch.setattr(pp, "_live_account_slot", lambda: None)
+        host.answer(529)
+        assert (host.spawns, host.reports) == (1, [])
+
+    def case_a_529_that_lands_while_the_slot_is_read_is_in_that_report(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        host = _OverloadHost(monkeypatch)
+        real = pp._live_account_slot
+
+        def read():
+            monkeypatch.setattr(pp, "_live_account_slot", real)
+            host.answer(529)
+            return real()
+
+        monkeypatch.setattr(pp, "_live_account_slot", read)
+        host.answer(529)
+        assert host.reports[0] == ("1", "overload", 2, 2), host.reports
 
     def case_more_529s_during_a_report_go_out_on_the_same_thread(
             self, monkeypatch):
