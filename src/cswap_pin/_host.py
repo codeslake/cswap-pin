@@ -17,6 +17,11 @@ This module IS that shape. Eight symbols, eight modules, listed once:
     switcher.switch_off_at_limit_account   walls the account a 429 just hit
     autoswitch.proactive_switch_bar_pct    the used-% the engine switches at
                                       (optional: an older host has none)
+    autoswitch.PRIMARY_WALL_PCT       points short of full the keep bar sits
+                                      under `dynamic` (optional)
+    autoswitch.last_engine_switch     the engine's last switch (optional)
+    autoswitch.cache_aware_active     whether affinity is armed (optional)
+    autoswitch.keepalive_due          whether to ping a cache (optional)
     oauth                             token extraction and refresh
     claude_locks.claude_config_lock   serialize config rewrites
     pin                               cswap's identity readers over its own
