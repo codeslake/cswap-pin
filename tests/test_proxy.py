@@ -34235,21 +34235,6 @@ class TestABlindDaemonRepairsItself:
 
     _Ticks = _Ticks
 
-    @pytest.fixture(autouse=True)
-    def _no_drain_outlives_a_test(self):
-        """A replace announces a drain its exiting process never withdraws.
-        `os._exit` is stubbed here, so the drain would answer yes for every
-        later test and `mark_daemon_unpinnable` would stand down for it."""
-        from cswap_pin import proxy as pin_proxy
-
-        def clear():
-            with pin_proxy._DRAINING_LOCK:
-                pin_proxy._DRAINING_DEPTH.clear()
-
-        clear()
-        yield
-        clear()
-
     def _drive_with(self, monkeypatch, tmp_path, srv):
         """`_drive` for a server the caller already holds, so a test can read
         state back off the instance."""
@@ -41281,23 +41266,10 @@ def test_bodies_still_owed_to_the_successor_are_not_dropped(monkeypatch):
     assert "S" in pp._affinity_last and not trimmed
 
 
-@pytest.fixture
-def _clean_drain_depth():
-    from cswap_pin import proxy as pp
-
-    def clear():
-        with pp._DRAINING_LOCK:
-            pp._DRAINING_DEPTH.clear()
-
-    clear()
-    yield
-    clear()
-
-
 @pytest.mark.parametrize("drain", [
     "no cap", "promoted once idle", "promoted while owed", "capped, nobody took over"])
 def test_a_drain_with_no_clock_gives_memory_back_before_its_tunnel_wait(
-        monkeypatch, tmp_path, _clean_drain_depth, drain):
+        monkeypatch, tmp_path, drain):
     from cswap_pin import proxy as pp
 
     events = []

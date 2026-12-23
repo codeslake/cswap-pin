@@ -92,6 +92,22 @@ def _no_daemon_thread_outlives_its_test():
 
 
 @pytest.fixture(autouse=True)
+def _no_drain_outlives_a_test():
+    """A replace announces a drain its exiting process never withdraws. With
+    `os._exit` stubbed it would answer yes for every later test on the worker,
+    whose replies then close their connections."""
+    from cswap_pin import proxy as pin_proxy
+
+    def clear():
+        with pin_proxy._DRAINING_LOCK:
+            pin_proxy._DRAINING_DEPTH.clear()
+
+    clear()
+    yield
+    clear()
+
+
+@pytest.fixture(autouse=True)
 def _close_sockets_the_test_left_open():
     """Close every socket a test opened, so its accept loop ends with it.
 
