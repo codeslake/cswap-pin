@@ -41406,3 +41406,33 @@ def test_a_carry_that_waited_for_another_starts_its_own_clock(
     assert held.wait(5)
     assert pp._carry_out(certdir) == 2
     assert received() == ["A", "B"]
+
+
+def test_an_orphan_under_a_new_holder_carries_before_its_drain(
+        monkeypatch, _a_carry_of_two):
+    """The hand-down there releases without carrying, so the watcher sends the
+    bodies itself and owes nothing once it drains."""
+    from cswap_pin import proxy as pp
+
+    certdir, received = _a_carry_of_two
+    server = pp.PinProxy(certdir=certdir, pin_token_provider=lambda: None)
+    owed = []
+    monkeypatch.setattr(server, "await_inflight",
+                        lambda budget: owed.append(server._carry_owed))
+
+    def leave(code):
+        raise SystemExit(code)
+
+    for name, value in (
+            ("held_by_a_holder", lambda *a: False),
+            ("_orphaned_from_its_holder", lambda *a: True),
+            ("_holder_owns", lambda *a, **k: True),
+            ("_successor_serves_the_port", lambda *a: True)):
+        monkeypatch.setattr(pp, name, value)
+    monkeypatch.setattr(os, "_exit", leave)
+    with pytest.raises(SystemExit):
+        pp._watch_own_code(
+            server, "1", "a@b.c", certdir, threading.Event(),
+            lambda *a: None, interval=0.01, _own_fingerprint="never-matches")
+    assert received() == ["A", "B"]
+    assert owed == [False]

@@ -3727,6 +3727,7 @@ _affinity_carry = {"sent": 0, "landed": 0}
 # Held by a carry for its whole send, and taken before `_affinity_lock` by
 # whoever empties the bodies, so none goes unsent. Reentrant: a signal teardown
 # can land in a carry of its own thread.
+# But the request path's switch-off clear takes only `_affinity_lock`: no wait.
 _carry_lock = threading.RLock()
 # The ping forms the sandbox measured safe ("full": the session's last body, the
 # whole history; "rebuilt": a `message-threads-` session's whole history, which
