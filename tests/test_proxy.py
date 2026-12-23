@@ -41185,3 +41185,158 @@ def test_the_host_has_the_strategy_bar_hook():
 
     assert callable(getattr(autoswitch, "proactive_switch_bar_pct", None))
     assert callable(getattr(autoswitch, "last_engine_switch", None))
+
+
+_ARENA_PROBE = """
+import ctypes, sys, threading
+from cswap_pin import proxy
+if sys.argv[2] == "cap":
+    proxy._cap_malloc_arenas()
+gate = threading.Barrier(32)
+def work():
+    gate.wait()  # all 32 alive at once, so each takes an arena of its own
+    held = [bytes(64 << 10) for _ in range(8)]  # under M_MMAP_THRESHOLD
+    gate.wait()
+threads = [threading.Thread(target=work) for _ in range(32)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+libc = ctypes.CDLL(None)
+libc.fopen.restype = ctypes.c_void_p
+out = ctypes.c_void_p(libc.fopen(sys.argv[1].encode(), b"w"))
+libc.malloc_info(0, out)
+libc.fclose(out)
+"""
+
+
+@pytest.mark.skipif("CS_GNU_LIBC_VERSION" not in getattr(os, "confstr_names", {}),
+                    reason="arenas are glibc's")
+def test_the_daemon_holds_glibc_to_four_arenas(tmp_path):
+    import subprocess
+    import sys
+
+    from cswap_pin import proxy as pp
+
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("MALLOC_ARENA_MAX", "GLIBC_TUNABLES")}
+    env["PYTHONPATH"] = str(Path(pp.__file__).parents[1])
+    arenas = {}
+    for mode in ("cap", "bare"):
+        out = tmp_path / f"{mode}.xml"
+        subprocess.run([sys.executable, "-c", _ARENA_PROBE, str(out), mode],
+                       env=env, check=True, timeout=60)
+        arenas[mode] = out.read_text().count("<heap nr=")
+    assert arenas["cap"] <= 4 < arenas["bare"], arenas
+
+
+def test_daemon_main_caps_the_arenas_before_anything_else(monkeypatch, tmp_path):
+    from cswap_pin import proxy as pp
+
+    calls = []
+
+    def stop(name):
+        raise RuntimeError(name)
+
+    monkeypatch.setattr(pp, "_cap_malloc_arenas", lambda: calls.append("cap"))
+    monkeypatch.setattr(pp, "_raise_nofile_soft_limit",
+                        lambda: calls.append("nofile"))
+    monkeypatch.setattr(pp, "require", stop)
+    with pytest.raises(RuntimeError):
+        pp.daemon_main("1", "a@b.c", tmp_path)
+    assert calls == ["cap", "nofile"]
+
+
+def _a_kept_body():
+    return [[], b"body", 3600.0, 0, time.monotonic(), 0, None, "/v1/messages",
+            "tok", "full", None, None]
+
+
+@pytest.mark.parametrize("cdll", ["no symbols", "no dlopen"])
+def test_a_libc_without_mallopt_or_malloc_trim_is_a_quiet_no_op(monkeypatch, cdll):
+    import ctypes
+
+    from cswap_pin import proxy as pp
+
+    def load(name):
+        if cdll == "no dlopen":
+            raise OSError("no such library")
+        return types.SimpleNamespace()
+
+    monkeypatch.setattr(ctypes, "CDLL", load)
+    monkeypatch.setattr(pp, "_affinity_last", {"S": _a_kept_body()})
+    pp._cap_malloc_arenas()
+    pp._give_back_memory(types.SimpleNamespace(_carry_owed=False))
+    assert not pp._affinity_last, "the bodies go whatever the libc"
+
+
+def test_bodies_still_owed_to_the_successor_are_not_dropped(monkeypatch):
+    from cswap_pin import proxy as pp
+
+    trimmed = []
+    monkeypatch.setattr(pp, "_glibc", lambda: types.SimpleNamespace(
+        malloc_trim=trimmed.append))
+    monkeypatch.setattr(pp, "_affinity_last", {"S": _a_kept_body()})
+    pp._give_back_memory(types.SimpleNamespace(_carry_owed=True))
+    assert "S" in pp._affinity_last and not trimmed
+
+
+@pytest.mark.parametrize("site", [
+    "to the caller", "a successor serves", "asked the holder",
+    "orphan under a new holder", "hand-down"])
+def test_a_handover_carries_the_bodies_then_drops_them_then_drains(
+        monkeypatch, tmp_path, site):
+    """Every handover drain: a site that drops before it carries loses the
+    conversations, one that never drops keeps them for hours."""
+    from cswap_pin import proxy as pp
+
+    events = []
+
+    class Server:
+        def release_listener(self, hand_down=False):
+            # the real one carries here itself, except on a hand-down
+            events.append("release" if hand_down else "carry")
+            self._carry_owed = hand_down
+            return 7 if hand_down else None
+
+        def await_inflight(self, budget):
+            events.append("drain")
+
+    def leave(code):
+        raise SystemExit(code)
+
+    held = site in ("to the caller", "a successor serves", "asked the holder")
+    for name, value in (
+            ("held_by_a_holder", lambda *a: held),
+            ("_holder_pid", lambda *a: 1234),
+            ("_waiting_caller", lambda *a: None),
+            ("_orphaned_from_its_holder",
+             lambda *a: site == "orphan under a new holder"),
+            ("_holder_owns", lambda *a, **k: True),
+            ("_successor_serves_the_port",
+             lambda *a: site != "asked the holder"),
+            ("successor_in_flight", lambda *a: None),
+            ("_await_successor_state", lambda *a, **k: True),
+            ("_pid_alive", lambda *a: True),
+            ("_ASK_SETTLE_SECONDS", 0),
+            ("_spawn_daemon", lambda *a, **k: 1234),
+            ("_carry_out", lambda certdir: events.append("carry")),
+            ("_held_clear", lambda why: events.append("drop")),
+            ("_glibc", lambda: types.SimpleNamespace(
+                malloc_trim=lambda pad: events.append("trim")))):
+        monkeypatch.setattr(pp, name, value)
+    monkeypatch.setattr(os, "kill", lambda *a: None)
+    monkeypatch.setattr(os, "_exit", leave)
+    monkeypatch.delenv(pp._SELF_HEAL_ENV, raising=False)
+    with contextlib.suppress(SystemExit):
+        if site == "to the caller":
+            pp._hand_over_to_the_caller(Server(), tmp_path)
+        else:
+            pp._watch_own_code(
+                Server(), "1", "a@b.c", tmp_path, threading.Event(),
+                lambda *a: None, interval=0.01,
+                _own_fingerprint="never-matches")
+    want = ["carry", "drop", "trim", "drain"]
+    if site in ("orphan under a new holder", "hand-down"):
+        want.insert(0, "release")
+    assert events == want, events

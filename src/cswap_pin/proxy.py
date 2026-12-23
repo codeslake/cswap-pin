@@ -22,6 +22,7 @@ import copy
 import datetime as _dt
 import errno
 import functools
+import gc
 import glob
 import hashlib
 import inspect
@@ -17367,6 +17368,7 @@ def _hand_over_to_the_caller(server, certdir: Path) -> None:
         return
     _log_lifecycle("the caller's lineage is serving -- leaving it the port")
     server.release_listener()
+    _give_back_memory(server)
     server.await_inflight(_HANDOVER_DRAIN_SECONDS)
     os._exit(0)
 
@@ -17767,6 +17769,7 @@ def _watch_own_code(
                         "finish what we hold"
                     )
                     server.release_listener()
+                    _give_back_memory(server)
                     server.await_inflight(_HANDOVER_DRAIN_SECONDS)
                     os._exit(0)
                 # A SUCCESSOR THE HOLDER IS STILL BOOTING IS NOT ASKED FOR
@@ -17805,6 +17808,7 @@ def _watch_own_code(
                     with contextlib.suppress(Exception):  # never costs the leave
                         _carry_out(certdir)
                     setattr(server, "_carry_owed", False)
+                    _give_back_memory(server)
                     server.await_inflight(_HANDOVER_DRAIN_SECONDS)
                     os._exit(0)
                 # THE WAIT ENDS BY THE CLOCK, NOT BY `attempts` (T3169).
@@ -17994,6 +17998,7 @@ def _watch_own_code(
                 # THE SUCCESSOR IS ALREADY SERVING, so this wait is free —
                 # see `_HANDOVER_DRAIN_SECONDS`. Thirty seconds here cut 16
                 # mid-response replies on this box.
+                _give_back_memory(server)
                 server.await_inflight(_HANDOVER_DRAIN_SECONDS)
                 # 0, NOT 75: the successor is already serving on this
                 # socket. 75 would make the holder spawn a SECOND one.
@@ -18098,6 +18103,7 @@ def _watch_own_code(
                 with contextlib.suppress(Exception):  # never costs the handover
                     _carry_out(certdir)
                 setattr(server, "_carry_owed", False)
+                _give_back_memory(server)
                 # THE PORT NEVER LEFT: the listening socket went down by fd,
                 # so arrivals queue in the backlog the whole time this waits.
                 server.await_inflight(_HANDOVER_DRAIN_SECONDS)
@@ -19075,6 +19081,61 @@ def _raise_nofile_soft_limit() -> None:
     _log_lifecycle(f"nofile before {had} after {now}{why}")
 
 
+_M_ARENA_MAX = -8  # mallopt's parameter, <malloc.h>
+_MALLOC_ARENAS = 4
+
+
+def _glibc():
+    """This process's glibc through ctypes, else None. `gnu_get_libc_version`
+    is a symbol glibc alone exports, so macOS and musl answer None."""
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None)
+        libc.gnu_get_libc_version
+    except Exception:  # noqa: BLE001
+        return None
+    return libc
+
+
+def _cap_malloc_arenas() -> None:
+    """At most `_MALLOC_ARENAS` glibc arenas. glibc allows 8 a core (384 on a
+    48-core host) and a request thread that held a body of megabytes leaves its
+    arena's memory behind: a daemon held 4.8 GB, 98% of it in arenas. Before any
+    thread starts. Never raises; without glibc a no-op."""
+    with contextlib.suppress(Exception):
+        _glibc().mallopt(_M_ARENA_MAX, _MALLOC_ARENAS)
+
+
+def _resident() -> str:
+    """This process's resident and swapped memory, "" without /proc."""
+    try:
+        with open("/proc/self/status") as f:
+            return ", ".join(" ".join(line.split()) for line in f
+                             if line.startswith(("VmRSS:", "VmSwap:")))
+    except OSError:
+        return ""
+
+
+def _give_back_memory(server) -> None:
+    """A process that handed its port over relays its streams for hours and
+    takes on nothing new: drop the kept bodies (the successor has them) and
+    give the freed pages back to the system. Nothing while `_carry_owed`: the
+    successor has not had them yet. Never raises."""
+    if getattr(server, "_carry_owed", False):
+        return
+    with contextlib.suppress(Exception):
+        before = _resident()
+        with _affinity_lock:
+            _held_clear("handed over")
+        gc.collect()
+        with contextlib.suppress(Exception):
+            _glibc().malloc_trim(0)
+        if before:
+            _log_lifecycle(
+                f"gave memory back for the drain: {before} -> {_resident()}")
+
+
 def daemon_main(account_num: str, email: str, certdir: Path) -> None:
     """Entry point for the detached proxy process (``-m claude_swap.pin_proxy``).
 
@@ -19086,6 +19147,7 @@ def daemon_main(account_num: str, email: str, certdir: Path) -> None:
     probe, and self-terminates when the last refcount holder closes the FIFO
     (idle teardown).
     """
+    _cap_malloc_arenas()  # first: it only holds before a thread exists
     _raise_nofile_soft_limit()
     ClaudeAccountSwitcher = require("switcher").ClaudeAccountSwitcher
 
