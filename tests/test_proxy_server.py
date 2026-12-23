@@ -2713,12 +2713,9 @@ class TestLoopbackChainTrust:
         ensure_ca(foreign, "api.anthropic.com")
         upstream = _FakeUpstream(foreign)  # cert the pin proxy cannot trust
 
-        # A loopback chain that is recorded but NOT listening: bind a port,
-        # learn it, close it. The hint stays loopback; the dial must fail.
-        probe = socket.socket()
-        probe.bind(("127.0.0.1", 0))
-        dead_port = probe.getsockname()[1]
-        probe.close()
+        # A loopback chain that is recorded but NOT listening. The hint stays
+        # loopback; the dial must fail.
+        dead_port = 1  # refused on Darwin too (`_dead_port`)
 
         proxy = PinProxy(
             certdir=certdir,
@@ -3553,10 +3550,7 @@ class TestPinTimeHopTrust:
     ):
         from cswap_pin import proxy
 
-        probe = socket.socket()
-        probe.bind(("127.0.0.1", 0))
-        dead = probe.getsockname()[1]
-        probe.close()
+        dead = 1  # refused on Darwin too (`_dead_port`)
         monkeypatch.setattr(proxy, "_LOOPBACK", frozenset())
         proxy.write_upstream_hint(certdir, f"http://127.0.0.1:{dead}")
         msg = proxy.hop_trust_problem(certdir)
@@ -9362,10 +9356,9 @@ class TestHealthEndpoint:
         """
         from cswap_pin.proxy import PinProxy, write_upstream_hint
 
-        # Two ports nothing listens on. The fake dial keys on them, so they
-        # only have to be distinct and unused.
-        _s = socket.socket(); _s.bind(("127.0.0.1", 0)); dead_port = _s.getsockname()[1]; _s.close()
-        _s = socket.socket(); _s.bind(("127.0.0.1", 0)); live_port = _s.getsockname()[1]; _s.close()
+        # Never dialled: the fake dial keys on these, so they only have to be
+        # distinct.
+        dead_port, live_port = 1, 2
 
         proxy = PinProxy(
             certdir=certdir,
@@ -9711,10 +9704,8 @@ class TestKeepAlive:
     def case_a_departing_daemon_closes_after_a_dead_chain_503(self, certdir):
         import cswap_pin.proxy as pp
 
-        dead = socket.socket()
-        dead.bind(("127.0.0.1", 0))
-        pp.write_upstream_hint(certdir, f"http://127.0.0.1:{dead.getsockname()[1]}")
-        dead.close()
+        # Port 1: refused on Darwin too (`TestChainRediscovery._dead_port`).
+        pp.write_upstream_hint(certdir, "http://127.0.0.1:1")
         self._closes_once_draining(
             certdir,
             pp.PinProxy(certdir=certdir, pin_token_provider=lambda: None,
