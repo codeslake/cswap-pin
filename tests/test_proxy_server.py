@@ -4856,8 +4856,9 @@ class TestChainRediscovery:
 
         A dial to it fails on both CI kernels, but not alike: Linux refuses
         it, Darwin times out (measured, `_held_port_refuses` in
-        tests/test_proxy.py, T2554). A case that needs a REFUSED dial takes
-        port 1.
+        tests/test_proxy.py, T2554). A case whose proxy dials the port as a
+        chain hop takes port 1 instead, refused on both: that timeout is the
+        whole connect budget, which conftest raises to 10 s.
 
         Closed, the number went back to the kernel, where another xdist
         worker's `bind(0)` could take it. The dial then succeeded, no hop was
@@ -5215,7 +5216,7 @@ class TestChainRediscovery:
         """
         from cswap_pin.proxy import PinProxy, write_upstream_hint
 
-        dead = self._dead_port()
+        dead = 1  # refused on Darwin too (`_dead_port`)
         write_upstream_hint(certdir, f"http://127.0.0.1:{dead}")
         monkeypatch.delenv("CSWAP_PIN_ALLOW_DIRECT", raising=False)
         proxy = PinProxy(
@@ -5248,7 +5249,7 @@ class TestChainRediscovery:
         finally:
             proxy.stop()
         lines = buf.getvalue().splitlines()
-        unusable = [i for i, l in enumerate(lines) if f"{dead} unusable" in l]
+        unusable = [i for i, l in enumerate(lines) if f":{dead} unusable" in l]
         refused = [i for i, l in enumerate(lines) if "egress REFUSED" in l]
         assert unusable, f"no hop-unusable line at all: {buf.getvalue()!r} {resp!r}"
         assert refused, f"no REFUSED line at all: {buf.getvalue()!r}"
@@ -5267,7 +5268,7 @@ class TestChainRediscovery:
         log above it."""
         from cswap_pin.proxy import PinProxy, write_upstream_hint
 
-        dead = self._dead_port()
+        dead = 1  # refused on Darwin too (`_dead_port`)
         write_upstream_hint(certdir, f"http://127.0.0.1:{dead}")
         monkeypatch.delenv("CSWAP_PIN_ALLOW_DIRECT", raising=False)
         proxy = PinProxy(
@@ -5297,7 +5298,7 @@ class TestChainRediscovery:
         finally:
             proxy.stop()
         lines = buf.getvalue().splitlines()
-        unusable = [i for i, l in enumerate(lines) if f"{dead} unusable" in l]
+        unusable = [i for i, l in enumerate(lines) if f":{dead} unusable" in l]
         refused = [i for i, l in enumerate(lines) if "egress REFUSED" in l]
         assert unusable, f"no hop-unusable line at all: {buf.getvalue()!r}"
         assert refused, f"no REFUSED line at all: {buf.getvalue()!r}"
@@ -5871,7 +5872,7 @@ class TestChainRediscovery:
         """
         from cswap_pin.proxy import PinProxy, write_upstream_hint
 
-        dead = self._dead_port()
+        dead = 1  # refused on Darwin too (`_dead_port`)
         # The hop BEHIND the dead one. A blind tunnel is opaque by
         # definition, so the discriminator is whether this hop is DIALLED at
         # all — not what comes back through it.
@@ -5932,7 +5933,7 @@ class TestChainRediscovery:
         """
         from cswap_pin.proxy import PinProxy, write_upstream_hint
 
-        dead = self._dead_port()
+        dead = 1  # refused on Darwin too (`_dead_port`)
         inner = _LoopbackConnectProxy(("127.0.0.1", 1))
         proxy = None
         try:
