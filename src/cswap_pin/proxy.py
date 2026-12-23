@@ -28404,6 +28404,27 @@ def _switch_takes_refused() -> bool:
     return _switch_takes("current_refused")
 
 
+def _report_entry():
+    """cswap's `autoswitch.report_reply`, which takes a limit or a refusal and
+    decides about the active account itself; None on a host without it."""
+    try:
+        return getattr(require("autoswitch"), "report_reply", None)
+    except Exception:  # noqa: BLE001 (never let this break the relay)
+        return None
+
+
+def _marked_walled(num: str) -> "bool | None":
+    """Whether cswap's own store holds slot ``num`` at its limit. Store rows
+    only. A missing or corrupt usage file reads as not marked (False); None on
+    a roster or host failure."""
+    try:
+        sw = require("switcher").ClaudeAccountSwitcher()
+        entry = sw.usage_entries_by_account(fetch=set())[num]
+        return bool(getattr(entry, "walled", False))
+    except Exception:  # noqa: BLE001 (never let this break the relay)
+        return None
+
+
 def _refusal_exclude(slot: str) -> frozenset:
     """``slot`` and every slot still inside the bar: the `exclude` of a
     refusal `switch()`. Writes nothing. Call under `_walled_switch_lock`."""
@@ -28527,12 +28548,14 @@ _WALL_RELAY_MAX_S = 2100.0
 # 0.0 when it is not (or nothing about its return could be proved), and the
 # `unified-representative-claim` that goes with it, `five_hour` ("Session
 # limit") or `seven_day` ("Weekly limit"), the window limiting the account
-# that sets the reset. ONE tuple, assigned once at each write and loaded once
-# at the read, so a relay never pairs one decision's reset with another's
-# claim. Written ONLY inside
+# that sets the reset. On a `report_reply` host `until` may instead be cswap's
+# answer or a look-again time within `_EXHAUSTED_RESET_CAP_S`, and the claim
+# is then only the store's best guess. ONE tuple, assigned once at each write
+# and loaded once at the read, so a relay never pairs one write's reset with
+# another's claim. Written ONLY inside
 # `_switch_off_walled_account`, under `_walled_switch_lock`, after the
-# `switch()` call whose verdict this is about — a debounced repeat and the
-# per-session stale-bearer early return read whatever the last decision
+# `switch()` call or report whose verdict this is about: a debounced repeat and
+# the per-session stale-bearer early return read whatever the last decision
 # wrote and never recompute it. `_relay_response`'s `_wall_relay` branch is
 # the only reader; this value is stored uncapped when every blocked slot
 # proved its own reset (see `_fleet_earliest_provable_reset`), and each
@@ -28631,6 +28654,15 @@ def _switch_off_walled_account(
     kind: str = "wall", heads: "dict[bytes, bytes] | None" = None,
 ) -> bool:
     """Switch cswap off the account that just 429'd, at most once per wall.
+
+    WHO DECIDES: on a host with `autoswitch.report_reply` (`_report_entry`),
+    cswap. The pin reports what it saw about the live account, never calls
+    `switch()`, and relays the answer; "switched" below then reads "cswap
+    moved". The pin does not read headroom there, a later refusal is reported
+    again, a re-decide needs no `exclude`, and cswap's mark alone says whether
+    the live account is known full (`_walled_slots` only on a roster or host
+    failure). A host without the entry is switched by the pin, as the rest of
+    this says.
 
     ``kind="grant"`` is the same guard for an access-grant 403 on a healthy
     bearer (see `_grant_refusal`), with ``reset`` the memo key
@@ -28779,6 +28811,7 @@ def _switch_off_walled_account(
     # that account's, and the lock is held across `switch()`, so `cswap move`
     # can commit while this thread waits for it.
     seen_who = _slot_occupant(slot) if slot is not None else None
+    report = _report_entry()
     with _walled_switch_lock:
         # A SLOT NUMBER STANDS FOR AN ACCOUNT ONLY WHILE THE SAME ONE HOLDS
         # IT: a slot `cswap move` gave to another account loses its memos
@@ -28859,20 +28892,25 @@ def _switch_off_walled_account(
                 # `>=`: a tie is this same request's own read, not a later
                 # one, and must debounce like any other.
                 redecide = (ok and slot is not None and seen_at > decided_at
-                            and _switch_takes_exclude())
-                if not redecide:
+                            and (report is not None or _switch_takes_exclude()))
+                # cswap acts on each report once: a later refusal of the live
+                # bearer is another one to report.
+                again = (report is not None and grant and not ok
+                         and token == live and seen_at > decided_at)
+                if not (redecide or again):
                     log(
                         f"{said} — debounced repeat of {ident}="
                         f"{reset.decode('latin1', 'replace')}, relaying "
                         f"{'a 401' if ok else relay_no}"
                     )
                     return ok
-                log(
-                    f"{said} — {ident}="
-                    f"{reset.decode('latin1', 'replace')} is on slot "
-                    f"{slot} again after the pin switched off it; "
-                    "re-deciding"
-                )
+                if redecide:
+                    log(
+                        f"{said} — {ident}="
+                        f"{reset.decode('latin1', 'replace')} is on slot "
+                        f"{slot} again after the pin switched off it; "
+                        "re-deciding"
+                    )
                 # Falls through to the ordinary decision path below.
             # The negative's short expiry passed: treat this wall as unseen.
         # NO SWITCH IS NEEDED WHEN THE HOST HAS ALREADY MOVED. `switch()`
@@ -28929,19 +28967,28 @@ def _switch_off_walled_account(
                 # every slot still inside the pin's bar, never the live one,
                 # so cswap marks them and leaves the live account where it
                 # is (no usage fetch, no probe, no credential write).
-                if _refused_slots.get(slot, 0.0) > time.time():
+                # A report made while this request waited may have moved cswap
+                # off `slot`: what is known of it then says nothing about the
+                # live account. An unreadable look leaves it standing.
+                if _refused_slots.get(slot, 0.0) > time.time() and (
+                        report is None or _live_account_slot() in (None, slot)):
                     log(
                         f"{said} — the live slot is itself refused, relaying "
                         f"{relay_no}")
                     return False
                 if (straggler is not None
                         and _refused_slots.get(straggler, 0.0) <= time.time()):
-                    marked = _refusal_exclude(straggler)
+                    marked = (_refusal_exclude(straggler) if report is None
+                              else frozenset({straggler}))
                     try:
-                        require("switcher").ClaudeAccountSwitcher().switch(
-                            strategy="best", json_output=True,
-                            models=("all",), current_refused=True,
-                            exclude=marked)
+                        sw = require("switcher").ClaudeAccountSwitcher()
+                        if report is None:
+                            sw.switch(
+                                strategy="best", json_output=True,
+                                models=("all",), current_refused=True,
+                                exclude=marked)
+                        else:
+                            report(sw, straggler, "refused")
                         _mark_refused(marked)
                     except Exception as exc:  # noqa: BLE001 — never break the relay
                         log(
@@ -28957,7 +29004,17 @@ def _switch_off_walled_account(
             # later than this record's clear time, so one extra switch() can
             # still run across a pin-recorded clear -- at most 2 per key per
             # `_WALLED_SWITCH_RAISE_TTL`.
-            walled = not grant and _walled_slots.get(slot, 0.0) > time.time()
+            # On a `report_reply` host cswap's mark decides: the pin's record
+            # outlives a mark cswap lifted, so it answers only on a roster or
+            # host failure. A missing or corrupt usage file reads as not
+            # marked.
+            walled = False
+            if not grant:
+                mark = None if report is None else _marked_walled(slot)
+                walled = (_walled_slots.get(slot, 0.0) > time.time()
+                          if mark is None else mark)
+            if walled and report is not None:  # the refusal's second look
+                walled = _live_account_slot() in (None, slot)
             if walled:
                 cap_epoch = _walled_slots.get(slot)
             # UNKNOWN HEADROOM NO LONGER FAILS CLOSED HERE. It used to: a
@@ -28972,7 +29029,9 @@ def _switch_off_walled_account(
             # reading exactly as it would on a good one, and a KNOWN wall
             # (this daemon's own, or cswap's persisted one) still fails
             # closed via `headroom <= 0`.
-            headroom = (None if walled or grant else
+            # On a `report_reply` host no headroom is read: 100% is no wall
+            # seen on the wire, and the retry brings the live account's own 429.
+            headroom = (None if walled or grant or report is not None else
                         _cached_live_account_headroom(reset, slot))
             if not walled and (headroom is None or headroom > 0):
                 # `:.3g`, NOT `:.0f`. The band this branch is least obvious in
@@ -28981,10 +29040,12 @@ def _switch_off_walled_account(
                 # contradicting the decision it was recording.
                 log(
                     f"{said} — the client's bearer is no longer "
-                    "the live account, which has "
-                    + (f"{headroom:.3g}% headroom"
-                       if headroom is not None else "no reading yet, but is "
-                       f"not known {'refused' if grant else 'walled'}")
+                    "the live account, which "
+                    + (f"has {headroom:.3g}% headroom"
+                       if headroom is not None else
+                       ("has no reading yet, but is " if report is None
+                        else "is ")
+                       + f"not known {'refused' if grant else 'walled'}")
                     + "; relaying a 401 so the client rebuilds onto it, "
                     f"without switching{sess}"
                 )
@@ -29048,6 +29109,81 @@ def _switch_off_walled_account(
                 _walled_slots[slot] = float(reset)
             except ValueError:
                 pass
+        if report is not None:
+            # Only what the pin saw about the live account is reported.
+            unknown = slot is None or stale
+            told = not unknown and not (token and live and token != live)
+            moved, until = False, None
+            if told:
+                try:
+                    sw = require("switcher").ClaudeAccountSwitcher()
+                    if grant:
+                        answer = report(sw, slot, "refused")
+                        _mark_refused(frozenset({slot}))
+                    else:
+                        try:
+                            own = float(reset)
+                        except ValueError:
+                            own = math.nan
+                        # An unreadable live bearer: this may be another
+                        # account's wall, and a mark that names a window is
+                        # harder to lift.
+                        claim = heads.get(
+                            b"anthropic-ratelimit-unified-representative-claim"
+                        ) if live else None
+                        answer = report(
+                            sw, slot, "limit",
+                            reset=own if math.isfinite(own) else None,
+                            claim=claim.decode("latin1") if claim else None)
+                    moved, until = bool(answer["moved"]), answer["until"]
+                    shown = "-" if until is None else time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(until))
+                except Exception as exc:  # noqa: BLE001 (never break the relay)
+                    log(
+                        f"{said}: the report to cswap raised "
+                        f"{exc.__class__.__name__}, relaying {relay_no}")
+                    if not grant:
+                        _fleet_exhausted = _FLEET_OPEN
+                    _remember_walled_switch(key, False)
+                    return False
+            if moved and not grant:
+                _fleet_exhausted = _FLEET_OPEN
+            # With the live slot unknown, an earlier answer's time still ahead
+            # is only bounded: longer, it may hold a session asleep while an
+            # account serves.
+            elif not grant and unknown and _fleet_exhausted[0] > time.time():
+                earlier, claim = _fleet_exhausted
+                _fleet_exhausted = (
+                    min(earlier, time.time() + _EXHAUSTED_RESET_CAP_S), claim)
+            elif not grant and (until is not None
+                                or _fleet_exhausted[0] <= time.time()):
+                earliest, _, claim = _fleet_earliest_provable_reset()
+                if until is None and earliest is not None:
+                    # Nobody said the fleet is full: look again within the cap.
+                    until = min(earliest, time.time() + _EXHAUSTED_RESET_CAP_S)
+                _fleet_exhausted = (
+                    _FLEET_OPEN if until is None else (until, claim))
+            if not told:
+                # No verdict to remember: nothing was asked of cswap.
+                why = ("the live slot is unknown, nothing reported to cswap"
+                       if unknown else
+                       "nothing to report on the active account")
+                log(f"{said}: {why}, relaying {relay_no}")
+                return False
+            if moved:
+                log(
+                    f"{said}: "
+                    f"{'refused account' if grant else 'walled account'} "
+                    "switched off by cswap, relaying a 401")
+            else:
+                log(
+                    f"{said}: reported to cswap, which keeps the active "
+                    f"account (until={shown}), relaying {relay_no}")
+            _remember_walled_switch(key, moved)
+            if moved and landed_key is not None:
+                _walled_switch_seen_by_session[landed_key] = (
+                    time.monotonic() + _WALLED_SWITCH_RAISE_TTL)
+            return moved
         try:
             switcher = require("switcher")
             # NOT `switch_off_at_limit_account`, which passes no `models` and
@@ -29692,7 +29828,7 @@ def _relay_response(
             and not (reject_on_auth_error or affinity)
             and _model_route(path or "")
             and not _status_has_no_body(status_line, method)
-            and _switch_takes_refused()):
+            and (_switch_takes_refused() or _report_entry())):
         rest, _grant = _grant_refusal(up, lines, rest)
         _token = _bearer(auth)
         if _grant and _token:
