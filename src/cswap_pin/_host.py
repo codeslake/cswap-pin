@@ -6,7 +6,7 @@ So it needs part of cswap's internals — but "needs part of" is exactly the
 coupling that made splitting the two hard in the first place, and an import
 scattered across 2800 lines is a dependency nobody can see the shape of.
 
-This module IS that shape. Eight symbols, eight modules, listed once:
+This module IS that shape. Symbols and modules, listed once:
 
     paths.get_global_config_path      where the env block lives
     paths.get_claude_config_home      the config dir root
