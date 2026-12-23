@@ -9792,6 +9792,73 @@ def set_pin(
     return True, f"Pinned the cloud account (RC/artifacts) to {email}"
 
 
+def _daemon_can_pin(port: int, *, timeout: float) -> tuple[bool | None, str]:
+    """`/health`'s serving verdict for `pin_state`, and the reason for it.
+
+    None is "cannot tell" (unreachable, non-JSON, no `can_pin`). The reason
+    travels with the verdict because the causes of a False have different
+    repairs. A stall past `_MINT_STALL_WEDGE_S` is False before `can_pin` is
+    read, as in `_serving_can_pin`: the mint lock forces `can_pin` true while
+    busy.
+
+    ``port`` already passed a raw connect, so a timeout or a disconnect here is
+    a daemon that accepted TCP and never answered: a wedge, not "no verdict".
+    """
+    import http.client
+
+    try:
+        # DIRECT: the default opener reads `http_proxy`/`no_proxy`, and a
+        # host's proxy chain has no reason to exempt 127.0.0.1.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(
+                f"http://127.0.0.1:{port}/health", timeout=timeout) as resp:
+            body = resp.read()
+    except (TimeoutError, http.client.RemoteDisconnected):
+        return False, "accepted a connection but never answered /health"
+    except Exception:  # noqa: BLE001 -- unreachable: no verdict
+        return None, "the daemon is unreachable"
+    try:
+        data = json.loads(body.decode())
+    except Exception:  # noqa: BLE001 -- malformed: no verdict
+        data = None
+    if not isinstance(data, dict):
+        return None, "/health returned unparseable JSON"
+    if _mint_stalled(data):
+        return False, (f"mint stalled {data['mint_stalled_s']:.0f}s past the "
+                       f"{_MINT_STALL_WEDGE_S:.0f}s wedge")
+    can_pin = data.get("can_pin")
+    if can_pin is None:
+        return None, "/health carries no can_pin verdict"
+    return can_pin, ("can_pin=true" if can_pin else "can_pin=false")
+
+
+def pin_state(switcher, *, connect_timeout: float = 2.0) -> tuple[str, str]:
+    """``cswap pin --state``'s verdict and detail: OK / NOT-OK / UNKNOWN.
+
+    The wiring half is the host's `_dead_wired_configs`, the staleness verdict
+    `--ensure` clears on. The daemon is asked only where `serving_port` found
+    one. With nothing served, a pin still RECORDED is NOT-OK: `--ensure` clears
+    a dead wiring without touching the record. A served daemon that cannot say
+    is UNKNOWN, not NOT-OK, which is the point of the verb. A raise propagates
+    to the caller.
+    """
+    host = require("pin")
+    dead = host._dead_wired_configs(switcher, connect_timeout=connect_timeout)
+    if dead:
+        return "NOT-OK", f"{len(dead)} wired config(s) not answering on their own port"
+    port = host.serving_port(switcher, connect_timeout=connect_timeout)
+    if port is None:
+        if host._pinned_email_now(switcher) is not None:
+            return "NOT-OK", "a pin is recorded but nothing is wired or serving"
+        return "OK", "nothing wired, nothing served"
+    can_pin, why = _daemon_can_pin(port, timeout=connect_timeout)
+    if can_pin is None:
+        return "UNKNOWN", f"the daemon on port {port} gave no verdict on /health ({why})"
+    if can_pin:
+        return "OK", f"serving on port {port}, {why}"
+    return "NOT-OK", f"serving on port {port}, {why}"
+
+
 def pin_run(switcher, account: str | None) -> int:
     """The show and set arms of ``cswap pin``: the exit code, the text printed.
 

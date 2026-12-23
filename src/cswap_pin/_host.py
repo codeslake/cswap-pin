@@ -20,7 +20,9 @@ This module IS that shape. Eight symbols, eight modules, listed once:
     oauth                             token extraction and refresh
     claude_locks.claude_config_lock   serialize config rewrites
     pin                               cswap's identity readers over its own
-                                      backup store, for set/show/re-pin
+                                      backup store, for set/show/re-pin, and its
+                                      wiring, served-port and pin-record
+                                      readers, for --state
     printer                           accent, dimmed, warning: the CLI's styling
 
 Two rules follow from putting it here:
