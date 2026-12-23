@@ -41281,62 +41281,156 @@ def test_bodies_still_owed_to_the_successor_are_not_dropped(monkeypatch):
     assert "S" in pp._affinity_last and not trimmed
 
 
-@pytest.mark.parametrize("site", [
-    "to the caller", "a successor serves", "asked the holder",
-    "orphan under a new holder", "hand-down"])
-def test_a_handover_carries_the_bodies_then_drops_them_then_drains(
-        monkeypatch, tmp_path, site):
-    """Every handover drain: a site that drops before it carries loses the
-    conversations, one that never drops keeps them for hours."""
+@pytest.fixture
+def _clean_drain_depth():
+    from cswap_pin import proxy as pp
+
+    def clear():
+        with pp._DRAINING_LOCK:
+            pp._DRAINING_DEPTH.clear()
+
+    clear()
+    yield
+    clear()
+
+
+@pytest.mark.parametrize("drain", [
+    "no cap", "promoted once idle", "promoted while owed", "capped, nobody took over"])
+def test_a_drain_with_no_clock_gives_memory_back_before_its_tunnel_wait(
+        monkeypatch, tmp_path, _clean_drain_depth, drain):
     from cswap_pin import proxy as pp
 
     events = []
 
-    class Server:
-        def release_listener(self, hand_down=False):
-            # the real one carries here itself, except on a hand-down
-            events.append("release" if hand_down else "carry")
-            self._carry_owed = hand_down
-            return 7 if hand_down else None
+    class Pump:
+        pairs = 1
 
-        def await_inflight(self, budget):
-            events.append("drain")
+        def live_pairs(self):
+            return self.pairs
 
-    def leave(code):
-        raise SystemExit(code)
+        def quiet_for(self):
+            events.append("wait")
+            self.pairs = 0
+            return 0.0
 
-    held = site in ("to the caller", "a successor serves", "asked the holder")
+        def release_pairs(self):
+            return 0
+
     for name, value in (
-            ("held_by_a_holder", lambda *a: held),
-            ("_holder_pid", lambda *a: 1234),
-            ("_waiting_caller", lambda *a: None),
-            ("_orphaned_from_its_holder",
-             lambda *a: site == "orphan under a new holder"),
-            ("_holder_owns", lambda *a, **k: True),
-            ("_successor_serves_the_port",
-             lambda *a: site != "asked the holder"),
-            ("successor_in_flight", lambda *a: None),
-            ("_await_successor_state", lambda *a, **k: True),
-            ("_pid_alive", lambda *a: True),
-            ("_ASK_SETTLE_SECONDS", 0),
-            ("_spawn_daemon", lambda *a, **k: 1234),
-            ("_carry_out", lambda certdir: events.append("carry")),
+            ("_PUMP", Pump()),
+            ("_DRAINING_BEAT_SECONDS", 0),
+            ("_superseded_on_the_port",
+             lambda certdir: drain.startswith("promoted")),
             ("_held_clear", lambda why: events.append("drop")),
+            ("gc", types.SimpleNamespace(
+                collect=lambda: events.append("collect"))),
             ("_glibc", lambda: types.SimpleNamespace(
                 malloc_trim=lambda pad: events.append("trim")))):
         monkeypatch.setattr(pp, name, value)
-    monkeypatch.setattr(os, "kill", lambda *a: None)
-    monkeypatch.setattr(os, "_exit", leave)
-    monkeypatch.delenv(pp._SELF_HEAL_ENV, raising=False)
-    with contextlib.suppress(SystemExit):
-        if site == "to the caller":
-            pp._hand_over_to_the_caller(Server(), tmp_path)
-        else:
-            pp._watch_own_code(
-                Server(), "1", "a@b.c", tmp_path, threading.Event(),
-                lambda *a: None, interval=0.01,
-                _own_fingerprint="never-matches")
-    want = ["carry", "drop", "trim", "drain"]
-    if site in ("orphan under a new holder", "hand-down"):
-        want.insert(0, "release")
-    assert events == want, events
+    server = pp.PinProxy(certdir=tmp_path, pin_token_provider=lambda: None)
+    owed = iter([drain == "promoted while owed"])
+    monkeypatch.setattr(server, "_owed_still_moving",
+                        lambda started: next(owed, False))
+    monkeypatch.setattr(server, "_successor_is_due", lambda started: False)
+    server.await_inflight(float("inf") if drain == "no cap" else 30.0)
+    assert events == ([] if drain.startswith("capped")
+                      else ["drop", "collect", "trim", "wait"]), events
+
+
+def test_a_second_release_forgives_no_carry_still_owed(monkeypatch, tmp_path):
+    """A TERM in a hand-down's spawn wait releases again, and its drain must not
+    drop what the successor has not been sent."""
+    from cswap_pin import proxy as pp
+
+    server = pp.PinProxy(certdir=tmp_path, pin_token_provider=lambda: None)
+    server.release_listener(hand_down=True)
+    server.release_listener()
+    monkeypatch.setattr(pp, "_affinity_last", {"S": _a_kept_body()})
+    pp._give_back_memory(server)
+    assert "S" in pp._affinity_last
+
+
+@pytest.fixture
+def _a_carry_of_two(monkeypatch):
+    """Two bodies to carry, and a socket that receives them: (certdir, got)."""
+    import shutil
+
+    from cswap_pin import proxy as pp
+
+    monkeypatch.setattr(pp, "_affinity_last",
+                        {s: _a_kept_body() for s in "AB"})
+    monkeypatch.setattr(pp, "_affinity",
+                        {s: ("tok", time.monotonic()) for s in "AB"})
+    monkeypatch.setattr(pp, "_affinity_idents", {"tok": ("1", "a@b.c")})
+    monkeypatch.setattr(pp, "_affinity_carry", {"sent": 0, "landed": 0})
+    certdir = short_root()
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(str(certdir / ".carry-1.sock"))
+    srv.listen(1)
+    srv.settimeout(10)
+    got = []
+
+    def receive():
+        with contextlib.suppress(OSError):
+            with srv.accept()[0] as conn, conn.makefile("rb") as f:
+                got.extend(f)
+
+    receiver = threading.Thread(target=receive, daemon=True)
+    receiver.start()
+
+    def received():
+        receiver.join(10)
+        return [json.loads(line)["s"] for line in got]
+
+    yield certdir, received
+    srv.close()
+    shutil.rmtree(certdir, ignore_errors=True)
+
+
+@pytest.mark.parametrize("dropper", ["the helper", "the keep-alive tick"])
+def test_bodies_are_not_dropped_while_a_carry_is_sending(
+        monkeypatch, _a_carry_of_two, dropper):
+    from cswap_pin import proxy as pp
+
+    certdir, received = _a_carry_of_two
+    if dropper == "the helper":
+        def drop():
+            pp._give_back_memory(types.SimpleNamespace(_carry_owed=False))
+    else:
+        monkeypatch.setattr(pp, "session_affinity_config", lambda certdir: None)
+        drop = pp.PinProxy(certdir=certdir,
+                           pin_token_provider=lambda: None)._keepalive_tick
+    dropping = threading.Thread(target=drop, daemon=True)
+    real = pp._carry_lines
+
+    def lines():
+        for n, line in enumerate(real()):
+            yield line
+            if not n:
+                dropping.start()
+                dropping.join(0.5)  # returns early only if nothing holds it off
+
+    monkeypatch.setattr(pp, "_carry_lines", lines)
+    assert pp._carry_out(certdir) == 2
+    dropping.join(10)
+    assert received() == ["A", "B"]
+    assert not pp._affinity_last, "dropped once the carry is over"
+
+
+def test_a_carry_that_waited_for_another_starts_its_own_clock(
+        monkeypatch, _a_carry_of_two):
+    from cswap_pin import proxy as pp
+
+    certdir, received = _a_carry_of_two
+    monkeypatch.setattr(pp, "_CARRY_OUT_S", 0.5)
+    held = threading.Event()
+
+    def another():
+        with pp._carry_lock:
+            held.set()
+            time.sleep(0.8)
+
+    threading.Thread(target=another, daemon=True).start()
+    assert held.wait(5)
+    assert pp._carry_out(certdir) == 2
+    assert received() == ["A", "B"]

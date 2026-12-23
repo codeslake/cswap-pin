@@ -3724,6 +3724,10 @@ _CARRY_IN_S = 300.0
 # bodies sent to a successor, and landed from a predecessor, since this process
 # started (`/health` `cache_aware.carry`)
 _affinity_carry = {"sent": 0, "landed": 0}
+# Held by a carry for its whole send, and taken before `_affinity_lock` by
+# whoever empties the bodies, so none goes unsent. Reentrant: a signal teardown
+# can land in a carry of its own thread.
+_carry_lock = threading.RLock()
 # The ping forms the sandbox measured safe ("full": the session's last body, the
 # whole history; "rebuilt": a `message-threads-` session's whole history, which
 # the pin rebuilds as a `create`, see `_Rebuild`). Step 0, client 2.1.302, P ~=
@@ -4574,38 +4578,39 @@ def _carry_out(certdir) -> int:
     return how many bodies went. The connect and the send together stop at
     `_CARRY_OUT_S`; what has not gone by then, or to a socket nobody listens
     on, is dropped."""
-    end, sent = time.monotonic() + _CARRY_OUT_S, 0
-    pid = (read_daemon_state(certdir) or {}).get("pid")
-    named = f"{_CARRY_SOCK_PREFIX}{pid}.sock"
-    socks = []
-    for path in Path(certdir).glob(f"{_CARRY_SOCK_PREFIX}*.sock"):
-        with contextlib.suppress(OSError):  # gone since the listing
-            socks.append((path.name == named, path.stat().st_mtime, path))
-    for *_, path in sorted(socks, reverse=True):
-        if (left := end - time.monotonic()) <= 0:
-            break
-        with socket.socket(socket.AF_UNIX) as s:
-            try:
-                s.settimeout(left)
-                s.connect(str(path))
-            except OSError:
-                continue  # a socket nobody listens on
-            try:
-                for line in _carry_lines():
-                    if (left := end - time.monotonic()) <= 0:
-                        break
+    with _carry_lock:
+        end, sent = time.monotonic() + _CARRY_OUT_S, 0
+        pid = (read_daemon_state(certdir) or {}).get("pid")
+        named = f"{_CARRY_SOCK_PREFIX}{pid}.sock"
+        socks = []
+        for path in Path(certdir).glob(f"{_CARRY_SOCK_PREFIX}*.sock"):
+            with contextlib.suppress(OSError):  # gone since the listing
+                socks.append((path.name == named, path.stat().st_mtime, path))
+        for *_, path in sorted(socks, reverse=True):
+            if (left := end - time.monotonic()) <= 0:
+                break
+            with socket.socket(socket.AF_UNIX) as s:
+                try:
                     s.settimeout(left)
-                    s.sendall(line + b"\n")
-                    sent += 1
-            except OSError:
-                pass  # too slow, or gone: the rest is dropped
-        break
-    if sent:
-        with _affinity_lock:
-            _affinity_carry["sent"] += sent
-        _log_lifecycle(
-            f"session affinity: carried {sent} kept body(ies) out to the successor")
-    return sent
+                    s.connect(str(path))
+                except OSError:
+                    continue  # a socket nobody listens on
+                try:
+                    for line in _carry_lines():
+                        if (left := end - time.monotonic()) <= 0:
+                            break
+                        s.settimeout(left)
+                        s.sendall(line + b"\n")
+                        sent += 1
+                except OSError:
+                    pass  # too slow, or gone: the rest is dropped
+            break
+        if sent:
+            with _affinity_lock:
+                _affinity_carry["sent"] += sent
+            _log_lifecycle(
+                f"session affinity: carried {sent} kept body(ies) out to the successor")
+        return sent
 
 
 def _carry_land(rows: list) -> int:
@@ -17368,7 +17373,6 @@ def _hand_over_to_the_caller(server, certdir: Path) -> None:
         return
     _log_lifecycle("the caller's lineage is serving -- leaving it the port")
     server.release_listener()
-    _give_back_memory(server)
     server.await_inflight(_HANDOVER_DRAIN_SECONDS)
     os._exit(0)
 
@@ -17769,7 +17773,6 @@ def _watch_own_code(
                         "finish what we hold"
                     )
                     server.release_listener()
-                    _give_back_memory(server)
                     server.await_inflight(_HANDOVER_DRAIN_SECONDS)
                     os._exit(0)
                 # A SUCCESSOR THE HOLDER IS STILL BOOTING IS NOT ASKED FOR
@@ -17808,7 +17811,6 @@ def _watch_own_code(
                     with contextlib.suppress(Exception):  # never costs the leave
                         _carry_out(certdir)
                     setattr(server, "_carry_owed", False)
-                    _give_back_memory(server)
                     server.await_inflight(_HANDOVER_DRAIN_SECONDS)
                     os._exit(0)
                 # THE WAIT ENDS BY THE CLOCK, NOT BY `attempts` (T3169).
@@ -17998,7 +18000,6 @@ def _watch_own_code(
                 # THE SUCCESSOR IS ALREADY SERVING, so this wait is free —
                 # see `_HANDOVER_DRAIN_SECONDS`. Thirty seconds here cut 16
                 # mid-response replies on this box.
-                _give_back_memory(server)
                 server.await_inflight(_HANDOVER_DRAIN_SECONDS)
                 # 0, NOT 75: the successor is already serving on this
                 # socket. 75 would make the holder spawn a SECOND one.
@@ -18103,7 +18104,6 @@ def _watch_own_code(
                 with contextlib.suppress(Exception):  # never costs the handover
                     _carry_out(certdir)
                 setattr(server, "_carry_owed", False)
-                _give_back_memory(server)
                 # THE PORT NEVER LEFT: the listening socket went down by fd,
                 # so arrivals queue in the backlog the whole time this waits.
                 server.await_inflight(_HANDOVER_DRAIN_SECONDS)
@@ -19120,13 +19120,15 @@ def _resident() -> str:
 def _give_back_memory(server) -> None:
     """A process that handed its port over relays its streams for hours and
     takes on nothing new: drop the kept bodies (the successor has them) and
-    give the freed pages back to the system. Nothing while `_carry_owed`: the
-    successor has not had them yet. Never raises."""
+    give the freed pages back to the system. Run as `_wait_for_tunnels` starts,
+    so by every drain on no clock and by no capped one nobody took over.
+    Nothing while `_carry_owed`: the successor has not had them yet. Never
+    raises."""
     if getattr(server, "_carry_owed", False):
         return
     with contextlib.suppress(Exception):
         before = _resident()
-        with _affinity_lock:
+        with _carry_lock, _affinity_lock:
             _held_clear("handed over")
         gc.collect()
         with contextlib.suppress(Exception):
@@ -21478,7 +21480,8 @@ class PinProxy:
         if not hand_down and not self._stop and _affinity_last:
             with contextlib.suppress(Exception):  # a carry never costs the release
                 _carry_out(self._certdir)
-        self._carry_owed = hand_down
+        if hand_down:  # a later release (a TERM's) forgives no debt
+            self._carry_owed = True
         self._stop = True
         srv, self._srv = self._srv, None
         # JOIN, do not merely set the flag. The loop polls with a 0.5s
@@ -22814,6 +22817,8 @@ class PinProxy:
         `_DRAIN_SECONDS + 2` (`_wait_for_exit`, `_terminate_proc`), so the wait
         here cannot outlast that.
         """
+        # HERE, NOT AT EACH EXIT: every drain on no clock passes this way.
+        _give_back_memory(self)
         # A LIVE BRIDGE IS SERVED UNTIL IT ENDS, ON NO CLOCK. This loop once
         # carried a deadline that released the keepalived Remote Control stream
         # once it passed, on the reasoning that waiting can never outlast a
@@ -26410,7 +26415,7 @@ class PinProxy:
         if cfg is None or self._stop:
             if getattr(self, "_carry_owed", False):
                 return True  # `_watch_own_code` sends these once its successor is up
-            with _affinity_lock:
+            with _carry_lock, _affinity_lock:
                 _held_clear("switched off")
             return False
         now = time.monotonic()
