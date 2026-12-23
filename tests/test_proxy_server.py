@@ -31741,9 +31741,8 @@ class TestSessionAffinityOnMessages:
                    "/v1/messages", "tok-A2", "full", None, None]
             pp._affinity_last["C"] = own
             pp._affinity_snap["at"] = time.monotonic()
-            end = time.monotonic() + 5
-            while pp._affinity_carry["landed"] < 2 and time.monotonic() < end:
-                time.sleep(0.02)
+            # THE THREAD, not its `landed` count: the sender starts after that.
+            succ._carry_in_thread.join(5)
             assert pp._affinity_carry == {"sent": 3, "landed": 2}, pp._affinity_carry
             assert pp._affinity_last["C"] is own, "its own capture lost"
             assert not sock.exists(), "the carry socket outlived the carry"
