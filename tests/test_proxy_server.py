@@ -27890,8 +27890,8 @@ class TestBulkTunnelsHaveTheirOwnPump:
 class TestSessionAffinityOnMessages:
     """A warm session keeps the account it was on after cswap switches the
     live one: the pin sends its `/v1/messages` with the kept slot's STORED
-    token. Opt-in, off by default (`_wire` arms these cases the way cswap
-    does: `dynamic` plus `cache_aware`; the arming cases cover the rule). Anything the
+    token. Opt-in, off by default (`_wire` arms these cases by cswap's
+    settings: `dynamic` plus `cache_aware`; the arming cases cover the rule). Anything the
     pin cannot vouch for (cold, new, no headroom, expired, unknown slot)
     forwards the client's bearer exactly as it always did.
 
@@ -28022,7 +28022,7 @@ class TestSessionAffinityOnMessages:
         pp._rebuild_counts["dropped"].clear()
         pp._form_pings.clear()
         pp._affinity_carry.update(sent=0, landed=0)
-        # ARMED THE WAY CSWAP ARMS IT: dynamic + cache_aware. The CI host's
+        # ARMED BY CSWAP'S SETTINGS: dynamic + cache_aware. The CI host's
         # claude-swap has no `cache_aware` and turns `dynamic` into `best`, so
         # the loaded settings are faked; `seen.loaded` is what a case flips.
         # The real modules are patched, not replaced: other cases patch
@@ -29943,9 +29943,9 @@ class TestSessionAffinityOnMessages:
         assert "kept=" not in rows[1], rows
 
     def case_arming_is_dynamic_plus_cache_aware(self, monkeypatch, tmp_path):
-        """The pin arms on cswap's own answer (`cache_aware_active`) and, on a
-        host that has none, on the same rule inline. A host with no
-        `cache_aware` field is unarmed."""
+        """The pin's rule is dynamic plus `cache_aware`, and a host with no
+        `cache_aware` field is unarmed. A cswap that ships
+        `cache_aware_active` is asked first."""
         from claude_swap import autoswitch, settings as cs_settings
         from cswap_pin import proxy as pp
         certdir = tmp_path / "pin-proxy"
@@ -29965,6 +29965,7 @@ class TestSessionAffinityOnMessages:
             3600.0, 90.0, "dynamic")
         assert read(strategy="dynamic", cache_aware=False) is None
         assert read(strategy="best", cache_aware=True) is None
+        assert read(strategy="consume-first", cache_aware=True) is None
         assert read(strategy="dynamic", cache_aware="yes") is None
         assert read(strategy="dynamic") is None, "an older cswap has no field"
         monkeypatch.setattr(autoswitch, "cache_aware_active",
@@ -30005,10 +30006,9 @@ class TestSessionAffinityOnMessages:
         assert not (seen.reads or seen.fetches), seen
         assert not pp._affinity_last
 
-    def case_keepalive_due_falls_back_to_the_cswap_rule(self, monkeypatch):
-        """The inline copy answers what cswap's `keepalive_due` (991a1055)
-        answers, reason for reason and in its order, and cswap's own wins
-        when it exists."""
+    def case_keepalive_due_answers_reason_for_reason(self, monkeypatch):
+        """The pin's rule, reason for reason and in its order. A cswap that
+        ships `keepalive_due` is asked first and must agree."""
         from claude_swap import autoswitch
         from cswap_pin import proxy as pp
         ok = dict(idle_s=3300.0, pings_since_request=0, ttl_s=3600.0,
@@ -30028,12 +30028,18 @@ class TestSessionAffinityOnMessages:
             (dict(ok, pings_since_request=1), (True, "")),
             (dict(ok, prefix_est=19999),
              (False, "its prefix is too small to pay")),
+            (dict(ok, idle_s=7200.0, ttl_s=86400.0), (True, "")),
+            (dict(ok, ttl_s=300.0), (False, tier)),
+            (dict(ok, ttl_s=3599.9), (False, tier)),
+            (dict(ok, pings_since_request=2),
+             (False, "pings since its last request are spent")),
+            (dict(ok, slot_kept=False), (False, "its slot is not kept")),
         ]
         cswaps = getattr(autoswitch, "keepalive_due", None)
         monkeypatch.delattr(autoswitch, "keepalive_due", raising=False)
         for kw, want in rows:
             assert pp._keepalive_due(**kw) == want, (kw, want)
-            if cswaps:  # a host that ships the rule must agree with the copy
+            if cswaps:  # a cswap copy must agree
                 assert cswaps(**kw) == want, (kw, want)
         monkeypatch.setattr(autoswitch, "keepalive_due",
                             lambda **kw: (False, "cswap said"), raising=False)
@@ -32209,7 +32215,7 @@ class TestSessionAffinityOnMessages:
             assert up.bodies_seen == [] and "session S" not in line
         # A session whose pings are spent, or whose prefix is too small, needs
         # no ping on any slot: it keeps its own reason, and the slot is never
-        # named for it (cswap's rule asks the slot first; this one asks last).
+        # named for it (the keep-alive rule asks the slot first; this asks last).
         for field, value, reason in (
                 (5, 2, "pings since its last request are spent"),
                 (3, 100, "its prefix is too small to pay")):
