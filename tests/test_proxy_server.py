@@ -26818,6 +26818,8 @@ class TestALimitOrRefusalRescuesTheSession:
             assert not host.reports and not host.moves, host.reports
             assert any("nothing to report on the active account" in line
                        for line in host.log), host.log
+            assert not any("the live slot is unknown" in line
+                           for line in host.log), host.log
 
     def case_a_live_account_only_read_full_does_not_stop_the_401(
             self, monkeypatch):
@@ -27169,6 +27171,21 @@ class TestASessionThatWaitedOutAReport:
                 name, sent - before)
             assert b"representative-claim: seven_day\r\n" in got, (name, got)
             assert not host.reports, (name, host.reports)
+
+    def case_an_unknown_live_slot_says_so_in_the_log(self, monkeypatch):
+        from cswap_pin import proxy as pp
+        for name, fake in self._unknown_slot():
+            host = _RescueHost(monkeypatch, "report")
+            host.fill("1", 600)
+            with monkeypatch.context() as patch:
+                patch.setattr(pp, name, fake)
+                host.send("1")
+            assert any(
+                "429 on /v1/messages: the live slot is unknown, nothing "
+                "reported to cswap, relaying the 429 with headers stripped"
+                in line for line in host.log), (name, host.log)
+            assert not any("nothing to report on the active account" in line
+                           for line in host.log), (name, host.log)
 
     def case_an_unknown_live_slot_does_not_lengthen_an_earlier_time(
             self, monkeypatch):

@@ -29110,9 +29110,10 @@ def _switch_off_walled_account(
                     _FLEET_OPEN if until is None else (until, claim))
             if not told:
                 # No verdict to remember: nothing was asked of cswap.
-                log(
-                    f"{said}: nothing to report on the active account, "
-                    f"relaying {relay_no}")
+                why = ("the live slot is unknown, nothing reported to cswap"
+                       if unknown else
+                       "nothing to report on the active account")
+                log(f"{said}: {why}, relaying {relay_no}")
                 return False
             if moved:
                 log(
