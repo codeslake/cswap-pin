@@ -2797,7 +2797,11 @@ def _wire_global_config_locked(
                   # WHO WROTE THIS, so a later launch can tell a
                   # wiring produced by the installed code from one
                   # produced by the version before it.
-                  "writtenBy": _own_version()}
+                  "writtenBy": _own_version(),
+                  # The file name is only a hash of the path, so an undo
+                  # holding this receipt alone needs both named here.
+                  "config": str(path),
+                  "port": port}
 
     if env == before and _WIRE_MARK not in raw and not ours:
         return False

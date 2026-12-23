@@ -11030,10 +11030,14 @@ class TestWireGlobalConfig:
         # OLDER VERSION IN THE RECEIPT -> exactly one rewrite.
         led = _read_ledger(cfg, {})
         led["writtenBy"] = "0.0.1"
+        led.pop("config", None)  # an older pin's receipt has neither
+        led.pop("port", None)
         _ledger_path(cfg).write_text(json.dumps(led))
         assert rewire_if_version_changed(certdir) is True, (
             "an upgraded pin must re-apply the block once")
-        assert _read_ledger(cfg, {}).get("writtenBy") != "0.0.1"
+        led = _read_ledger(cfg, {})
+        assert led.get("writtenBy") != "0.0.1"
+        assert (led.get("config"), led.get("port")) == (str(cfg), 9955)
         assert rewire_if_version_changed(certdir) is False, (
             "a second call must be a no-op, or the hook writes on every launch")
 
@@ -11076,6 +11080,40 @@ class TestWireGlobalConfig:
         assert rewire_if_version_changed(certdir) is False
         assert json.loads(bare.read_text())["env"] == {"HTTPS_PROXY": "x"}, (
             "a user's own proxy must not be touched on an unpinned machine")
+
+    def case_the_receipt_names_its_config_and_port(self, tmp_path,
+                                                   monkeypatch):
+        """The receipt's file name is a hash of the config path, so only the
+        receipt itself can say which config and which port it is for."""
+        from cswap_pin.proxy import (_ledger_path, _own_version,
+                                     wire_global_config)
+
+        ca = Path(tmp_path) / "ca.pem"
+        ca.write_text("PIN-CA\n")
+        mine = {"env": {"HTTPS_PROXY": "http://user:1"}, "theme": "dark"}
+        cfg = self._config(tmp_path, monkeypatch, mine)
+        receipt = _ledger_path(cfg)
+
+        assert wire_global_config(9955, ca) is True
+        text = receipt.read_text()
+        assert text == json.dumps({
+            "_cswapPinWiredKeys": [
+                "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy",
+                "NODE_EXTRA_CA_CERTS", "CSWAP_PIN_PORT"],
+            "_cswapPinWiredKeysSaved": mine["env"],
+            "writtenBy": _own_version(),
+            "config": str(cfg),
+            "port": 9955})
+        named = json.loads(text)["config"].encode()
+        assert hashlib.sha256(named).hexdigest()[:16] == receipt.stem
+        assert set(json.loads(cfg.read_text())) == {"env", "theme"}
+
+        # An unwired receipt names neither.
+        assert wire_global_config(None, None) is True
+        assert receipt.read_text() == json.dumps({
+            "_cswapPinWiredKeys": [], "_cswapPinWiredKeysSaved": {},
+            "writtenBy": _own_version()})
+        assert json.loads(cfg.read_text()) == mine
 
     def case_a_receipt_that_cannot_be_written_leaves_the_config_unwired(
         self, tmp_path, monkeypatch
