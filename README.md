@@ -1067,15 +1067,18 @@ without its query string or session id.
 
 **Session affinity (off by default).** When cswap switches the live account,
 Claude Code's next request goes out on the new account's token and the prompt
-cache the session built on the old one is lost. With session affinity armed, a session (`x-claude-code-session-id`)
-whose last `/v1/messages` was within `autoswitch.cacheTtlSeconds` keeps the
-account it was on: the pin sends that request with the kept slot's *stored*
-access token. It sends it only while that token has an `expiresAt` and is
-unexpired (it never refreshes one and never spends a grant), the slot is not
-walled or disabled and every window reads under `autoswitch.threshold` (or
-under the slot's own switch threshold, when that is lower), and the client's
-token and the kept one both belong to a slot in your roster and to different
-ones. A new or cold session, a Console API key or an expired one is forwarded
+cache the session built on the old one is lost. With session affinity armed, a
+conversation whose last `/v1/messages` was within `autoswitch.cacheTtlSeconds`
+keeps the account it was on: the pin sends that request with the kept slot's
+*stored* access token. A conversation is a session's main thread
+(`x-claude-code-session-id`) or one subagent of it (that and
+`x-claude-code-agent-id`): each has a cache of its own and is kept on its own,
+a new one on the account its first request arrives on. The pin sends a stored
+token only while it has an `expiresAt` and is unexpired (it never refreshes one
+and never spends a grant), the slot is not walled or disabled and every window
+reads under the slot's keep bar (below), and the client's token and the kept one
+both belong to a slot in your roster and to different
+ones. A new or cold conversation, a Console API key or an expired one is forwarded
 exactly as without it. A reply that shows a kept slot at or over its own
 limit takes the slot out at once, without waiting for the next snapshot. If the kept account answers 401, 403 or
 429, the pin takes that answer back before the client sees any of it, rests
@@ -1084,8 +1087,8 @@ token, so the client only ever hears from the live account. A 404 is the server
 saying the thread a held send names is not on that account, and a resend on the
 live account answered 404 again every time it was measured, so it is relayed to
 the client, which replays the conversation in full and is routed to the kept
-slot again; the session stays on it, the account is not rested, and the kept
-body is forgotten. Each take-back
+slot again; the conversation stays on it, the account is not rested, and a main
+thread's kept body is forgotten. Each take-back
 writes a line to `daemon.log` (the slot, the status code, the rest in
 seconds, at most one a minute per slot and code; the take-backs it folded into
 "; N more" are written by the next snapshot rebuild once the minute is up), the
@@ -1114,11 +1117,12 @@ abandoned ones are left waiting: a store stuck for good costs four threads
 `daemon.log` says affinity stays off until one of them returns or the daemon
 restarts.
 
-Real scope: under the `dynamic` strategy the proactive and at-limit moves
-leave an account at its own bar (97% unless the slot has its own switch
-threshold), so a session on a slot under that bar stays, and one at or over it
-moves. In practice it stops *alternation* and *manual* switches from moving
-warm sessions, and little else.
+The keep bar under the `dynamic` strategy is where cswap leaves its primary,
+99% used (its `PRIMARY_WALL_PCT`); the slot's own switch threshold or weekly cap
+applies when it is lower, and a cswap without the constant keeps the strategy's
+switch bar. So a warm conversation stays through the engine's other moves until
+its slot reaches that bar. A switch for an `expiring-window` or one made by hand
+moves it to the target.
 
 It is armed by cswap, not by a file here: `autoswitch.strategy` is `dynamic`
 and `autoswitch.cacheAware` is true (the `c` key of the auto-switch screen in
@@ -1127,10 +1131,10 @@ restart. A cswap without the `cacheAware` setting never arms it. The old
 switches, `remoteControl.sessionAffinity` in `settings.json` and the
 `session-affinity` file in `<data>/pin-proxy/`, no longer arm anything. The
 state is in memory and bounded. A daemon handover carries the bindings
-(session, slot, email, time of its last request: never a token, never a
+(conversation id, slot, email, time of its last request: never a token, never a
 conversation) in `affinity-carry.json` beside `proxy.json`, written by the
 running daemon at most every 5 s while armed, and the successor lands them with
-its first snapshot, so a session inside the cache time keeps its account across
+its first snapshot, so a conversation inside the cache time keeps its account across
 the handover; the first release to carry them hands over cold, since the
 predecessor writes none. The kept bodies (see Keep-alive) cross a handover in
 memory only, never through a file: for five minutes after it starts, or until
@@ -1149,7 +1153,7 @@ stops at five seconds and the bodies are dropped, as they were before this, so
 a release is never held up longer than that.
 
 A snapshot older than two minutes is still used for a slot it read at least 10
-points under its bar (the slot's own switch threshold, else the engine's), for
+points under its keep bar, for
 up to an hour (cswap's own trust limit for a reading); a reply from the kept
 account updates that reading. A slot whose stored token reads expired is not
 kept this way: that expiry is as old as the snapshot, and cswap may have
@@ -1178,8 +1182,9 @@ process hands its listener to a successor. It sends that body once more with `ma
 `stream` false, on the kept slot's stored token, so the API's cache is renewed
 before it expires: at most two per real request, and none for a prefix under
 20,000 tokens (a held body's is unknown, so its first ping goes out and the
-reply measures it; cswap's `autoswitch.keepalive_due` has the rule; the pin has
-a copy for a cswap without it). A body is `held` when it carries a `thread`
+reply measures it; the rule is the pin's, and a cswap that ships
+`autoswitch.keepalive_due` is asked first and must agree). A body is `held` when
+it carries a `thread`
 (a `message-threads-` request whose history the server holds) and `full`
 otherwise, whatever the beta header says. A full body is replayed as it was. A
 held body is never replayed: the server refuses a `continue` it has already
@@ -1216,7 +1221,7 @@ characters and backticks made spaces) and the `request-id` header instead,
 never the body as received.
 
 `/health` carries a `cache_aware` key (additive): `armed`; per slot, `warm`
-sessions, how many of them `kept`, `prefix_est` (tokens, summed; a held body
+conversations, how many of them `kept`, `prefix_est` (tokens, summed; a held body
 counts 0 until a ping measures it) and `ttl_left_min_s` (the kept body's own
 clock where there is one, else the binding's); `pings` (`sent`, `hit`,
 `refused` by reason, each reason counted once per request; a session not idle

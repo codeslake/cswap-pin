@@ -3588,7 +3588,8 @@ def slow_report_ms(certdir) -> "float | None":
     return value
 
 
-# SESSION AFFINITY ON /v1/messages. OFF UNLESS ARMED. A warm session (its last
+# SESSION AFFINITY ON /v1/messages. OFF UNLESS ARMED. A warm conversation (a
+# session's main thread, or one subagent of it: `_conversation_key`; its last
 # /v1/messages inside `autoswitch.cacheTtlSeconds`) keeps the account it was on
 # after cswap switches the live one, so the switch does not throw away its
 # prompt cache: the request goes out with that slot's STORED token. Armed by
@@ -3597,7 +3598,9 @@ def slow_report_ms(certdir) -> "float | None":
 # field never arms it.
 _AFFINITY_RECHECK_S = 5.0
 _AFFINITY_CACHE: dict = {}
-_AFFINITY_MAX = 512  # entries per table below
+_AFFINITY_MAX = 2048  # entries per table below
+# cswap's engine reads this before it drains an account
+HOLDS_CONVERSATIONS = True
 # THE SNAPSHOT (see `_affinity_rebuild`) is rebuilt at most this often, started
 # by whichever armed request, or the trace tick, finds it this old, and not
 # ruled on past the second figure: a request that finds it older, or finds a
@@ -3633,19 +3636,19 @@ _AFFINITY_REREAD_WAIT_S = 5.0
 # the buffer declined a valid token for up to 5 min (11 warm moves in one
 # window). The ping and `/health` stay on cswap's buffer.
 _AFFINITY_KEEP_MARGIN_MS = 60_000
-# IN MEMORY, ONE LOCK. A daemon handover carries the bindings (session, slot,
-# email, wall time of its last request) in `affinity-carry.json`, never a
+# IN MEMORY, ONE LOCK. A daemon handover carries the bindings (conversation id,
+# slot, email, wall time of its last request) in `affinity-carry.json`, never a
 # bearer and never a kept body: the successor lands them with its first
 # snapshot (`_carry_in_affinity`, `_affinity_rebuild`).
 _affinity_lock = threading.Lock()
 _AFFINITY_CARRY_FILE = "affinity-carry.json"
-# session -> ((slot, email), wall time of its last request): carried in, not
-# yet landed in `_affinity` by a snapshot
+# conversation -> ((slot, email), wall time of its last request): carried in,
+# not yet landed in `_affinity` by a snapshot
 _affinity_carried: dict[str, tuple] = {}
 # client token -> monotonic times of the first and of the last immediate
 # rebuild started for it
 _affinity_unseen: dict[str, tuple[float, float]] = {}
-# session -> (bearer it last went out on, monotonic time of that request)
+# conversation -> (bearer it last went out on, monotonic time of that request)
 _affinity: dict[str, tuple[str, float]] = {}
 # bearer -> (slot, email) whose stored credential held it. Grows with every
 # rebuild and is never pruned by one: a session may still hold the token a
@@ -3745,7 +3748,7 @@ _KEEPALIVE_MAX_TOKENS = 0
 _KEEPALIVE_TICK_S = 60.0
 _KEEPALIVE_IO_S = 30.0  # one connect, handshake, send or read of a ping
 _KEEPALIVE_MIN_PREFIX = 20000
-_KEEPALIVE_NOT_YET = "not idle long enough"  # cswap's wording; normal, uncounted
+_KEEPALIVE_NOT_YET = "not idle long enough"  # a cswap copy says the same; uncounted
 _KEEPALIVE_ELSEWHERE = "sent on another account"
 _KEEPALIVE_HEADLESS = "a headless session's held thread"
 _KEEPALIVE_NO_REBUILD = "a held thread with no rebuild"
@@ -3766,10 +3769,13 @@ def session_affinity_config(certdir) -> "tuple[float, float, str] | None":
     cfg = None
     try:
         loaded = require("settings").load_settings(Path(certdir).parent)
-        # an older host has no such function: the same rule, inline
+        # the pin's rule, inline; a cswap that ships a copy is asked first
         if getattr(require("autoswitch"), "cache_aware_active",
                    lambda s: s.strategy == "dynamic"
                    and getattr(s, "cache_aware", False) is True)(loaded) is True:
+            # shortcut: one TTL for every conversation, a 5 min tier is
+            # held longer than its cache; upgrade when agents on that tier
+            # cost moves
             cfg = (float(getattr(loaded, "cache_ttl_seconds", 3600.0)),
                    float(loaded.threshold), str(loaded.strategy))
     except Exception:  # noqa: BLE001 — a switch must not cost a request
@@ -3780,9 +3786,9 @@ def session_affinity_config(certdir) -> "tuple[float, float, str] | None":
 
 def _keepalive_due_inline(*, idle_s, pings_since_request, ttl_s, prefix_est,
                           slot_kept) -> "tuple[bool, str]":
-    """cswap's `autoswitch.keepalive_due` (991a1055), for a host without it:
-    ``(True, "")`` or ``(False, why)``, the same rules in the same order. Keep
-    it identical; `slot_kept` is `_affinity_slot_kept`, with a fresh snapshot."""
+    """The pin's keep-alive rule: ``(True, "")`` or ``(False, why)``. A cswap
+    `autoswitch.keepalive_due` must agree, rule for rule in this order;
+    `slot_kept` is `_affinity_slot_kept`, with a fresh snapshot."""
     if ttl_s < 3600.0:
         return False, "a 5 min cache tier is not worth a ping"
     if not slot_kept:
@@ -3797,8 +3803,8 @@ def _keepalive_due_inline(*, idle_s, pings_since_request, ttl_s, prefix_est,
 
 
 def _keepalive_due(**kw) -> "tuple[bool, str]":
-    """Whether an idle session's cache is worth a keep-alive ping now. cswap
-    owns the rule; the inline copy answers for a host that has none."""
+    """Whether an idle session's cache is worth a keep-alive ping now, by the
+    pin's rule; a cswap that ships a copy is asked first."""
     return getattr(require("autoswitch"), "keepalive_due",
                    _keepalive_due_inline)(**kw)
 
@@ -3826,13 +3832,10 @@ def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
     kept with that bar). The bar is the slot's own policy `threshold`
     (`account_policies`), lowered to its `weekly_cap` when it has one, else the
     one cswap's engine switches at for ``strategy`` and ``threshold``
-    (`proactive_switch_bar_pct`: `dynamic` is not the threshold).
-    The engine spends its primary to 99% used (cswap's PRIMARY_WALL_PCT, 1
-    point of headroom), and that wall is not mirrored: the switch record
-    (`last_engine_switch`) names the primary only until the next switch (a
-    partner's warm turn included), so the pin cannot judge the primary against
-    its wall and keeps the strategy's bar. The decline line names the keep
-    bar's number so it is not read as the engine's departure (T3406).
+    (`proactive_switch_bar_pct`: `dynamic` is not the threshold). Under
+    `dynamic` it is where the engine leaves its primary, `PRIMARY_WALL_PCT`
+    points short of full (99% used), and the slot's `threshold` or `weekly_cap`
+    applies only when lower; a cswap without the constant keeps the rule above.
     A stored 7d window with no 5h one (an account whose 5h limit is gone) is a
     whole reading: the week is its only wall. A slot not kept is recorded with
     the reason, for `_affinity_pick` to say.
@@ -3855,6 +3858,8 @@ def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
                                              "the threshold as the bar"),
                 "last_engine_switch": (require("autoswitch"),
                                        "no switch is honoured"),
+                "PRIMARY_WALL_PCT": (require("autoswitch"),
+                                     "the strategy's bar"),
                 "parse_reset_ts": (require("poll_policy"),
                                    "no window roll known")}
         lacks = {n for n, (o, _) in read.items() if not hasattr(o, n)}
@@ -3867,10 +3872,13 @@ def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
                             for n in sorted(lacks)))
         policies = getattr(sw, "account_policies", dict)()
         disabled = getattr(sw, "is_account_disabled", lambda _n: False)
+        wall = (getattr(require("autoswitch"), "PRIMARY_WALL_PCT", None)
+                if strategy == "dynamic" else None)
         # an older host has no such function: its bar is the threshold
-        base = getattr(require("autoswitch"), "proactive_switch_bar_pct",
-                       lambda _strategy, t: t)(strategy, threshold)
-        try:  # (slot, trigger) of the engine's last switch, or None
+        base = 100.0 - wall if wall is not None else getattr(
+            require("autoswitch"), "proactive_switch_bar_pct",
+            lambda _strategy, t: t)(strategy, threshold)
+        try:  # (slot, trigger) of the latest switch on record, or None
             switch = getattr(require("autoswitch"), "last_engine_switch",
                              lambda _dir: None)(sw.backup_dir)
         except Exception:  # noqa: BLE001 — no switch is honoured
@@ -3910,7 +3918,8 @@ def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
                     windows.add("5h")
                 policy = policies.get(slot)
                 bar = getattr(policy, "threshold", None)
-                bar = base if bar is None else bar
+                bar = (base if bar is None else
+                       bar if wall is None else min(bar, base))
                 cap = getattr(policy, "weekly_cap", None)  # the fork's
                 if cap is not None and cap < 100.0:
                     # shortcut: weekly_cap applied to all-window headroom
@@ -4099,22 +4108,23 @@ def _affinity_due(table: dict, key, now: float) -> "int | None":
     return None
 
 
-def _affinity_take_back(session: str, ident: tuple, code: int, reset) -> None:
+def _affinity_take_back(conversation: str, ident: tuple, code: int,
+                        reset) -> None:
     """The kept account refused a request (401/403/429; its 404 is relayed,
     see `_affinity_relay_404`), which goes out again on the client's bearer.
-    It ends the session's affinity and rests the account until the 429's
+    It ends that conversation's affinity and rests the account until the 429's
     ``reset`` (epoch seconds), or for `_AFFINITY_BACKOFF_S` when there is none.
-    The session's kept body goes too: it names the kept slot's bearer while the
-    resend goes out on the client's and is not captured. One lifecycle line per
-    (slot, code) per `_BUSY_REPORT_COOLDOWN_S`, folding the rest into "; N
-    more": the slot, the code and the rest, never a bearer."""
+    A main thread's kept body goes too: it names the kept slot's bearer while
+    the resend goes out on the client's and is not captured. One lifecycle line
+    per (slot, code) per `_BUSY_REPORT_COOLDOWN_S`, folding the rest into
+    "; N more": the slot, the code and the rest, never a bearer."""
     wait = _AFFINITY_BACKOFF_S
     if reset is not None and math.isfinite(reset) and reset > time.time():
         wait = reset - time.time()
     now = time.monotonic()
     with _affinity_lock:
-        _held_forget(session, "taken back")
-        _affinity.pop(session, None)
+        _held_forget(conversation, "taken back")
+        _affinity.pop(conversation, None)
         _bounded_put(_affinity_rest, ident, now + wait)
         more = _affinity_due(_affinity_logged, (ident[0], code), now)
     if more is not None:
@@ -4124,18 +4134,19 @@ def _affinity_take_back(session: str, ident: tuple, code: int, reset) -> None:
             + (f"; {more} more" if more else ""))
 
 
-def _affinity_relay_404(session: str, ident: tuple) -> None:
+def _affinity_relay_404(conversation: str, ident: tuple) -> None:
     """The kept account answered 404 and the client hears it. A kept 404 is the
     server's `thread_not_found` (a held send whose thread state is not on this
     account), and a resend on the live account answered 404 again every time
     it was measured (PR #124: 12 of 12; since then 0 of 40 came back 200). The
     client's own full replay is a new request that routes to the kept slot,
-    where the cache is. The session stays bound and the slot is not rested; the
-    kept body names the thread that is gone, so it is forgotten. One lifecycle
-    line per slot per `_BUSY_REPORT_COOLDOWN_S`, as `_affinity_take_back`'s."""
+    where the cache is. The conversation stays bound and the slot is not
+    rested; a main thread's kept body names the thread that is gone, so it is
+    forgotten. One lifecycle line per slot per `_BUSY_REPORT_COOLDOWN_S`, as
+    `_affinity_take_back`'s."""
     now = time.monotonic()
     with _affinity_lock:
-        _held_forget(session, "404 relayed")
+        _held_forget(conversation, "404 relayed")
         more = _affinity_due(_affinity_logged, (ident[0], 404), now)
     if more is not None:
         _log_lifecycle(
@@ -4207,9 +4218,25 @@ def _affinity_reread(certdir, ident: tuple, sent: str) -> "str | None":
 _SUBAGENT_HEADERS = ("x-claude-code-agent-id", "x-claude-code-parent-agent-id")
 
 
+def _conversation_key(headers) -> str:
+    """The `_affinity` key of a request: the session id for the main thread,
+    and the session id with the agent id for a subagent (`_SUBAGENT_HEADERS`),
+    which has a cache of its own. "" with no session header."""
+    got = {k.lower(): v for k, v in headers}
+    session = got.get("x-claude-code-session-id", "")
+    if not session or not any(h in got for h in _SUBAGENT_HEADERS):
+        return session
+    agent, parent = (got.get(h, "") for h in _SUBAGENT_HEADERS)
+    # no header value has a newline
+    return f"{session}\n{agent or '/' + parent}"
+
+
 def _affinity_pick(certdir, headers) -> "tuple[str, tuple, str] | None":
-    """(token, (slot, email), session) to send in place of the client's
+    """(token, (slot, email), conversation) to send in place of the client's
     bearer, or None to forward the client's own.
+
+    Each conversation (`_conversation_key`) is bound on its own, a subagent's
+    as a main thread's; "session" below means one conversation.
 
     Only a warm session whose bearer CHANGED is looked into, and it keeps its
     account only when BOTH its kept bearer and the client's resolve to a slot
@@ -4221,10 +4248,7 @@ def _affinity_pick(certdir, headers) -> "tuple[str, tuple, str] | None":
     own. A request not kept because the slot is RESTING (a refusal that did
     not take it out of the snapshot) forwards the client's bearer and leaves
     the binding as it was; a slot that is gone (dropped at its bar, walled,
-    expired) rebinds, unless the request is a subagent's (`_SUBAGENT_HEADERS`):
-    it carries no main-thread cache, so it never moves its parent. The
-    parent's own next request is ruled against the same snapshot: still gone,
-    it rebinds the session; back, it is kept where its cache is.
+    expired) rebinds.
 
     NEVER READS THE STORE: it reads the snapshot `_affinity_rebuild` made on
     its own thread. With no snapshot yet, one older than `_AFFINITY_STALE_S`
@@ -4249,30 +4273,26 @@ def _affinity_pick(certdir, headers) -> "tuple[str, tuple, str] | None":
                 _held_clear("switched off")
         return None
     ttl, threshold, strategy = cfg
-    client = session = key = ""
-    agent = False
+    client = key = ""
     for k, v in headers:
         kl = k.lower()
         if kl == "authorization":
             client = _bearer(v)
-        elif kl == "x-claude-code-session-id":
-            session = v
         elif kl == "x-api-key":
             key = v
-        elif kl in _SUBAGENT_HEADERS:
-            agent = True
-    if not (client and session) or key not in ("", client):
+    conv = _conversation_key(headers)
+    if not (client and conv) or key not in ("", client):
         return None
     now = time.monotonic()
     _affinity_kick(threshold, strategy)
     token = line = stored = None
     unseen = ""
     with _affinity_lock:
-        prior = _affinity.get(session)
-        if prior is None and session in _affinity_carried:
+        prior = _affinity.get(conv)
+        if prior is None and conv in _affinity_carried:
             return None  # the snapshot lands the carried binding, not this
         if prior is None or now - prior[1] > ttl or prior[0] == client:
-            _bounded_put(_affinity, session, (client, now))
+            _bounded_put(_affinity, conv, (client, now))
             return None
         held = _affinity_idents.get(prior[0])
         mine = _affinity_idents.get(client)
@@ -4308,10 +4328,9 @@ def _affinity_pick(certdir, headers) -> "tuple[str, tuple, str] | None":
         if ruled:
             token = (stored and _affinity_token_live(stored[1])
                      and stored[0])
-            # a rest ends, and a subagent's request is no main thread's: neither
-            # moves the session to the live account
-            if token or not (resting or agent):
-                _bounded_put(_affinity, session,
+            # a rest ends: it does not move the session to the live account
+            if token or not resting:
+                _bounded_put(_affinity, conv,
                              (prior[0] if token else client, now))
         elif fresh:
             unseen = client  # no `mine`: a rotated token, rebuild for it now
@@ -4334,7 +4353,7 @@ def _affinity_pick(certdir, headers) -> "tuple[str, tuple, str] | None":
         _log_lifecycle(line)
     if unseen:
         _affinity_kick(threshold, strategy, unseen)
-    return (token, held, session) if token else None
+    return (token, held, conv) if token else None
 
 
 def _final_cache_ttl_s(body: bytes, req=None) -> "float | None":
@@ -5213,12 +5232,13 @@ def _affinity_slot_kept(ident: tuple, now: float) -> bool:
 
 
 def _cache_aware_report(certdir) -> dict:
-    """`/health`'s `cache_aware` key. Per slot, over the sessions bound to it
-    whose last request is inside the TTL: `warm`, how many of those sit on a
-    slot the pin would keep (`kept`, snapshot freshness aside), `prefix_est`
-    the SUM of their kept bodies' estimates in tokens (what rides on the slot),
-    and `ttl_left_min_s` the least TTL left among them (on the kept body's own
-    clock where there is one, the clock the sender acts on, else the binding's).
+    """`/health`'s `cache_aware` key. Per slot, over the conversations (main
+    threads and subagents) bound to it whose last request is inside the TTL:
+    `warm`, how many of those sit on a slot the pin would keep (`kept`,
+    snapshot freshness aside), `prefix_est` the SUM of their kept bodies'
+    estimates in tokens (what rides on the slot), and `ttl_left_min_s` the
+    least TTL left among them (on the kept body's own clock where there is
+    one, the clock the sender acts on, else the binding's).
     `captures`: main-thread bodies kept, and dropped by reason. `pings` also
     splits its counts by `forms` (sent, hit, refused by reason, cost), and
     `rebuilds` counts the held requests a `_Rebuild` took in and the rebuilds
@@ -20621,11 +20641,11 @@ class PinProxy:
 
     def _carry_in_affinity(self) -> None:
         """Park the warm bindings the previous generation left in
-        `_AFFINITY_CARRY_FILE` (session -> slot, email, wall time of its last
-        request; no bearer, no body) and start a snapshot at once, which lands
-        them: a successor otherwise starts every session cold. A row past the
-        cache TTL is useless and dropped. Reads the file and settings, never
-        the store, and never raises: a memo not worth a start."""
+        `_AFFINITY_CARRY_FILE` (conversation -> slot, email, wall time of its
+        last request; no bearer, no body) and start a snapshot at once, which
+        lands them: a successor otherwise starts every session cold. A row past
+        the cache TTL is useless and dropped. Reads the file and settings,
+        never the store, and never raises: a memo not worth a start."""
         self._affinity_carry_rows, self._affinity_carry_at = None, -math.inf
         try:
             rows = json.loads(
@@ -26296,6 +26316,7 @@ class PinProxy:
                 # sends it, which keeps today's shared-memo behaviour.
                 session=next((v for k, v in headers
                               if k.lower() == "x-claude-code-session-id"), ""),
+                conversation=_conversation_key(headers),
                 # THE MOMENT A CUT STOPS BEING RETRYABLE. Before this fires the
                 # client has received nothing and the SDK retries; after it,
                 # part of an answer is already delivered.
@@ -26407,11 +26428,11 @@ class PinProxy:
         """Ping each kept session that `_keepalive_due` says is due; False
         when the switch is off or this process has released its listener to a
         successor (it holds no body then). Idle is the body's own clock, not
-        the session's binding, which a subagent's request refreshes. The
-        snapshot must be fresh to rule on a slot: when it is not, a session
-        that is due but for that waits one tick while the rebuild runs, and
-        only a form the gate lets through is worth the rebuild. The store is
-        never read here."""
+        the session's binding, which a request that keeps no body (a side call)
+        refreshes too. The snapshot must be fresh to rule on a slot: when it is
+        not, a session that is due but for that waits one tick while the
+        rebuild runs, and only a form the gate lets through is worth the
+        rebuild. The store is never read here."""
         cfg = session_affinity_config(getattr(self, "_certdir", None))
         if cfg is None or self._stop:
             if getattr(self, "_carry_owed", False):
@@ -26440,8 +26461,8 @@ class PinProxy:
                 idle_s=idle_s, pings_since_request=pings, ttl_s=ttl_s,
                 # unknown (a held body's): ping 1 measures it, ping 2 needs it
                 prefix_est=prefix or (0 if pings else _KEEPALIVE_MIN_PREFIX),
-                # cswap asks `slot_kept` before idle, so the counter held every
-                # tick of a session that needs no ping: ask it last, here
+                # the keep-alive rule asks `slot_kept` before idle, so the counter
+                # held every tick of a session that needs no ping: ask it last, here
                 slot_kept=True)
             if ok and fresh and not kept:
                 ok, why = False, "its slot is not kept"
@@ -28449,6 +28470,27 @@ def _switch_takes_refused() -> bool:
     return _switch_takes("current_refused")
 
 
+def _report_entry():
+    """cswap's `autoswitch.report_reply`, which takes a limit or a refusal and
+    decides about the active account itself; None on a host without it."""
+    try:
+        return getattr(require("autoswitch"), "report_reply", None)
+    except Exception:  # noqa: BLE001 (never let this break the relay)
+        return None
+
+
+def _marked_walled(num: str) -> "bool | None":
+    """Whether cswap's own store holds slot ``num`` at its limit. Store rows
+    only. A missing or corrupt usage file reads as not marked (False); None on
+    a roster or host failure."""
+    try:
+        sw = require("switcher").ClaudeAccountSwitcher()
+        entry = sw.usage_entries_by_account(fetch=set())[num]
+        return bool(getattr(entry, "walled", False))
+    except Exception:  # noqa: BLE001 (never let this break the relay)
+        return None
+
+
 def _refusal_exclude(slot: str) -> frozenset:
     """``slot`` and every slot still inside the bar: the `exclude` of a
     refusal `switch()`. Writes nothing. Call under `_walled_switch_lock`."""
@@ -28572,12 +28614,14 @@ _WALL_RELAY_MAX_S = 2100.0
 # 0.0 when it is not (or nothing about its return could be proved), and the
 # `unified-representative-claim` that goes with it, `five_hour` ("Session
 # limit") or `seven_day` ("Weekly limit"), the window limiting the account
-# that sets the reset. ONE tuple, assigned once at each write and loaded once
-# at the read, so a relay never pairs one decision's reset with another's
-# claim. Written ONLY inside
+# that sets the reset. On a `report_reply` host `until` may instead be cswap's
+# answer or a look-again time within `_EXHAUSTED_RESET_CAP_S`, and the claim
+# is then only the store's best guess. ONE tuple, assigned once at each write
+# and loaded once at the read, so a relay never pairs one write's reset with
+# another's claim. Written ONLY inside
 # `_switch_off_walled_account`, under `_walled_switch_lock`, after the
-# `switch()` call whose verdict this is about — a debounced repeat and the
-# per-session stale-bearer early return read whatever the last decision
+# `switch()` call or report whose verdict this is about: a debounced repeat and
+# the per-session stale-bearer early return read whatever the last decision
 # wrote and never recompute it. `_relay_response`'s `_wall_relay` branch is
 # the only reader; this value is stored uncapped when every blocked slot
 # proved its own reset (see `_fleet_earliest_provable_reset`), and each
@@ -28676,6 +28720,15 @@ def _switch_off_walled_account(
     kind: str = "wall", heads: "dict[bytes, bytes] | None" = None,
 ) -> bool:
     """Switch cswap off the account that just 429'd, at most once per wall.
+
+    WHO DECIDES: on a host with `autoswitch.report_reply` (`_report_entry`),
+    cswap. The pin reports what it saw about the live account, never calls
+    `switch()`, and relays the answer; "switched" below then reads "cswap
+    moved". The pin does not read headroom there, a later refusal is reported
+    again, a re-decide needs no `exclude`, and cswap's mark alone says whether
+    the live account is known full (`_walled_slots` only on a roster or host
+    failure). A host without the entry is switched by the pin, as the rest of
+    this says.
 
     ``kind="grant"`` is the same guard for an access-grant 403 on a healthy
     bearer (see `_grant_refusal`), with ``reset`` the memo key
@@ -28824,6 +28877,7 @@ def _switch_off_walled_account(
     # that account's, and the lock is held across `switch()`, so `cswap move`
     # can commit while this thread waits for it.
     seen_who = _slot_occupant(slot) if slot is not None else None
+    report = _report_entry()
     with _walled_switch_lock:
         # A SLOT NUMBER STANDS FOR AN ACCOUNT ONLY WHILE THE SAME ONE HOLDS
         # IT: a slot `cswap move` gave to another account loses its memos
@@ -28904,20 +28958,25 @@ def _switch_off_walled_account(
                 # `>=`: a tie is this same request's own read, not a later
                 # one, and must debounce like any other.
                 redecide = (ok and slot is not None and seen_at > decided_at
-                            and _switch_takes_exclude())
-                if not redecide:
+                            and (report is not None or _switch_takes_exclude()))
+                # cswap acts on each report once: a later refusal of the live
+                # bearer is another one to report.
+                again = (report is not None and grant and not ok
+                         and token == live and seen_at > decided_at)
+                if not (redecide or again):
                     log(
                         f"{said} — debounced repeat of {ident}="
                         f"{reset.decode('latin1', 'replace')}, relaying "
                         f"{'a 401' if ok else relay_no}"
                     )
                     return ok
-                log(
-                    f"{said} — {ident}="
-                    f"{reset.decode('latin1', 'replace')} is on slot "
-                    f"{slot} again after the pin switched off it; "
-                    "re-deciding"
-                )
+                if redecide:
+                    log(
+                        f"{said} — {ident}="
+                        f"{reset.decode('latin1', 'replace')} is on slot "
+                        f"{slot} again after the pin switched off it; "
+                        "re-deciding"
+                    )
                 # Falls through to the ordinary decision path below.
             # The negative's short expiry passed: treat this wall as unseen.
         # NO SWITCH IS NEEDED WHEN THE HOST HAS ALREADY MOVED. `switch()`
@@ -28974,19 +29033,28 @@ def _switch_off_walled_account(
                 # every slot still inside the pin's bar, never the live one,
                 # so cswap marks them and leaves the live account where it
                 # is (no usage fetch, no probe, no credential write).
-                if _refused_slots.get(slot, 0.0) > time.time():
+                # A report made while this request waited may have moved cswap
+                # off `slot`: what is known of it then says nothing about the
+                # live account. An unreadable look leaves it standing.
+                if _refused_slots.get(slot, 0.0) > time.time() and (
+                        report is None or _live_account_slot() in (None, slot)):
                     log(
                         f"{said} — the live slot is itself refused, relaying "
                         f"{relay_no}")
                     return False
                 if (straggler is not None
                         and _refused_slots.get(straggler, 0.0) <= time.time()):
-                    marked = _refusal_exclude(straggler)
+                    marked = (_refusal_exclude(straggler) if report is None
+                              else frozenset({straggler}))
                     try:
-                        require("switcher").ClaudeAccountSwitcher().switch(
-                            strategy="best", json_output=True,
-                            models=("all",), current_refused=True,
-                            exclude=marked)
+                        sw = require("switcher").ClaudeAccountSwitcher()
+                        if report is None:
+                            sw.switch(
+                                strategy="best", json_output=True,
+                                models=("all",), current_refused=True,
+                                exclude=marked)
+                        else:
+                            report(sw, straggler, "refused")
                         _mark_refused(marked)
                     except Exception as exc:  # noqa: BLE001 — never break the relay
                         log(
@@ -29002,7 +29070,17 @@ def _switch_off_walled_account(
             # later than this record's clear time, so one extra switch() can
             # still run across a pin-recorded clear -- at most 2 per key per
             # `_WALLED_SWITCH_RAISE_TTL`.
-            walled = not grant and _walled_slots.get(slot, 0.0) > time.time()
+            # On a `report_reply` host cswap's mark decides: the pin's record
+            # outlives a mark cswap lifted, so it answers only on a roster or
+            # host failure. A missing or corrupt usage file reads as not
+            # marked.
+            walled = False
+            if not grant:
+                mark = None if report is None else _marked_walled(slot)
+                walled = (_walled_slots.get(slot, 0.0) > time.time()
+                          if mark is None else mark)
+            if walled and report is not None:  # the refusal's second look
+                walled = _live_account_slot() in (None, slot)
             if walled:
                 cap_epoch = _walled_slots.get(slot)
             # UNKNOWN HEADROOM NO LONGER FAILS CLOSED HERE. It used to: a
@@ -29017,7 +29095,9 @@ def _switch_off_walled_account(
             # reading exactly as it would on a good one, and a KNOWN wall
             # (this daemon's own, or cswap's persisted one) still fails
             # closed via `headroom <= 0`.
-            headroom = (None if walled or grant else
+            # On a `report_reply` host no headroom is read: 100% is no wall
+            # seen on the wire, and the retry brings the live account's own 429.
+            headroom = (None if walled or grant or report is not None else
                         _cached_live_account_headroom(reset, slot))
             if not walled and (headroom is None or headroom > 0):
                 # `:.3g`, NOT `:.0f`. The band this branch is least obvious in
@@ -29026,10 +29106,12 @@ def _switch_off_walled_account(
                 # contradicting the decision it was recording.
                 log(
                     f"{said} — the client's bearer is no longer "
-                    "the live account, which has "
-                    + (f"{headroom:.3g}% headroom"
-                       if headroom is not None else "no reading yet, but is "
-                       f"not known {'refused' if grant else 'walled'}")
+                    "the live account, which "
+                    + (f"has {headroom:.3g}% headroom"
+                       if headroom is not None else
+                       ("has no reading yet, but is " if report is None
+                        else "is ")
+                       + f"not known {'refused' if grant else 'walled'}")
                     + "; relaying a 401 so the client rebuilds onto it, "
                     f"without switching{sess}"
                 )
@@ -29093,6 +29175,81 @@ def _switch_off_walled_account(
                 _walled_slots[slot] = float(reset)
             except ValueError:
                 pass
+        if report is not None:
+            # Only what the pin saw about the live account is reported.
+            unknown = slot is None or stale
+            told = not unknown and not (token and live and token != live)
+            moved, until = False, None
+            if told:
+                try:
+                    sw = require("switcher").ClaudeAccountSwitcher()
+                    if grant:
+                        answer = report(sw, slot, "refused")
+                        _mark_refused(frozenset({slot}))
+                    else:
+                        try:
+                            own = float(reset)
+                        except ValueError:
+                            own = math.nan
+                        # An unreadable live bearer: this may be another
+                        # account's wall, and a mark that names a window is
+                        # harder to lift.
+                        claim = heads.get(
+                            b"anthropic-ratelimit-unified-representative-claim"
+                        ) if live else None
+                        answer = report(
+                            sw, slot, "limit",
+                            reset=own if math.isfinite(own) else None,
+                            claim=claim.decode("latin1") if claim else None)
+                    moved, until = bool(answer["moved"]), answer["until"]
+                    shown = "-" if until is None else time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(until))
+                except Exception as exc:  # noqa: BLE001 (never break the relay)
+                    log(
+                        f"{said}: the report to cswap raised "
+                        f"{exc.__class__.__name__}, relaying {relay_no}")
+                    if not grant:
+                        _fleet_exhausted = _FLEET_OPEN
+                    _remember_walled_switch(key, False)
+                    return False
+            if moved and not grant:
+                _fleet_exhausted = _FLEET_OPEN
+            # With the live slot unknown, an earlier answer's time still ahead
+            # is only bounded: longer, it may hold a session asleep while an
+            # account serves.
+            elif not grant and unknown and _fleet_exhausted[0] > time.time():
+                earlier, claim = _fleet_exhausted
+                _fleet_exhausted = (
+                    min(earlier, time.time() + _EXHAUSTED_RESET_CAP_S), claim)
+            elif not grant and (until is not None
+                                or _fleet_exhausted[0] <= time.time()):
+                earliest, _, claim = _fleet_earliest_provable_reset()
+                if until is None and earliest is not None:
+                    # Nobody said the fleet is full: look again within the cap.
+                    until = min(earliest, time.time() + _EXHAUSTED_RESET_CAP_S)
+                _fleet_exhausted = (
+                    _FLEET_OPEN if until is None else (until, claim))
+            if not told:
+                # No verdict to remember: nothing was asked of cswap.
+                why = ("the live slot is unknown, nothing reported to cswap"
+                       if unknown else
+                       "nothing to report on the active account")
+                log(f"{said}: {why}, relaying {relay_no}")
+                return False
+            if moved:
+                log(
+                    f"{said}: "
+                    f"{'refused account' if grant else 'walled account'} "
+                    "switched off by cswap, relaying a 401")
+            else:
+                log(
+                    f"{said}: reported to cswap, which keeps the active "
+                    f"account (until={shown}), relaying {relay_no}")
+            _remember_walled_switch(key, moved)
+            if moved and landed_key is not None:
+                _walled_switch_seen_by_session[landed_key] = (
+                    time.monotonic() + _WALLED_SWITCH_RAISE_TTL)
+            return moved
         try:
             switcher = require("switcher")
             # NOT `switch_off_at_limit_account`, which passes no `models` and
@@ -29596,6 +29753,7 @@ def _relay_response(
     ua: str = "",
     req_body: "bytes | None" = None,
     null_oauth_account: bool = False,
+    conversation: str = "",
 ) -> bool:
     """Stream one upstream response to the client; return whether the
     connection may be reused for another request.
@@ -29640,6 +29798,8 @@ def _relay_response(
     through to `_switch_off_walled_account` so a stale-bearer 401 debounces
     per session rather than per (reset, slot) — see that function. Empty
     for a caller that owes it nothing, same as `auth`/`path`/`certdir`.
+    ``conversation`` is the request's `_conversation_key`, whose kept body a
+    kept account's 404 forgets.
 
     Response framing decides where this response ends, which is what makes
     keep-alive possible at all:
@@ -29734,7 +29894,7 @@ def _relay_response(
             and not (reject_on_auth_error or affinity)
             and _model_route(path or "")
             and not _status_has_no_body(status_line, method)
-            and _switch_takes_refused()):
+            and (_switch_takes_refused() or _report_entry())):
         rest, _grant = _grant_refusal(up, lines, rest)
         _token = _bearer(auth)
         if _grant and _token:
@@ -29777,7 +29937,7 @@ def _relay_response(
         return _AuthRejected(int(status_line[9:12]),
                              _unified_reset(lines) if affinity else None)
     if kept and status_line.startswith(b"HTTP/1.1 404"):
-        _affinity_relay_404(session, affinity)
+        _affinity_relay_404(conversation, affinity)
     _note_worker_status(path, status_line, certdir)
     if note_hop and _note_hop_trouble(status_line) and on_hop_trouble:
         on_hop_trouble()
@@ -30056,6 +30216,7 @@ def _relay_response(
                 on_headers=None, on_status=on_status, path=path,
                 certdir=certdir, auth=auth, session=session, note_hop=note_hop,
                 on_hop_trouble=on_hop_trouble, affinity=affinity,
+                conversation=conversation,
                 drop_request_id=drop_request_id, follow=follow, tee=tee, ua=ua,
                 req_body=req_body, null_oauth_account=null_oauth_account,
             )
@@ -30065,6 +30226,7 @@ def _relay_response(
             on_headers=None, on_status=on_status, path=path,
             certdir=certdir, auth=auth, session=session, note_hop=note_hop,
             on_hop_trouble=on_hop_trouble, affinity=affinity,
+            conversation=conversation,
             drop_request_id=drop_request_id, follow=follow, tee=tee, ua=ua,
             req_body=req_body, null_oauth_account=null_oauth_account,
         )

@@ -6,17 +6,34 @@ So it needs part of cswap's internals — but "needs part of" is exactly the
 coupling that made splitting the two hard in the first place, and an import
 scattered across 2800 lines is a dependency nobody can see the shape of.
 
-This module IS that shape. Eight symbols, eight modules, listed once:
+This module IS that shape. Listed once:
 
     paths.get_global_config_path      where the env block lives
     paths.get_claude_config_home      the config dir root
+    paths.get_backup_root             cswap's data dir, which holds pin-proxy/
     settings                          read/write the pin record
     exceptions.AccountNotFoundError   pin resolution failures
     exceptions.ConfigError            ...
     switcher.ClaudeAccountSwitcher    the account store
-    switcher.switch_off_at_limit_account   walls the account a 429 just hit
+    autoswitch.report_reply           takes a wall or a refusal and decides
+                                      (optional: else the pin switches)
     autoswitch.proactive_switch_bar_pct    the used-% the engine switches at
                                       (optional: an older host has none)
+    autoswitch.PRIMARY_WALL_PCT       points short of full the keep bar sits
+                                      under `dynamic` (optional)
+    autoswitch.keepalive_due          when an idle cache is worth a ping
+                                      (optional: the pin has the rule itself
+                                      and asks cswap's copy first)
+    autoswitch.cache_aware_active     whether session affinity applies
+                                      (optional: the pin has the rule itself
+                                      and asks cswap's copy first)
+    autoswitch.last_engine_switch     the latest switch on record, with its
+                                      trigger (optional: an older host has
+                                      none)
+    poll_policy                       reset times of the usage windows
+    macos_keychain                    macOS: whether this process is
+                                      refused the Keychain
+    credentials                       the Keychain service name it asks for
     oauth                             token extraction and refresh
     claude_locks.claude_config_lock   serialize config rewrites
     pin                               cswap's identity readers over its own
