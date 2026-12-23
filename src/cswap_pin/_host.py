@@ -15,7 +15,8 @@ This module IS that shape. Listed once:
     exceptions.AccountNotFoundError   pin resolution failures
     exceptions.ConfigError            ...
     switcher.ClaudeAccountSwitcher    the account store
-    switcher.switch_off_at_limit_account   walls the account a 429 just hit
+    autoswitch.report_reply           takes a wall or a refusal and decides
+                                      (optional: else the pin switches)
     autoswitch.proactive_switch_bar_pct    the used-% the engine switches at
                                       (optional: an older host has none)
     autoswitch.PRIMARY_WALL_PCT       points short of full the keep bar sits
