@@ -41149,6 +41149,19 @@ def test_the_host_has_the_strategy_bar_hook():
     assert callable(getattr(autoswitch, "last_engine_switch", None))
 
 
+# `TestThePinStateVerb` fakes these with lambdas that accept any call, so a
+# rename passes there. Bound here as `pin_state` calls them.
+@pytest.mark.needs_host_seam
+def test_the_host_has_the_pin_state_readers():
+    import inspect
+
+    from claude_swap import pin
+
+    for reader in (pin._dead_wired_configs, pin.serving_port):
+        inspect.signature(reader).bind(None, connect_timeout=2.0)
+    inspect.signature(pin._pinned_email_now).bind(None)
+
+
 class TestThePinStateVerb:
     """`pin_state`, the verdict behind `cswap pin --state`. A caller's
     `grep -c OK` must not see an unreachable host and a broken pin merge into
@@ -41157,7 +41170,8 @@ class TestThePinStateVerb:
     Covers `WiredStale` x `ServingDaemon` x `HealthVerdict` x `PinnedRecord`
     (the last only asked when nothing is served): a stale wiring or a
     can_pin=false daemon is NOT-OK, a served daemon with no verdict is UNKNOWN,
-    and nothing served with no pin ever recorded is the only OK.
+    and OK is a served can_pin=true daemon, or nothing served with no pin ever
+    recorded.
 
     The host's `pin` is faked: CI installs the released claude-swap, which has
     no `claude_swap.pin`.
