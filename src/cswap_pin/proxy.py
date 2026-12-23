@@ -3498,6 +3498,18 @@ _SLOW_CACHE: dict = {}
 _PIN_STAGES = threading.local()
 
 
+@contextlib.contextmanager
+def _one_live_login_answer():
+    """One `_pin_is_the_live_login` answer per request. NEVER A TIMED MEMO:
+    within a request the bearer is already fixed, but the next one must see a
+    `/login`, or a bridge it creates gets the wrong owner for good."""
+    _PIN_STAGES.login = {}
+    try:
+        yield
+    finally:
+        _PIN_STAGES.login = None
+
+
 class _stage:
     """`with _stage("probe"):` adds the block's milliseconds to the open dict."""
     __slots__ = ("name", "t0")
@@ -10241,34 +10253,38 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
     def _pin_is_the_live_login(num: str) -> bool:
         """Whether slot ``num`` really holds the live login.
 
-        NOT `current_account_number()` alone. That resolves the identity in
-        `~/.claude.json`'s `oauthAccount`, and THIS PIN OVERWRITES that field
-        with the pinned identity so a live Remote Control bridge survives an
-        account rotation. Asking it is asking our own forgery: it answers "the
-        pin is already active", the provider swaps nothing on every request
-        afterwards, and `pin_is_noop` calls that the correct answer — so a
-        dead swap looks exactly like a healthy one, everywhere.
+        NOT `current_account_number()` alone. A host can resolve the identity
+        in `~/.claude.json`'s `oauthAccount`, and THIS PIN OVERWRITES that
+        field with the pinned identity so a live Remote Control bridge survives
+        an account rotation. Asking it is asking our own forgery: it answers
+        "the pin is already active", the provider swaps nothing on every
+        request afterwards, and `pin_is_noop` calls that the correct answer,
+        so a dead swap looks exactly like a healthy one, everywhere.
 
         The roster's `activeAccountNumber` is cswap's own record and the pin
-        never writes it, so it is what separates our splice from a person
-        genuinely logged in as the pinned account.
+        never writes it, so it is asked FIRST: on another slot the answer is
+        no. On this slot, absent or unreadable, the host decides, because a
+        bare `/login` leaves the roster stale. The host's read is the costly
+        one (2 `security` subprocesses on a Mac).
 
         THE PIN OWNS THIS, not the host. The host has an un-splice of its own,
         and while it is there the two agree — but it lives on a branch that is
         not merged, and the pin's own bearer swap must not be one rebase away
         from silence.
         """
-        if switcher.current_account_number() != num:
-            return False
-        # It claims to be us. Was that our splice?
+        answers = getattr(_PIN_STAGES, "login", None)  # this request's
+        if answers is not None and num in answers:
+            return answers[num]
         try:
             recorded = (switcher._get_sequence_data() or {}).get(
                 "activeAccountNumber")
         except Exception:  # noqa: BLE001 — an unreadable roster is not a verdict
-            return True
-        if recorded is None:
-            return True
-        return str(recorded) == str(num)
+            recorded = None
+        live = ((recorded is None or str(recorded) == str(num))
+                and switcher.current_account_number() == num)
+        if answers is not None:
+            answers[num] = live
+        return live
 
     # A one-shot flag for the pass currently running: set when the refresh was
     # DEFERRED rather than failed, so pin_is_noop can say "no token, but do not
@@ -14342,8 +14358,8 @@ def daemon_fingerprint(account_num: str = "", email: str = "") -> str:
         # a daemon does not read "no fingerprint" as "same as mine" and serve
         # stale code forever; the next successful read re-establishes it.
         code = b""
-    # AND THE HOST PACKAGE, because the daemon runs its code too. Every
-    # request asks `switcher.current_account_number()` through the `_host`
+    # AND THE HOST PACKAGE, because the daemon runs its code too. A
+    # request can ask `switcher.current_account_number()` through the `_host`
     # seam, so a claude_swap fix deployed under a live daemon changes nothing
     # it executes — the fingerprint does not move, no recycle happens, and
     # every check reports the daemon current while it serves the old copy.
@@ -24359,9 +24375,14 @@ class PinProxy:
         if memo is None:
             return provider(), None
         box: list = []
+        answers = getattr(_PIN_STAGES, "login", None)
+
+        def mint():
+            _PIN_STAGES.login = answers  # same request, another thread
+            box.append(provider())
+
         worker = threading.Thread(
-            target=lambda: box.append(provider()), name="pin-profile-mint",
-            daemon=True)
+            target=mint, name="pin-profile-mint", daemon=True)
         worker.start()
         worker.join(_PROFILE_MINT_WAIT_S)
         if not box:
@@ -24749,6 +24770,7 @@ class PinProxy:
                     pass
                 return
 
+    @_one_live_login_answer()
     def _plain_relay_request(self, request_line: str, conn: socket.socket) -> bool:
         """One request on an absolute-form proxy connection. Returns whether
         the connection may carry another.
@@ -25298,6 +25320,7 @@ class PinProxy:
                     pass
         return bool(getattr(self._local, "detached", False))
 
+    @_one_live_login_answer()
     def _handle_one_request(self, tls: ssl.SSLSocket, conn=None) -> bool:
         request_line = _read_line(tls)
         if not request_line:
