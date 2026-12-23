@@ -41170,8 +41170,8 @@ class TestThePinStateVerb:
     Covers `WiredStale` x `ServingDaemon` x `HealthVerdict` x `PinnedRecord`
     (the last only asked when nothing is served): a stale wiring or a
     can_pin=false daemon is NOT-OK, a served daemon with no verdict is UNKNOWN,
-    and OK is a served can_pin=true daemon, or nothing served with no pin ever
-    recorded.
+    and OK is a served can_pin=true daemon, or nothing served with no pin
+    recorded now. A pin recorded with nothing served is NOT-OK.
 
     The host's `pin` is faked: CI installs the released claude-swap, which has
     no `claude_swap.pin`.
@@ -41209,13 +41209,21 @@ class TestThePinStateVerb:
         why both must be driven."""
         from cswap_pin import proxy as pp
 
-        self._host(monkeypatch, port=4242)
+        host = self._host(monkeypatch)
+        got = []  # the timeout each of the three readers was handed
+        host._dead_wired_configs = (
+            lambda *a, **k: got.append(k.get("connect_timeout")) or [])
+        host.serving_port = (
+            lambda *a, **k: got.append(k.get("connect_timeout")) or 4242)
         for verdict, word in (((True, "can_pin=true"), "OK"),
                               ((False, "can_pin=false"), "NOT-OK")):
             monkeypatch.setattr(
-                pp, "_daemon_can_pin", lambda *a, _v=verdict, **k: _v)
-            assert pp.pin_state(self._sw(tmp_path / word)) == (
-                word, f"serving on port 4242, {verdict[1]}")
+                pp, "_daemon_can_pin",
+                lambda *a, _v=verdict, **k: got.append(k.get("timeout")) or _v)
+            assert pp.pin_state(
+                self._sw(tmp_path / word), connect_timeout=7.5) == (
+                    word, f"serving on port 4242, {verdict[1]}")
+        assert got == [7.5] * 6, got
 
     def test_stale_wiring_is_not_ok(self, tmp_path, monkeypatch):
         """`yes / no / none`: row 2a, the wiring half fails, and the token

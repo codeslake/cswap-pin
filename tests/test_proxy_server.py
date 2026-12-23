@@ -3968,7 +3968,11 @@ class TestChainRediscovery:
     it was itself chaining to."""
 
     def test_all(self, request, tmp_path_factory):
-        run_cases(self, request, tmp_path_factory)
+        try:
+            run_cases(self, request, tmp_path_factory)
+        finally:
+            for held in self.__dict__.pop("_held", []):  # see `_dead_port`
+                held.close()
 
     def case_follows_a_chain_that_appears_after_the_daemon_started(
         self, certdir, tmp_path
@@ -4848,7 +4852,12 @@ class TestChainRediscovery:
         assert _ambient_proxy(env) == "http://127.0.0.1:9901"
 
     def _dead_port(self) -> int:
-        """A port that refuses every dial: bound, never listening, and HELD.
+        """A port no other worker can be given: bound, never listening, HELD.
+
+        A dial to it fails on both CI kernels, but not alike: Linux refuses
+        it, Darwin times out (measured, `_held_port_refuses` in
+        tests/test_proxy.py, T2554). A case that needs a REFUSED dial takes
+        port 1.
 
         Closed, the number went back to the kernel, where another xdist
         worker's `bind(0)` could take it. The dial then succeeded, no hop was
@@ -5698,13 +5707,12 @@ class TestChainRediscovery:
         corporate inspector on this host. No error, nothing on screen.
         """
         outer = _LoopbackConnectProxy(("127.0.0.1", 0))
-        dead = self._dead_port()
         proxy = upstream = None
         try:
             outer._target = None  # set below, once the upstream exists
             proxy, upstream = self._proxy_over(
                 certdir, tmp_path,
-                f"http://127.0.0.1:{dead}",
+                "http://127.0.0.1:1",  # refused on Darwin too (`_dead_port`)
                 f"http://127.0.0.1:{outer.port}",
                 monkeypatch,
             )
