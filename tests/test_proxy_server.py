@@ -28786,7 +28786,7 @@ class TestSessionAffinityOnMessages:
                  "the engine moved to slot 2 for an expiring window"),
                 (("2", "manual"), "tok-B", "a hand switch moved to slot 2"),
                 (("2", "overloaded"), "tok-B",
-                 "the engine left an overloaded account for slot 2"),
+                 "the engine left an overloaded or refusing account for slot 2"),
                 (("2", "alternation"), "tok-A", None),
                 (("1", "expiring-window"), "tok-A", None),
                 (("1", "manual"), "tok-A", None),
