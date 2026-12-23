@@ -9216,8 +9216,10 @@ class _FakeSwitcher:
         # cswap's OWN record of the active slot. The pin never writes it,
         # which is the whole reason the provider can trust it. None = absent.
         self.roster_active = roster_active
+        self.asked = 0  # live-login reads
 
     def current_account_number(self):
+        self.asked += 1
         return self.active_num
 
     def _get_sequence_data(self):
@@ -9496,6 +9498,67 @@ class TestMakePinTokenProvider:
             "is every bridge going out as the rotated account, silently")
         assert provider.pin_is_noop() is False, (
             "a swap that did not happen was reported as nothing-to-do")
+
+    def case_a_roster_on_another_account_never_asks_for_the_live_login(
+            self, monkeypatch):
+        """The live-login read is 2 `security` subprocesses on a Mac, and
+        every pinned request asks. The roster already answers when it names
+        another slot."""
+        import json
+        from cswap_pin import proxy as pin_proxy
+        monkeypatch.setattr(
+            pin_proxy, "pin_profile_for",
+            lambda token: {"emailAddress": "pin@example.com"})
+        creds = json.dumps({"claudeAiOauth": {
+            "accessToken": "pin-live", "expiresAt": 10_000_000_000_000,
+            "refreshToken": "rt"}})
+        sw = _FakeSwitcher(active_num="1", backups={"2": creds},
+                           roster_active="4")
+        provider = pin_proxy.make_pin_token_provider(sw, "2", "pin@example.com")
+        assert provider() == "pin-live"
+        assert provider.pin_is_noop() is False
+        assert provider.can_pin_cached() is True
+        assert sw.asked == 0, sw.asked
+
+    def case_a_roster_on_the_pin_still_asks_for_the_live_login(
+            self, monkeypatch):
+        """A bare `/login` leaves the roster stale by design, so a roster that
+        names the pin does not settle it."""
+        import json
+        from cswap_pin import proxy as pin_proxy
+        monkeypatch.setattr(
+            pin_proxy, "pin_profile_for",
+            lambda token: {"emailAddress": "pin@example.com"})
+        creds = json.dumps({"claudeAiOauth": {
+            "accessToken": "pin-live", "expiresAt": 10_000_000_000_000,
+            "refreshToken": "rt"}})
+        sw = _FakeSwitcher(active_num="1", backups={"2": creds},
+                           roster_active="2")
+        provider = pin_proxy.make_pin_token_provider(sw, "2", "pin@example.com")
+        assert provider() == "pin-live"
+        assert sw.asked == 1, sw.asked
+
+    def case_an_unreadable_roster_leaves_the_answer_to_the_host(
+            self, monkeypatch):
+        import json
+        from cswap_pin import proxy as pin_proxy
+        monkeypatch.setattr(
+            pin_proxy, "pin_profile_for",
+            lambda token: {"emailAddress": "pin@example.com"})
+        creds = json.dumps({"claudeAiOauth": {
+            "accessToken": "pin-live", "expiresAt": 10_000_000_000_000,
+            "refreshToken": "rt"}})
+
+        class _NoRoster(_FakeSwitcher):
+            def _get_sequence_data(self):
+                raise OSError("sequence.json unreadable")
+
+        for live, token in (("2", None), ("1", "pin-live")):
+            sw = _NoRoster(active_num=live, backups={"2": creds})
+            provider = pin_proxy.make_pin_token_provider(
+                sw, "2", "pin@example.com")
+            assert provider() == token, (live, token)
+            assert provider.pin_is_noop() is (token is None), live
 
     def case_a_genuine_login_as_the_pin_is_still_a_no_op(self):
         """Control, and it is the case the guard must not break. When the

@@ -20473,12 +20473,14 @@ class TestThePolicyQuestionIsNeverAnsweredAsAnotherAccount:
         run_cases(self, request, tmp_path_factory)
 
     def _provider(self, certdir, monkeypatch, token=lambda n: "",
-                  pinned=True, active="1", busy=False):
+                  pinned=True, active="1", busy=False, live=None, asked=None):
         """A REAL provider over a store whose n-th read answers `token(n)`
         ("" is an unreadable credential, "expired" an expired one).
         `pinned=False` is a CLEARED pin; `active="2"` makes the pinned slot
         the live login; `busy` makes the refresh gate answer `consume-busy`
-        (a deferral)."""
+        (a deferral). `live` is a one-item list holding the live login where
+        it differs from the roster's `active`; `asked` takes one entry per
+        live-login read."""
         import cswap_pin.proxy as pp
 
         monkeypatch.setattr(
@@ -20490,7 +20492,9 @@ class TestThePolicyQuestionIsNeverAnsweredAsAnotherAccount:
             backup_dir = certdir
 
             def current_account_number(self):
-                return active
+                if asked is not None:
+                    asked.append(1)
+                return live[0] if live else active
 
             def _get_sequence_data(self):
                 return {"activeAccountNumber": active}
@@ -20605,6 +20609,94 @@ class TestThePolicyQuestionIsNeverAnsweredAsAnotherAccount:
             self._provider(certdir, monkeypatch, lambda n: "pin-token"),
             reject=())
         assert status == 200 and seen == ["Bearer pin-token"], (status, seen)
+
+    def case_one_pinned_request_asks_for_the_live_login_once(
+            self, certdir, monkeypatch):
+        """The read is 2 `security` subprocesses on a Mac. The warm thread
+        is off so that only the request's own reads are counted."""
+        import cswap_pin.proxy as pp
+
+        monkeypatch.setattr(pp.PinProxy, "_warm_mint_cache", lambda self: None)
+        for name, method, path in (
+                ("policy", "GET", self.POLICY),
+                ("create", "POST", "/v1/code/sessions")):
+            asked = []
+            status, seen = self._ask(
+                certdir, self._provider(
+                    certdir, monkeypatch, active="2", asked=asked),
+                path, method=method)
+            assert status == 200 and seen == ["Bearer session-bearer"], (
+                name, status, seen)
+            assert len(asked) == 1, (name, len(asked))
+        asked = []
+        reply, seen = self._ask_absolute(
+            certdir, self._provider(
+                certdir, monkeypatch, active="2", asked=asked))
+        assert reply.startswith(b"HTTP/1.1 200") and len(seen) == 1, (
+            reply[:40], seen)
+        assert len(asked) == 1, ("absolute", len(asked))
+
+    def case_the_next_request_on_a_kept_connection_asks_again(
+            self, certdir, monkeypatch):
+        """A `/login` as another account while the roster still names the pin
+        must be seen by the very next request: a bridge created on the wrong
+        bearer keeps that owner for good. Both proxy forms keep the
+        connection, so both are asked twice on one."""
+        import cswap_pin.proxy as pp
+        from cswap_pin.proxy import PinProxy, write_upstream_hint
+
+        monkeypatch.setattr(pp.PinProxy, "_warm_mint_cache", lambda self: None)
+        live = ["2"]
+        provider = self._provider(
+            certdir, monkeypatch, lambda n: "pin-token", active="2", live=live)
+        upstream = _FakeUpstream(certdir)
+        proxy = PinProxy(certdir=certdir, pin_token_provider=provider,
+                         upstream=("127.0.0.1", upstream.port))
+        proxy.start()
+        try:
+            tls = _kept_socket(proxy.port, certdir / "ca.pem")
+            try:
+                _reply_on(tls, "/api/oauth/validate")
+                live[0] = "1"
+                _reply_on(tls, "/api/oauth/validate")
+            finally:
+                tls.close()
+        finally:
+            proxy.stop()
+            upstream.stop()
+        assert upstream.auths_seen == ["Bearer t", "Bearer pin-token"], (
+            upstream.auths_seen)
+
+        live[0] = "2"
+        chain = _RecordingChain(
+            lambda req: b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        proxy = None
+        try:
+            write_upstream_hint(certdir, f"http://127.0.0.1:{chain.port}")
+            proxy = PinProxy(certdir=certdir, pin_token_provider=provider,
+                             rediscover_chain=True)
+            proxy.start()
+            c = socket.create_connection(("127.0.0.1", proxy.port), timeout=10)
+            try:
+                for login in ("2", "1"):
+                    live[0] = login
+                    c.sendall(
+                        b"GET https://api.anthropic.com/api/oauth/validate "
+                        b"HTTP/1.1\r\nHost: api.anthropic.com\r\n"
+                        b"Authorization: Bearer t\r\n\r\n")
+                    got = b""
+                    while b"\r\n\r\n" not in got:
+                        more = c.recv(4096)
+                        assert more, (login, got)
+                        got += more
+            finally:
+                c.close()
+        finally:
+            if proxy:
+                proxy.stop()
+            chain.stop()
+        sent = [re.search(rb"Bearer [^\s]+", r).group(0) for r in chain.seen]
+        assert sent == [b"Bearer t", b"Bearer pin-token"], sent
 
     def case_a_pin_token_still_refused_after_the_refetch_answers_503(
             self, certdir, monkeypatch):
@@ -21112,6 +21204,56 @@ class TestTheProfileQuestionIsNeverAnsweredAsAnotherAccount:
             assert status == 200 and body == raw and seen == [], (
                 form, status, body[:60], seen)
         assert took < 20, took
+
+    def case_a_remembered_profile_request_asks_for_the_live_login_once(
+            self, certdir, monkeypatch):
+        """With a body remembered the provider runs on its own thread, and
+        that thread's answer is the request's."""
+        import cswap_pin.proxy as pp
+
+        monkeypatch.setattr(pp.PinProxy, "_warm_mint_cache", lambda self: None)
+        self._seed(certdir)
+        asked = []
+        status, seen = self.h._ask(
+            certdir, self.h._provider(
+                certdir, monkeypatch, active="2", asked=asked),
+            self.PROFILE, ua=self.CC)
+        assert status == 200 and seen == ["Bearer session-bearer"], (
+            status, seen)
+        assert len(asked) == 1, len(asked)
+
+    def case_a_stalled_live_login_read_is_not_asked_a_second_time(
+            self, certdir, monkeypatch):
+        """The read outlasts the deadline unanswered: the remembered body goes
+        out then, and the request thread starts no read of its own."""
+        import cswap_pin.proxy as pp
+
+        monkeypatch.setattr(pp.PinProxy, "_warm_mint_cache", lambda self: None)
+        raw = self._seed(certdir)
+        monkeypatch.setattr(pp, "_PROFILE_MINT_WAIT_S", 0.3)
+        release = threading.Event()
+        reads = []
+
+        class Stalled(list):
+            def append(self, x):
+                super().append(x)
+                release.wait(3)
+
+        def provider():
+            reads.append(Stalled())
+            return self.h._provider(
+                certdir, monkeypatch, active="2", asked=reads[-1])
+
+        try:
+            got = self._asks(certdir, provider)
+        finally:
+            release.set()
+            for t in threading.enumerate():
+                if t.name == "pin-profile-mint":
+                    t.join(5)
+        for (form, (status, body, _h, seen)), asked in zip(got.items(), reads):
+            assert (status, body, seen, len(asked)) == (200, raw, [], 1), (
+                form, status, body[:60], seen, len(asked))
 
     def case_an_earlier_stall_on_the_connection_does_not_refuse_the_memo(
             self, certdir, monkeypatch):
