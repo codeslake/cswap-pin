@@ -20559,20 +20559,8 @@ _LAUNCH_LOCK_BUDGET_S = 0.5
 def _config_locks_are_free(budget: float) -> bool:
     """Can the session and the default config's lock each be taken within
     ``budget`` seconds? A probe, not a hold."""
-    paths = require("paths")
     proper_lockfile = require("claude_locks").proper_lockfile
-    seen = set()
-    for get in (paths.get_global_config_path,
-                paths.get_default_global_config_path):
-        try:
-            path = get()
-        except Exception as exc:  # noqa: BLE001 -- unresolvable: no opinion
-            logging.getLogger("claude-swap").debug(
-                "%s could not be resolved: %s", get.__name__, exc)
-            continue
-        if path in seen:
-            continue
-        seen.add(path)
+    for path in _each_config():
         try:
             with proper_lockfile(
                     path.parent / (path.name + ".lock"), timeout=budget):
