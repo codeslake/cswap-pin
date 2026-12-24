@@ -29602,10 +29602,14 @@ def _note_usage_headers(
     _spawn_usage_header_recorder(_run)
 
 
-# bearer token -> (monotonic time, was it a 529) per model reply of the last
-# `_OVERLOAD_WINDOW_S`; `_overload_due` holds the tokens with a 529 not yet
-# reported, `_overload_busy` says the one reporting thread is up.
-_OVERLOAD_WINDOW_S = 600.0
+# bearer token -> (monotonic time, was it a 529) per recent model reply;
+# `_overload_due` holds the tokens with a 529 not yet reported, `_overload_busy`
+# says the one reporting thread is up. A reply is counted for two minutes, so
+# healthy ones from before a storm do not hide it; the last five are kept for
+# ten, as a quiet host makes fewer than five calls in two minutes.
+_OVERLOAD_WINDOW_S = 120.0
+_OVERLOAD_QUIET_WINDOW_S = 600.0
+_OVERLOAD_QUIET_CALLS = 5
 _overload_lock = threading.Lock()
 _overload_seen: dict[str, collections.deque] = {}
 _overload_due: set[str] = set()
@@ -29632,7 +29636,9 @@ def _note_overload(
         if len(_overload_seen) > 8:
             del _overload_seen[next(iter(_overload_seen))]
         seen.append((now, overload))
-        while now - seen[0][0] > _OVERLOAD_WINDOW_S:
+        while now - seen[0][0] > (
+                _OVERLOAD_WINDOW_S if len(seen) > _OVERLOAD_QUIET_CALLS
+                else _OVERLOAD_QUIET_WINDOW_S):
             seen.popleft()
         if not overload:
             return

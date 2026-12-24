@@ -27465,15 +27465,40 @@ class TestAnOverloadIsReportedToCswap:
         host.answer(529)
         assert (host.spawns, host.reports) == (1, [])
 
-    def case_a_reply_older_than_ten_minutes_is_dropped(self, monkeypatch):
+    @staticmethod
+    def _clock(monkeypatch):
+        """The pin's monotonic clock, moved on by ``at[0]`` seconds."""
         from cswap_pin import proxy as pp
-        host = _OverloadHost(monkeypatch)
-        host.answer(200)
-        real = time.monotonic
+        real, at = time.monotonic, [0]
         monkeypatch.setattr(pp, "time", types.SimpleNamespace(
-            **{**vars(time), "monotonic": lambda: real() + 601}))
-        host.answer(529)
-        assert host.reports == [("1", "overload", 1, 1)]
+            **{**vars(time), "monotonic": lambda: real() + at[0]}))
+        return at
+
+    def case_healthy_replies_do_not_hide_a_storm_for_long(self, monkeypatch):
+        host = _OverloadHost(monkeypatch)
+        at = self._clock(monkeypatch)
+        for at[0] in range(0, 300, 10):
+            host.answer(200)
+        for at[0] in range(300, 421, 10):  # the storm's first two minutes
+            host.answer(529)
+        assert any(calls >= 5 and errors * 2 >= calls
+                   for _, _, errors, calls in host.reports), host.reports
+
+    def case_old_replies_are_dropped_down_to_five(self, monkeypatch):
+        # name -> (when each reply came, the last a 529; the calls counted)
+        rows = {
+            "a quiet host is heard": ((0, 130, 260, 390, 520), 5),
+            "only five outlast two minutes": ((0, 10, 20, 30, 40, 200), 5),
+            "none outlasts ten": ((0, 601), 1),
+        }
+        for name, (times, calls) in rows.items():
+            host = _OverloadHost(monkeypatch)
+            at = self._clock(monkeypatch)
+            for at[0] in times[:-1]:
+                host.answer(200)
+            at[0] = times[-1]
+            host.answer(529)
+            assert host.reports == [("1", "overload", 1, calls)], name
 
     def case_at_most_eight_bearers_are_counted(self, monkeypatch):
         from cswap_pin import proxy as pp
