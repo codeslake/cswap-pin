@@ -41180,8 +41180,7 @@ def test_the_host_has_the_pin_state_readers():
 
     from claude_swap import pin
 
-    for reader in (pin._dead_wired_configs, pin.serving_port):
-        inspect.signature(reader).bind(None, connect_timeout=2.0)
+    inspect.signature(pin._dead_wired_configs).bind(None, connect_timeout=2.0)
     inspect.signature(pin._pinned_email_now).bind(None)
 
 
@@ -41208,9 +41207,9 @@ class TestThePinStateVerb:
     def _host(self, monkeypatch, *, dead=(), port=None):
         from cswap_pin import proxy as pp
 
+        monkeypatch.setattr(pp, "serving_port", lambda *a, **k: port)
         host = types.SimpleNamespace(
             _dead_wired_configs=lambda *a, **k: list(dead),
-            serving_port=lambda *a, **k: port,
             _pinned_email_now=lambda sw: (pp.load_pin(sw.backup_dir) or [None])[0],
         )
         real = pp.require
@@ -41236,7 +41235,8 @@ class TestThePinStateVerb:
         got = []  # the timeout each of the three readers was handed
         host._dead_wired_configs = (
             lambda *a, **k: got.append(k.get("connect_timeout")) or [])
-        host.serving_port = (
+        monkeypatch.setattr(
+            pp, "serving_port",
             lambda *a, **k: got.append(k.get("connect_timeout")) or 4242)
         for verdict, word in (((True, "can_pin=true"), "OK"),
                               ((False, "can_pin=false"), "NOT-OK")):
@@ -41253,9 +41253,10 @@ class TestThePinStateVerb:
         probe is never reached."""
         from cswap_pin import proxy as pp
 
-        host = self._host(monkeypatch, dead=[tmp_path / "cfg.json"])
+        self._host(monkeypatch, dead=[tmp_path / "cfg.json"])
         calls = []
-        host.serving_port = lambda *a, **k: calls.append(1) or 4242
+        monkeypatch.setattr(
+            pp, "serving_port", lambda *a, **k: calls.append(1) or 4242)
         assert pp.pin_state(self._sw(tmp_path)) == (
             "NOT-OK", "1 wired config(s) not answering on their own port")
         assert not calls, "the token probe ran despite a stale wiring"
