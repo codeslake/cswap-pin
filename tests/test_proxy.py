@@ -41477,16 +41477,21 @@ def test_the_host_has_the_strategy_bar_hook():
     assert callable(getattr(autoswitch, "last_engine_switch", None))
 
 
-# `TestThePinStateVerb` fakes these with lambdas that accept any call, so a
-# rename passes there. Bound here as `pin_state` calls them.
+# The host fakes of `pin_state`, `clear_pin`, `heal_pin` and the menu accept any
+# call, so a rename passes there. Bound here as the pin calls them.
 @pytest.mark.needs_host_seam
-def test_the_host_has_the_pin_state_readers():
+def test_the_host_has_the_readers_the_pin_borrows():
     import inspect
 
     from claude_swap import pin
 
-    inspect.signature(pin._dead_wired_configs).bind(None, connect_timeout=2.0)
-    inspect.signature(pin._pinned_email_now).bind(None)
+    for reader in (pin._pinned_email_now, pin._raw_pin_record,
+                   pin._live_login_for_config, pin.pinned_identity):
+        inspect.signature(reader).bind(None)
+    inspect.signature(pin.identity_for_config).bind(None, email="e", num="1")
+    inspect.signature(pin._slot_for).bind(None, "e", "org")
+    inspect.signature(pin._config_address).bind({})
+    inspect.signature(pin._config_names_the_pin).bind(None, {}, ("e", "org"))
 
 
 # What `command` calls on the host, with what `switch_on` and `set_switch` read
@@ -41537,8 +41542,9 @@ class TestThePinStateVerb:
         from cswap_pin import proxy as pp
 
         monkeypatch.setattr(pp, "serving_port", lambda *a, **k: port)
+        monkeypatch.setattr(pp, "_dead_wired_configs",
+                            lambda *a, **k: list(dead))
         host = types.SimpleNamespace(
-            _dead_wired_configs=lambda *a, **k: list(dead),
             _pinned_email_now=lambda sw: (pp.load_pin(sw.backup_dir) or [None])[0],
         )
         real = pp.require
@@ -41560,9 +41566,10 @@ class TestThePinStateVerb:
         why both must be driven."""
         from cswap_pin import proxy as pp
 
-        host = self._host(monkeypatch)
+        self._host(monkeypatch)
         got = []  # the timeout each of the three readers was handed
-        host._dead_wired_configs = (
+        monkeypatch.setattr(
+            pp, "_dead_wired_configs",
             lambda *a, **k: got.append(k.get("connect_timeout")) or [])
         monkeypatch.setattr(
             pp, "serving_port",
@@ -41641,7 +41648,8 @@ class TestThePinStateVerb:
         def _boom(*a, **k):
             raise OSError("disk gone")
 
-        self._host(monkeypatch)._dead_wired_configs = _boom
+        self._host(monkeypatch)
+        monkeypatch.setattr(pp, "_dead_wired_configs", _boom)
         with pytest.raises(OSError, match="disk gone"):
             pp.pin_state(self._sw(tmp_path))
 

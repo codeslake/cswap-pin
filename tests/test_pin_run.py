@@ -5,8 +5,8 @@ it, re-pinning) is `set_pin`, `repin_current`, `_warn_if_bridges_disagree` and
 `pin_run` here; `command_args` and `command` are the parser and the verbs on
 top of them. `menu_root`, `menu_rows`, `menu_action` and `view_switches` are
 what the TUI's cloud menu and watch view show and do. `--clear`, `--heal`,
-`--ensure`, `--state`, `--get_certdir` and the wiring removal stay in cswap
-because they must work when this package is what is broken. These cases were
+`--ensure`, `--state` and `--get_certdir` go to cswap's `pin.run`, because they
+must be answered when this package is what is broken. These cases were
 written against cswap's own copies and are ported with them: the behaviours
 they defend (the rollback verdict is re-read, the pin names its account in the
 live config, a note never fails the action) moved with the code.
@@ -15,8 +15,8 @@ THE HOST'S `pin` IS FAKED. CI installs the released claude-swap, which has no
 `claude_swap.pin`, so the identity readers this code asks the host for
 (`identity_for_config`, `_slot_for`, `_live_login_for_config`,
 `_pinned_email_now`, `_config_address`, `_safe`) are stand-ins here, each a few
-lines of what the host does, and so are the TUI menu's `pinned_identity`,
-`_wiring_present` and `clear_pin`. `settings` is the installed claude-swap's,
+lines of what the host does, and so is the TUI menu's `pinned_identity`.
+`settings` is the installed claude-swap's,
 over a real settings.json. The host's `printer` is a stand-in too, tagging
 each styling call so a case sees WHICH styler an arm used.
 
@@ -83,8 +83,6 @@ def host(monkeypatch):
         _slot_for=lambda sw, email, org: None,
         _live_login_for_config=lambda sw: None,
         pinned_identity=lambda sw: _record(sw.backup_dir),
-        _wiring_present=lambda sw: False,
-        clear_pin=lambda sw: (True, "Unpinned the cloud account"),
         **{name: _forbidden(name) for name in FORBIDDEN},
     )
     printer = types.SimpleNamespace(
@@ -199,8 +197,11 @@ class TestTheCloudMenu:
         (False, False), (True, False), (False, True), (True, True)])
     def test_the_clear_row_follows_the_record_or_the_wiring(
             self, host, tmp_path, wired, recorded):
+        from claude_swap.paths import get_global_config_path
+
         sw = _sw(tmp_path)
-        host._wiring_present = lambda s: wired
+        get_global_config_path().write_text(json.dumps(
+            {"_cswapPinWiredKeys": ["HTTPS_PROXY"]} if wired else {}))
         if recorded:
             _write_record(sw.backup_dir, "one@example.com", "")
         ids = [aid for _, aid in pin_proxy.menu_rows(sw, [_acc("1")])]
@@ -251,10 +252,12 @@ class TestACloudMenuAction:
                        "so nothing was pinned")
         assert seen == []
 
-    def test_clear_reaches_the_hosts_clear_only_when_run(self, host, tmp_path):
+    def test_clear_reaches_the_pins_clear_only_when_run(
+            self, host, tmp_path, monkeypatch):
         sw = _sw(tmp_path)
         cleared = []
-        host.clear_pin = lambda s: cleared.append(s) or (True, "Unpinned")
+        monkeypatch.setattr(pin_proxy, "clear_pin",
+                            lambda s: cleared.append(s) or (True, "Unpinned"))
         label, op = pin_proxy.menu_action(sw, "pin:clear", [])
         assert label == "clear cloud pin"
         assert cleared == []
