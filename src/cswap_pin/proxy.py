@@ -9628,18 +9628,21 @@ def shell_prefix_main() -> int:
 
 # -- set, show and re-pin ------------------------------------------------------
 #
-# The half of `cswap pin` that only works WITH this package. Everything that
-# must still work when the package is absent or broken (clear, heal, --ensure,
-# the wiring removal, --get_port/--get_certdir/--set_port/--state) stays in
-# cswap and is not here.
+# The half of `cswap pin` that only works WITH this package, and its parser.
+# What must still work when the package is absent or broken (--clear, --heal,
+# --ensure, --state, --get_certdir, the wiring removal) stays in cswap's
+# `pin.run`: `command` hands exactly those verbs to it, and its arms for them
+# never come back to `command`.
 #
-# NEVER CALL BACK INTO THE HOST'S `pin.set_pin`, `pin.run`, `pin.repin_current`
-# OR `pin._warn_if_bridges_disagree`. cswap's copies are passthroughs to the
-# functions below, so a call back would recurse without end. What is asked of
-# the host is only what reads ITS account store or its console: the identity
-# lookups, the pin record as its own settings file has it, the address
-# casefold, the credential scrub, and the printer; for the menu, also the
-# wiring probe, the identity for display and `clear_pin`.
+# NEVER CALL BACK INTO THE HOST'S `pin.set_pin`, `pin.repin_current` OR
+# `pin._warn_if_bridges_disagree`, NOR INTO `pin.run` FOR ANY OTHER VERB.
+# cswap's copies are passthroughs to the functions below, so a call back would
+# recurse without end. What else is asked of the host is only what reads or
+# writes ITS account store, settings or console: the identity lookups, the pin
+# record as its own settings file has it, its settings file for the switches,
+# the JSON writer, the address casefold, the credential scrub, the wiring
+# readers, and the printer; for the menu, also the identity for display and
+# `clear_pin`.
 
 
 def repin_current(switcher) -> bool:
@@ -10048,7 +10051,7 @@ def pin_state(switcher, *, connect_timeout: float = 2.0) -> tuple[str, str]:
     dead = host._dead_wired_configs(switcher, connect_timeout=connect_timeout)
     if dead:
         return "NOT-OK", f"{len(dead)} wired config(s) not answering on their own port"
-    port = host.serving_port(switcher, connect_timeout=connect_timeout)
+    port = serving_port(switcher, connect_timeout=connect_timeout)
     if port is None:
         if host._pinned_email_now(switcher) is not None:
             return "NOT-OK", "a pin is recorded but nothing is wired or serving"
@@ -10130,6 +10133,253 @@ def pin_run(switcher, account: str | None) -> int:
     else:
         print(dimmed("New sessions pick this up."))
     return 0
+
+
+#: The verbs here whose stdout a script reads: the host keeps its terminal
+#: probe and its warnings off them.
+SCRIPT_FLAGS = frozenset({"--get_port", "--print-shell-prefix-path"})
+
+
+def command_args(argv: list[str], *, prog: str):
+    """``cswap pin``'s arguments, parsed. A usage error exits as argparse does.
+
+    Every flag is here, the host's verbs included; ``prog`` is what the usage
+    line names.
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description=(
+            "Keep Remote Control and Artifacts on one account while inference "
+            "follows the account swap. Needs the 'pin' extra."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  cswap pin 2          pin Remote Control / artifacts to account 2
+  cswap pin            show the current pin
+  cswap pin --clear    remove the pin (on a settings.json symlinked from a
+                       repository shared across machines: this host only)
+  cswap pin --clear --everywhere  also drop the shared pin record
+  cswap pin --heal     restart a pin proxy that died, or unwire it
+  cswap pin --get_port print the serving port (for scripts), or exit 1
+  cswap pin --get_certdir  print the cert directory (for scripts)
+  cswap pin --set_port N   serve on port N from the next start (0 = dynamic)
+  cswap pin --desktop on|off  let the Claude Desktop app's inference follow
+                       the account swap (cswap config: pin.desktopFollows)
+  cswap pin --connectors on|off  let claude.ai MCP connectors follow the pinned
+                       account (cswap config: pin.connectorsFollowPin)
+  cswap pin --ensure   repair a stale wiring before a launch (rc hooks)
+  cswap pin --state    print OK/NOT-OK/UNKNOWN and exit 0, for a monitor
+  cswap pin --print-shell-prefix-path  write the opt-in CLAUDE_CODE_SHELL_PREFIX
+                       script if missing and print its absolute path
+        """,
+    )
+    # EXACTLY ONE OF THESE. `--debug` stays outside the group; everything else
+    # is an action or a query, and a discarded one reads as a performed one.
+    one_of = parser.add_mutually_exclusive_group()
+    one_of.add_argument(
+        "account", nargs="?", metavar="NUM|EMAIL", help="Account to pin to"
+    )
+    one_of.add_argument("--clear", action="store_true", help="Remove the pin")
+    one_of.add_argument(
+        "--heal",
+        action="store_true",
+        help=(
+            "Restart the pin proxy if it died; if it cannot be restarted, "
+            "remove the wiring so sessions fall back instead of failing"
+        ),
+    )
+    # A query, so consumers need not read the pin's files.
+    one_of.add_argument(
+        "--get_port",
+        action="store_true",
+        help=(
+            "Print the port a live pin proxy is serving, and nothing else "
+            "(exit 1 if none). For scripts: PORT=$(cswap pin --get_port)"
+        ),
+    )
+    # The same for the path, which differs by platform.
+    one_of.add_argument(
+        "--get_certdir",
+        action="store_true",
+        help=(
+            "Print this host's pin state directory, and nothing else. For "
+            "scripts: D=$(cswap pin --get_certdir). Answers whether or not a "
+            "daemon is running; diagnosing a dead pin is when it is asked."
+        ),
+    )
+    # Persisted in the pin's own settings file; ~/.claude.json is for what
+    # Claude Code reads.
+    one_of.add_argument(
+        "--set_port",
+        type=int,
+        metavar="N",
+        help=(
+            "Serve on port N from the next daemon start. 0 means dynamic: "
+            "the kernel picks the port, which is the default."
+        ),
+    )
+    # The same setting as `cswap config set pin.desktopFollows`, in cswap's own
+    # settings.json.
+    one_of.add_argument(
+        "--desktop",
+        choices=("on", "off"),
+        help=(
+            "Let the Claude Desktop app's inference follow the account swap "
+            "(on) or not (off), and print the new state"
+        ),
+    )
+    one_of.add_argument(
+        "--connectors",
+        choices=("on", "off"),
+        help=(
+            "Let claude.ai MCP connectors follow the pinned account (on) or "
+            "not (off), and print the new state"
+        ),
+    )
+    # For an rc hook before every launch, unlike `--heal`, which prints for a
+    # human.
+    one_of.add_argument(
+        "--ensure",
+        action="store_true",
+        help=(
+            "Repair a stale pin wiring before a launch. Silent, never fails, "
+            "and does nothing when no pin is set. For rc hooks."
+        ),
+    )
+    # Three words and exit 0, so a monitor's `grep -c OK` cannot merge a broken
+    # pin with an unreachable host.
+    one_of.add_argument(
+        "--state",
+        action="store_true",
+        help=(
+            "Print the pin's health as one word (OK/NOT-OK/UNKNOWN) on "
+            "stdout, detail on stderr, and always exit 0."
+        ),
+    )
+    # Opt-in: only writes the script and prints where it is. Nothing here sets
+    # CLAUDE_CODE_SHELL_PREFIX; that stays the user's own line.
+    one_of.add_argument(
+        "--print-shell-prefix-path",
+        action="store_true",
+        help=(
+            "Write the script a user may point CLAUDE_CODE_SHELL_PREFIX at to "
+            "keep the programs Claude Code starts off the pin, if it is "
+            "missing, and print its absolute path and nothing else. Needs "
+            "cswap-pin 0.1.340 or newer."
+        ),
+    )
+    # A MODIFIER OF `--clear`, so outside the group. Alone it would be a
+    # discarded flag, and a discarded flag reads as a performed action.
+    parser.add_argument(
+        "--everywhere",
+        action="store_true",
+        help=(
+            "With --clear: when settings.json is a symlink shared across "
+            "machines, also drop the shared pin record. Without it --clear "
+            "unpins this host only and leaves the record for the others"
+        ),
+    )
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(argv)
+    if args.everywhere and not args.clear:
+        parser.error("--everywhere only applies to --clear")
+    return args
+
+
+def command(switcher, args) -> int:
+    """Run the verb `command_args` parsed: the exit code.
+
+    A verb that must work with this package broken goes to the host's
+    `pin.run`; the rest are answered here.
+    """
+    if args.clear or args.heal or args.ensure or args.state or args.get_certdir:
+        return require("pin").run(
+            switcher, None, clear=args.clear, everywhere=args.everywhere,
+            heal_only=args.heal, get_certdir=args.get_certdir,
+            ensure=args.ensure, state=args.state)
+
+    if args.set_port is not None:
+        printer = require("printer")
+        port = args.set_port
+        # 0 clears: `bind()` reads it as "choose one for me".
+        if port and not 0 < port <= 65535:
+            printer.error(f"Not a port: {port}")
+            return 1
+        try:
+            certdir = Path(switcher.backup_dir) / "pin-proxy"
+            certdir.mkdir(parents=True, exist_ok=True)
+            path = certdir / _SETTINGS_FILE
+            # Read-modify-write: the other settings in this file stay.
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raw = {}
+            except Exception:  # noqa: BLE001 (absent or garbage: start clean)
+                raw = {}
+            if port:
+                raw["port"] = port
+            else:
+                raw.pop("port", None)
+            switcher._write_json(path, raw)
+        except Exception as exc:  # noqa: BLE001
+            printer.error(f"Could not save the port: {require('pin')._safe(exc)}")
+            return 1
+        return 0
+
+    if args.desktop is not None or args.connectors is not None:
+        # The host's own settings.json, read per request: no restart.
+        settings = require("settings")
+        key, label, value = (
+            ("pin.desktopFollows", "Desktop follows", args.desktop)
+            if args.desktop is not None
+            else ("pin.connectorsFollowPin", "Connectors follow pin",
+                  args.connectors))
+        try:
+            on = settings.set_setting(switcher.backup_dir, key, value)
+        except Exception as exc:  # noqa: BLE001 (bad file, or the write failed)
+            require("printer").error(
+                f"Could not save {label.lower()}: {require('pin')._safe(exc)}")
+            return 1
+        print(f"{label}: {'on' if on else 'off'}")
+        return 0
+
+    if args.get_port:
+        # A number or nothing: `$(...)` reads this.
+        port = serving_port(switcher)
+        if port is None:
+            return 1
+        print(port)
+        return 0
+
+    if args.print_shell_prefix_path:
+        return shell_prefix_main()
+
+    rc = pin_run(switcher, args.account)
+    if args.account is None:  # the bare show also names the two switches
+        loaded = require("settings").load_pin_settings(switcher.backup_dir)
+        print(f"Desktop follows: {'on' if loaded.desktop_follows else 'off'}")
+        print("Connectors follow pin: "
+              f"{'on' if loaded.connectors_follow_pin else 'off'}")
+    return rc
+
+
+def serving_port(switcher, *, connect_timeout: float = 2.0) -> int | None:
+    """The port a live pin daemon is serving, or None.
+
+    From the daemon's own record, not the config, which differs during a
+    handover. A record outlives its daemon, so the port is probed.
+    """
+    record = Path(switcher.backup_dir) / "pin-proxy" / _STATE_FILE
+    try:
+        port = int(json.loads(record.read_text(encoding="utf-8"))["port"])
+    except Exception:  # noqa: BLE001 (absent/unreadable/malformed: no opinion)
+        return None
+    if not 0 < port <= 65535:
+        return None
+    return port if _port_answers(port, connect_timeout) else None
 
 
 def _warn_if_bridges_disagree(switcher) -> None:

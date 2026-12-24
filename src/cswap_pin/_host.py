@@ -41,12 +41,14 @@ This module IS that shape. Listed once:
     oauth                             token extraction and refresh
     claude_locks.claude_config_lock   serialize config rewrites
     pin                               cswap's identity readers over its own
-                                      backup store, for set/show/re-pin, and its
-                                      wiring, served-port and pin-record
-                                      readers, for --state; and, for the TUI
-                                      menu, the wiring probe, the identity for
-                                      display and clear_pin
-    printer                           accent, dimmed, warning: the CLI's styling
+                                      backup store, for set/show/re-pin, its
+                                      wiring and pin-record readers, for
+                                      --state, and `run`, for the verbs that
+                                      must work without this package; and, for
+                                      the TUI menu, the wiring probe, the
+                                      identity for display and clear_pin
+    printer                           accent, dimmed, warning, error: the CLI's
+                                      styling
 
 Two rules follow from putting it here:
 
