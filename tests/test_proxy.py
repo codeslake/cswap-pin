@@ -11319,6 +11319,233 @@ class TestWireGlobalConfig:
             "writtenBy": _own_version()})
         assert json.loads(cfg.read_text()) == mine
 
+    def _receipts(self, tmp_path, monkeypatch):
+        """A store holding one receipt of every kind the prune has to judge.
+
+        Returns ``(cfg, ca, folder, dead, kept)``, the last two as file names.
+        """
+        from cswap_pin.proxy import _ledger_path
+
+        ca = tmp_path / "ca.pem"
+        ca.write_text("PIN-CA\n")
+        cfg = self._config(tmp_path, monkeypatch, {})
+        default = tmp_path / "default.claude.json"
+        monkeypatch.setattr(
+            "claude_swap.paths.get_default_global_config_path", lambda: default)
+        folder = _ledger_path(cfg).parent
+        folder.mkdir(parents=True)
+        sessions = folder.parent / "sessions"
+        for name in ("a", "b", "c"):
+            (sessions / name).mkdir(parents=True)
+        for name in ("a", "c"):
+            (sessions / name / ".claude.json").write_text("{}")
+        shared = tmp_path / "shared.json"
+        shared.write_text("{}")
+        (sessions / "b" / ".claude.json").symlink_to(shared)
+        there = tmp_path / "there.json"
+        there.write_text("{}")
+        dangling = tmp_path / "dangling.json"
+        dangling.symlink_to(tmp_path / "nowhere")
+        denied = str(tmp_path / "denied.json")
+        real_lstat = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if str(path) == denied:
+                raise PermissionError(13, "denied")
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", lstat)
+
+        def put(name, days, text=None, **more):
+            path = folder / name
+            path.write_text(text if text is not None else json.dumps(
+                {"_cswapPinWiredKeys": ["HTTPS_PROXY"], **more}))
+            stamp = time.time() - days * 86400
+            os.utime(path, (stamp, stamp))
+            return name
+
+        def of(config):
+            return _ledger_path(config).name
+
+        dead = {
+            put("old-without-config.json", 8),
+            put("gone-config.json", 0, config=str(tmp_path / "gone.json")),
+            put("under-a-file.json", 0, config=str(there / "x.json")),
+        }
+        kept = {
+            put(of(default), 30),
+            put(of(sessions / "a" / ".claude.json"), 30),
+            put(of(shared.resolve()), 30),
+            put(of(sessions / "c" / ".claude.json"), 30,
+                text=json.dumps({"_cswapPinWiredKeys": []})),
+            put("config-there.json", 30, config=str(there)),
+            put("young-without-config.json", 6),
+            put("dangling-link.json", 30, config=str(dangling)),
+            put("lstat-denied.json", 30, config=denied),
+            put("relative-config.json", 30, config="no-such/.claude.json"),
+            put("not-json.json", 30, text="{"),
+            put("not-a-dict.json", 30, text="[]"),
+        }
+        (folder / "unreadable.json").mkdir()
+        kept.add("unreadable.json")
+        kept.add(of(cfg))  # written by the wiring call itself
+        return cfg, ca, folder, dead, kept
+
+    def case_a_write_removes_the_dead_receipts_once_a_person_said_yes(
+        self, tmp_path, monkeypatch
+    ):
+        from cswap_pin.proxy import wire_global_config
+
+        _cfg, ca, folder, dead, kept = self._receipts(tmp_path, monkeypatch)
+        content = {name: (folder / name).read_text() for name in dead}
+        (folder / ".prune-yes").touch()
+
+        assert wire_global_config(9955, ca) is True
+        assert {p.name for p in folder.glob("*.json")} == kept
+        logged = [json.loads(line)
+                  for line in (folder / ".pruned").read_text().splitlines()]
+        assert {e["name"]: e["content"] for e in logged} == content
+        assert (folder / ".pruned").stat().st_mode & 0o777 == 0o600
+        assert not (folder / ".prune-list").exists()
+
+    def case_without_the_yes_the_first_write_only_lists(
+        self, tmp_path, monkeypatch
+    ):
+        from claude_swap import claude_locks
+
+        from cswap_pin.proxy import wire_global_config
+
+        _cfg, ca, folder, dead, kept = self._receipts(tmp_path, monkeypatch)
+        held = []
+        scans = []  # one entry per scan: was the config lock still held
+        real_lock, real_listdir = claude_locks.claude_config_lock, os.listdir
+
+        @contextlib.contextmanager
+        def lock(*args, **kwargs):
+            with real_lock(*args, **kwargs):
+                held.append(True)
+                try:
+                    yield
+                finally:
+                    held.pop()
+
+        def listdir(path="."):
+            if str(path) == str(folder):
+                scans.append(bool(held))
+            return real_listdir(path)
+
+        monkeypatch.setattr(claude_locks, "claude_config_lock", lock)
+        monkeypatch.setattr(os, "listdir", listdir)
+
+        assert wire_global_config(9955, ca) is True
+        assert scans == [False], "one scan, after the config lock is released"
+        assert {p.name for p in folder.glob("*.json")} == kept | dead
+        listed = folder / ".prune-list"
+        assert listed.stat().st_mode & 0o777 == 0o600
+        rows = [line.split("\t") for line in listed.read_text().splitlines()]
+        assert {r[0] for r in rows} == dead
+        configs = {r[0]: r[1] for r in rows}
+        assert configs["old-without-config.json"] == "-"
+        assert configs["gone-config.json"] == str(tmp_path / "gone.json")
+        assert all(re.fullmatch(r"\d{4}-\d\d-\d\d", r[2]) for r in rows)
+        assert not (folder / ".prune-yes").exists()
+        assert not (folder / ".pruned").exists()
+
+        assert wire_global_config(None, None) is True
+        assert scans == [False], "a listed store is not scanned again"
+
+    def case_a_store_with_nothing_dead_still_gets_its_list(
+        self, tmp_path, monkeypatch
+    ):
+        from cswap_pin.proxy import _ledger_path, wire_global_config
+
+        ca = tmp_path / "ca.pem"
+        ca.write_text("PIN-CA\n")
+        cfg = self._config(tmp_path, monkeypatch, {})
+
+        assert wire_global_config(9955, ca) is True
+        assert (_ledger_path(cfg).parent / ".prune-list").read_text() == ""
+
+    def case_a_gone_path_that_is_not_utf8_is_still_listed(
+        self, tmp_path, monkeypatch
+    ):
+        from cswap_pin.proxy import _ledger_path, wire_global_config
+
+        ca = tmp_path / "ca.pem"
+        ca.write_text("PIN-CA\n")
+        cfg = self._config(tmp_path, monkeypatch, {})
+        folder = _ledger_path(cfg).parent
+        folder.mkdir(parents=True)
+        (folder / "odd.json").write_text(
+            json.dumps({"config": str(tmp_path / "gone-\udcff.json")}))
+
+        assert wire_global_config(9955, ca) is True
+        assert "odd.json\t" in (folder / ".prune-list").read_text()
+
+    def case_a_call_that_writes_nothing_prunes_nothing(
+        self, tmp_path, monkeypatch
+    ):
+        from cswap_pin.proxy import wire_global_config
+
+        _cfg, _ca, folder, dead, _kept = self._receipts(tmp_path, monkeypatch)
+        (folder / ".prune-yes").touch()
+
+        assert wire_global_config(None, None) is False
+        assert dead <= {p.name for p in folder.glob("*.json")}
+        assert not (folder / ".prune-list").exists()
+
+    def case_a_removal_that_cannot_be_recorded_does_not_happen(
+        self, tmp_path, monkeypatch
+    ):
+        from cswap_pin.proxy import wire_global_config
+
+        cfg, ca, folder, dead, kept = self._receipts(tmp_path, monkeypatch)
+        (folder / ".prune-yes").touch()
+        (folder / ".pruned").mkdir()  # no append can succeed
+
+        assert wire_global_config(9955, ca) is True
+        assert "HTTPS_PROXY" in json.loads(cfg.read_text())["env"]
+        assert {p.name for p in folder.glob("*.json")} == kept | dead
+
+    def case_a_config_that_comes_back_before_the_unlink_keeps_its_receipt(
+        self, tmp_path, monkeypatch
+    ):
+        from cswap_pin.proxy import wire_global_config
+
+        _cfg, ca, folder, _dead, _kept = self._receipts(tmp_path, monkeypatch)
+        (folder / ".prune-yes").touch()
+        back = str(tmp_path / "gone.json")
+        lstat = os.lstat
+        asked = []
+
+        def returns_after_the_first_look(path, *args, **kwargs):
+            if str(path) == back:
+                asked.append(path)
+                if len(asked) == 2:
+                    Path(back).write_text("{}")
+            return lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", returns_after_the_first_look)
+
+        assert wire_global_config(9955, ca) is True
+        assert len(asked) == 2
+        assert (folder / "gone-config.json").exists()
+        assert not (folder / "old-without-config.json").exists()
+
+    def case_the_record_of_removals_is_rotated_past_five_megabytes(
+        self, tmp_path, monkeypatch
+    ):
+        from cswap_pin.proxy import wire_global_config
+
+        _cfg, ca, folder, dead, _kept = self._receipts(tmp_path, monkeypatch)
+        (folder / ".prune-yes").touch()
+        old = b"x" * (5 * 1024 * 1024 + 1)
+        (folder / ".pruned").write_bytes(old)
+
+        assert wire_global_config(9955, ca) is True
+        assert (folder / ".pruned.1").read_bytes() == old
+        assert len((folder / ".pruned").read_text().splitlines()) == len(dead)
+
     def case_a_receipt_that_cannot_be_written_leaves_the_config_unwired(
         self, tmp_path, monkeypatch
     ):
