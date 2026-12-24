@@ -20,27 +20,40 @@ lines of what the host does, and so are the TUI menu's `pinned_identity`,
 over a real settings.json. The host's `printer` is a stand-in too, tagging
 each styling call so a case sees WHICH styler an arm used.
 
-THE FAKE HOST `pin` CARRIES THE FOUR ENTRY POINTS THAT MUST NEVER BE CALLED BACK
-(`set_pin`, `run`, `repin_current`, `_warn_if_bridges_disagree`): once cswap's
-copies delegate to this package, a call from here into them is an infinite
-recursion (`command` hands `run` only the verbs `run` never sends back, and the
-case for that replaces it). They record the call before raising, and the fixture asserts none
-was recorded at teardown for EVERY case in this file, because a raise alone is
-swallowed by the very `except Exception` guards these arms are full of.
+Two more are a launch's and the live login's: `launch_env` (the env a child is
+routed with, and the dead wiring it removes only under free config locks, the
+probe driven against real locks) and `splice_live_tier` (the pin account's
+tier in place of a team or enterprise one). `paths`, `claude_locks`,
+`subscription` and `oauth` are the installed claude-swap's; both config getters
+point at scratch files; the host's tier helpers are stand-ins like the rest.
+
+THE FAKE HOST `pin` CARRIES THE ENTRY POINTS THAT MUST NEVER BE CALLED BACK
+(`FORBIDDEN`): once cswap's copies delegate to this package, a call from here
+into them is an infinite recursion (`command` hands `run` only the verbs `run`
+never sends back, and the case for that replaces it). They record the call
+before raising, and the fixture asserts none was recorded at teardown for every
+case that uses it, because a raise alone is swallowed by the very
+`except Exception` guards these arms are full of.
 """
 
+import contextlib
 import itertools
 import json
+import logging
 import re
 import socket
 import sys
+import time
 import types
 
 import pytest
 
 import cswap_pin.proxy as pin_proxy
 
-FORBIDDEN = ("set_pin", "run", "repin_current", "_warn_if_bridges_disagree")
+FORBIDDEN = ("set_pin", "run", "repin_current", "_warn_if_bridges_disagree",
+             "wire_launch_env", "splice_live_tier")
+TIER_KEYS = ("subscriptionType", "rateLimitTier", "subscriptionTypeSource",
+             "subscriptionTypeVerifiedAt")
 
 
 def _record(backup):
@@ -72,8 +85,24 @@ def host(monkeypatch):
             raise RuntimeError(f"cswap_pin called back into the host's pin.{name}")
         return _call
 
+    real = pin_proxy.require
+
+    def _tier_of(credentials):
+        login = real("oauth").extract_oauth_data(credentials) or {}
+        return {k: login[k] for k in TIER_KEYS if k in login}
+
+    def _with_tier(credentials, tier):
+        data = json.loads(credentials)
+        login = data["claudeAiOauth"]
+        data["claudeAiOauth"] = {
+            **{k: v for k, v in login.items() if k not in TIER_KEYS}, **tier}
+        return json.dumps(data)
+
     pin = types.SimpleNamespace(
         calls=calls,
+        _SEAT_TIERS=("team", "enterprise"),
+        _tier_of=_tier_of,
+        _with_tier=_with_tier,
         _pinned_email_now=lambda sw: _record(sw.backup_dir),
         _safe=lambda exc: re.sub(r"(?<=://)[^/\s@]+@", "***@", str(exc)),
         _config_address=lambda oauth: (
@@ -93,7 +122,6 @@ def host(monkeypatch):
         warning=lambda msg, *, file=None: print(f"[warn:{msg}]"),
         error=lambda msg: print(f"[error:{msg}]", file=sys.stderr),
     )
-    real = pin_proxy.require
     fakes = {"pin": pin, "printer": printer}
     monkeypatch.setattr(pin_proxy, "require",
                         lambda name: fakes.get(name) or real(name))
@@ -1337,3 +1365,280 @@ class TestCommandRunsTheVerbs:
             "Connectors follow pin: on"]
         assert pin_proxy.command(sw, _args("2")) == 7
         assert capsys.readouterr().out == "Pinned: 1 (a@b.c)\n"
+
+
+@pytest.fixture
+def configs(tmp_path, monkeypatch):
+    """The session and default configs, BOTH getters on scratch paths."""
+    paths = pin_proxy.require("paths")
+    session = tmp_path / "session" / ".claude.json"
+    default = tmp_path / "home" / ".claude.json"
+    for cfg in (session, default):
+        cfg.parent.mkdir()
+        cfg.write_text("{}")
+    monkeypatch.setattr(paths, "get_global_config_path", lambda: session)
+    monkeypatch.setattr(paths, "get_default_global_config_path", lambda: default)
+    return session, default
+
+
+def _held(cfg):
+    return pin_proxy.require("claude_locks").proper_lockfile(
+        cfg.parent / (cfg.name + ".lock"), timeout=5)
+
+
+def _raise(exc):
+    def _call(*a, **k):
+        raise exc
+    return _call
+
+
+def _routed(env, port, ca_path):
+    return {**env, "HTTPS_PROXY": f"http://127.0.0.1:{port}", "CA": str(ca_path)}
+
+
+@pytest.fixture
+def unwired(monkeypatch):
+    seen = []
+    monkeypatch.setattr(pin_proxy, "unwire_if_dead", seen.append)
+    return seen
+
+
+class TestALaunchIsRoutedThroughThePin:
+    def _serving(self, tmp_path, monkeypatch, wire_env=_routed):
+        ca = tmp_path / "ca.pem"
+        monkeypatch.setattr(pin_proxy, "ensure_proxy", lambda sw: (41234, ca))
+        monkeypatch.setattr(pin_proxy, "wire_env", wire_env)
+        return ca
+
+    def test_a_serving_pin_gives_back_what_wire_env_made(
+            self, host, configs, unwired, tmp_path, monkeypatch):
+        ca = self._serving(tmp_path, monkeypatch)
+        env = {"A": "1"}
+        assert pin_proxy.launch_env(_sw(tmp_path), env) == {
+            "A": "1", "HTTPS_PROXY": "http://127.0.0.1:41234", "CA": str(ca)}
+        assert env == {"A": "1"}
+        assert unwired == []
+
+    def test_a_wire_env_that_writes_its_argument_and_raises_stays_outside(
+            self, host, configs, unwired, tmp_path, monkeypatch):
+        def half_wired(env, port, ca_path):
+            env["HTTPS_PROXY"] = "http://127.0.0.1:1"
+            raise RuntimeError("half wired")
+
+        self._serving(tmp_path, monkeypatch, half_wired)
+        env = {"A": "1"}
+        assert pin_proxy.launch_env(_sw(tmp_path), env) == {"A": "1"}
+        assert env == {"A": "1"}
+
+    @pytest.mark.parametrize("held", [False, True])
+    @pytest.mark.parametrize("failure", [
+        "no pin", "ensure_proxy raises", "wire_env raises"])
+    def test_no_proxy_unwires_once_and_only_under_free_locks(
+            self, host, configs, unwired, tmp_path, monkeypatch, failure, held):
+        monkeypatch.setattr(pin_proxy, "_LAUNCH_LOCK_BUDGET_S", 0.1)
+        self._serving(tmp_path, monkeypatch,
+                      _raise(RuntimeError("boom"))
+                      if failure == "wire_env raises" else _routed)
+        if failure == "no pin":
+            monkeypatch.setattr(pin_proxy, "ensure_proxy", lambda sw: None)
+        elif failure == "ensure_proxy raises":
+            monkeypatch.setattr(
+                pin_proxy, "ensure_proxy", _raise(RuntimeError("boom")))
+        sw = _sw(tmp_path)
+        env = {"A": "1"}
+        with _held(configs[0]) if held else contextlib.nullcontext():
+            assert pin_proxy.launch_env(sw, env) == {"A": "1"}
+        assert env == {"A": "1"}
+        assert unwired == ([] if held else [sw.backup_dir / "pin-proxy"])
+
+    def test_an_unwire_that_raises_still_returns_the_env(
+            self, host, configs, tmp_path, monkeypatch):
+        calls = []
+
+        def boom(certdir):
+            calls.append(certdir)
+            raise RuntimeError("unwire boom")
+
+        monkeypatch.setattr(pin_proxy, "ensure_proxy", lambda sw: None)
+        monkeypatch.setattr(pin_proxy, "unwire_if_dead", boom)
+        assert pin_proxy.launch_env(_sw(tmp_path), {"A": "1"}) == {"A": "1"}
+        assert len(calls) == 1
+
+    def test_a_switcher_without_a_backup_dir_still_returns_the_env(
+            self, host, configs, unwired):
+        assert pin_proxy.launch_env(object(), {"A": "1"}) == {"A": "1"}
+        assert unwired == []
+
+
+class TestTheLaunchLockProbe:
+    """The real probe against a real lock."""
+
+    def test_a_held_lock_is_false_within_the_budget(self, configs, monkeypatch):
+        # Above the bar below, so a probe that drops its budget and waits the
+        # module's default fails here.
+        monkeypatch.setattr(
+            pin_proxy.require("claude_locks"), "DEFAULT_TIMEOUT_S", 4.0)
+        with _held(configs[0]):
+            start = time.monotonic()
+            assert pin_proxy._config_locks_are_free(0.1) is False
+            assert 0.1 <= time.monotonic() - start <= 2.0
+        assert pin_proxy._config_locks_are_free(1.0) is True
+
+    def test_a_held_default_config_counts_while_the_session_one_is_free(
+            self, configs):
+        assert pin_proxy._config_locks_are_free(0.1) is True
+        with _held(configs[1]):
+            assert pin_proxy._config_locks_are_free(0.1) is False
+
+    @pytest.mark.parametrize("broken, other", [
+        ("get_global_config_path", 1),
+        ("get_default_global_config_path", 0)])
+    def test_a_getter_that_raises_leaves_the_other_one_asked(
+            self, configs, monkeypatch, caplog, broken, other):
+        monkeypatch.setattr(
+            pin_proxy.require("paths"), broken, _raise(RuntimeError("no home")))
+        with caplog.at_level(logging.DEBUG, logger="claude-swap"):
+            assert pin_proxy._config_locks_are_free(0.1) is True
+        assert [r.getMessage() for r in caplog.records
+                if r.name == "claude-swap"] == [
+            "_call could not be resolved: no home"]
+        with _held(configs[other]):
+            assert pin_proxy._config_locks_are_free(0.1) is False
+
+    def test_one_path_from_both_getters_is_asked_once(self, configs, monkeypatch):
+        paths = pin_proxy.require("paths")
+        monkeypatch.setattr(
+            paths, "get_default_global_config_path", lambda: configs[0])
+        taken = []
+
+        @contextlib.contextmanager
+        def lockfile(lock_dir, timeout):
+            taken.append((lock_dir, timeout))
+            yield
+
+        monkeypatch.setattr(
+            pin_proxy.require("claude_locks"), "proper_lockfile", lockfile)
+        assert pin_proxy._config_locks_are_free(0.3) is True
+        assert taken == [(configs[0].parent / ".claude.json.lock", 0.3)]
+
+
+TOKEN = "fake-access-token"
+TIERS = {
+    "max": {"subscriptionType": "max",
+            "rateLimitTier": "default_claude_max_20x",
+            "subscriptionTypeSource": "sign_in"},
+    "pro": {"subscriptionType": "pro", "rateLimitTier": "default_claude_ai"},
+    "team": {"subscriptionType": "team",
+             "rateLimitTier": "default_claude_max_5x"},
+    "enterprise": {"subscriptionType": "enterprise",
+                   "rateLimitTier": "default_claude_zero",
+                   "subscriptionTypeSource": "profile",
+                   "subscriptionTypeVerifiedAt": 1700000000000},
+}
+UNKNOWN_TIER = ("Pin tier unknown (not in its backup or the plan cache); "
+                "a team or enterprise tier goes live unchanged")
+
+
+def _login(tier):
+    """A login whose tier keys sit between keys that are not the tier's."""
+    return json.dumps({"claudeAiOauth": {
+        "accessToken": TOKEN, **TIERS.get(tier, {}), "expiresAt": 1},
+        "other": {"a": 1}})
+
+
+def _relogin(tier):
+    """`_login` as a splice writes it: the other keys first, then the tier."""
+    return json.dumps({"claudeAiOauth": {
+        "accessToken": TOKEN, "expiresAt": 1, **tier}, "other": {"a": 1}})
+
+
+def _plan(org_type, tier="default_claude_max_20x", email="cloud@example.com"):
+    key = pin_proxy.require("subscription").identity_key(email, "org-1")
+    return {key: {"plan": {"organizationType": org_type, "tier": tier}}}
+
+
+def _tier_sw(tmp_path, host, *, backup="", plans=None, slot="2", pinned=True,
+             reader=None):
+    sw = _sw(tmp_path)
+    if pinned:
+        _write_record(sw.backup_dir, "cloud@example.com", "org-1")
+    stored = {("2", "cloud@example.com"): backup}
+    sw._read_account_credentials = reader or (
+        lambda num, email: stored.get((num, email), ""))
+    sw._subscription_store = lambda: types.SimpleNamespace(
+        load=lambda: plans or {})
+    host._slot_for = lambda s, email, org: (
+        slot if (email, org) == ("cloud@example.com", "org-1") else None)
+    return sw
+
+
+def _spliced(caplog, sw, credentials):
+    """The splice's answer and the warnings it left. No record holds a token."""
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="claude-swap"):
+        out = pin_proxy.splice_live_tier(sw, credentials)
+    assert not any(TOKEN in r.getMessage() for r in caplog.records)
+    return out, [r.getMessage() for r in caplog.records
+                 if r.name == "claude-swap" and r.levelno >= logging.WARNING]
+
+
+class TestTheLiveLoginCarriesThePinsTier:
+    @pytest.mark.parametrize("pin_tier", [None, *TIERS])
+    @pytest.mark.parametrize("live_tier", [None, *TIERS])
+    def test_every_pair_of_live_and_pin_tiers(
+            self, host, tmp_path, caplog, live_tier, pin_tier):
+        sw = _tier_sw(tmp_path, host, backup=_login(pin_tier))
+        seat = live_tier in ("team", "enterprise")
+        live = _login(live_tier)
+        expected = (_relogin(TIERS[pin_tier])
+                    if seat and pin_tier in ("max", "pro") else live)
+        warned = [UNKNOWN_TIER] if seat and pin_tier is None else []
+        assert _spliced(caplog, sw, live) == (expected, warned)
+
+    @pytest.mark.parametrize("case, expected, warned", [
+        pytest.param({"plans": "claude_max"},
+                     {"subscriptionType": "max",
+                      "rateLimitTier": "default_claude_max_20x"}, [],
+                     id="no backup, cache knows"),
+        pytest.param({"plans": "claude_pro", "tier": 5},
+                     {"subscriptionType": "pro"}, [], id="non-text tier"),
+        pytest.param({"plans": "claude_team"}, None, [], id="cache says team"),
+        pytest.param({"plans": "claude_free"}, None, [UNKNOWN_TIER],
+                     id="no backup, cache does not know"),
+        pytest.param({"plans": "claude_max", "email": "else@example.com"},
+                     None, [UNKNOWN_TIER], id="cache of another account"),
+        pytest.param({}, None, [UNKNOWN_TIER], id="no backup, cache empty"),
+        pytest.param({"plans": "claude_max", "slot": None,
+                      "backup": "pro"},
+                     {"subscriptionType": "max",
+                      "rateLimitTier": "default_claude_max_20x"}, [],
+                     id="no slot"),
+        pytest.param({"pinned": False, "backup": "max"}, None, [], id="no pin"),
+    ])
+    def test_where_the_pins_tier_comes_from(
+            self, host, tmp_path, caplog, case, expected, warned):
+        case = dict(case)
+        plan_args = {k: case.pop(k) for k in ("tier", "email") if k in case}
+        if "plans" in case:
+            case["plans"] = _plan(case["plans"], **plan_args)
+        if "backup" in case:
+            case["backup"] = _login(case["backup"])
+        sw = _tier_sw(tmp_path, host, **case)
+        live = _login("enterprise")
+        assert _spliced(caplog, sw, live) == (
+            live if expected is None else _relogin(expected), warned)
+
+    @pytest.mark.parametrize("credentials", [
+        "", "not json", "[1]", '{"other": 1}', '{"claudeAiOauth": 1}'])
+    def test_malformed_credentials_come_back_as_they_were(
+            self, host, tmp_path, caplog, credentials):
+        sw = _tier_sw(tmp_path, host, backup=_login("max"))
+        assert _spliced(caplog, sw, credentials) == (credentials, [])
+
+    def test_a_reader_that_raises_leaves_the_login_and_says_so(
+            self, host, tmp_path, caplog):
+        sw = _tier_sw(tmp_path, host,
+                      reader=_raise(RuntimeError("store unreadable")))
+        live = _login("team")
+        assert _spliced(caplog, sw, live) == (
+            live, ["Pin tier splice skipped: RuntimeError('store unreadable')"])
