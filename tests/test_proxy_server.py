@@ -2714,12 +2714,9 @@ class TestLoopbackChainTrust:
         ensure_ca(foreign, "api.anthropic.com")
         upstream = _FakeUpstream(foreign)  # cert the pin proxy cannot trust
 
-        # A loopback chain that is recorded but NOT listening: bind a port,
-        # learn it, close it. The hint stays loopback; the dial must fail.
-        probe = socket.socket()
-        probe.bind(("127.0.0.1", 0))
-        dead_port = probe.getsockname()[1]
-        probe.close()
+        # A loopback chain that is recorded but NOT listening. The hint stays
+        # loopback; the dial must fail.
+        dead_port = 1  # refused on Darwin too (`_dead_port`)
 
         proxy = PinProxy(
             certdir=certdir,
@@ -3554,10 +3551,7 @@ class TestPinTimeHopTrust:
     ):
         from cswap_pin import proxy
 
-        probe = socket.socket()
-        probe.bind(("127.0.0.1", 0))
-        dead = probe.getsockname()[1]
-        probe.close()
+        dead = 1  # refused on Darwin too (`_dead_port`)
         monkeypatch.setattr(proxy, "_LOOPBACK", frozenset())
         proxy.write_upstream_hint(certdir, f"http://127.0.0.1:{dead}")
         msg = proxy.hop_trust_problem(certdir)
@@ -3969,7 +3963,11 @@ class TestChainRediscovery:
     it was itself chaining to."""
 
     def test_all(self, request, tmp_path_factory):
-        run_cases(self, request, tmp_path_factory)
+        try:
+            run_cases(self, request, tmp_path_factory)
+        finally:
+            for held in self.__dict__.pop("_held", []):  # see `_dead_port`
+                held.close()
 
     def case_follows_a_chain_that_appears_after_the_daemon_started(
         self, certdir, tmp_path
@@ -4075,11 +4073,8 @@ class TestChainRediscovery:
 
         upstream = _FakeUpstream(certdir)
         # Point the chain at a port nothing is listening on.
-        dead = socket.socket()
-        dead.bind(("127.0.0.1", 0))
-        dead_port = dead.getsockname()[1]
-        dead.close()
-        write_upstream_hint(certdir, f"http://127.0.0.1:{dead_port}")
+        dead = 1  # refused on Darwin too (`_dead_port`)
+        write_upstream_hint(certdir, f"http://127.0.0.1:{dead}")
 
         proxy = PinProxy(
             certdir=certdir,
@@ -4849,10 +4844,22 @@ class TestChainRediscovery:
         assert _ambient_proxy(env) == "http://127.0.0.1:9901"
 
     def _dead_port(self) -> int:
+        """A port no other worker can be given: bound, never listening, HELD.
+
+        A dial to it fails on both CI kernels, but not alike: Linux refuses
+        it, Darwin times out (measured, `_held_port_refuses` in
+        tests/test_proxy.py, T2554). A case whose proxy dials the port as a
+        chain hop takes port 1 instead, refused on both: that timeout is the
+        whole connect budget, which conftest raises to 10 s.
+
+        Closed, the number went back to the kernel, where another xdist
+        worker's `bind(0)` could take it. The dial then succeeded, no hop was
+        noted and the case read an empty log (T5610, load 102).
+        """
         s = socket.socket()
         s.bind(("127.0.0.1", 0))
+        self.__dict__.setdefault("_held", []).append(s)
         port = s.getsockname()[1]
-        s.close()
         assert port != 36301, port
         return port
 
@@ -4926,6 +4933,11 @@ class TestChainRediscovery:
         assert proxy.port != 36301, proxy.port
         return proxy, upstream
 
+    def case_a_dead_port_cannot_be_taken_while_a_case_relies_on_it(self):
+        dead = self._dead_port()
+        with socket.socket() as other, pytest.raises(OSError):
+            other.bind(("127.0.0.1", dead))
+
     def case_the_log_names_the_hop_that_carried_and_stays_quiet_after(
         self, certdir
     ):
@@ -4941,10 +4953,7 @@ class TestChainRediscovery:
 
         from cswap_pin import proxy as pin_proxy
 
-        dead = socket.socket()
-        dead.bind(("127.0.0.1", 0))
-        dead_port = dead.getsockname()[1]
-        dead.close()
+        dead_port = 1  # refused on Darwin too (`_dead_port`)
 
         good = socket.socket()
         good.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -5070,10 +5079,7 @@ class TestChainRediscovery:
             return lines[-1] if lines else ""
 
         try:
-            dead = socket.socket()
-            dead.bind(("127.0.0.1", 0))
-            dead_port = dead.getsockname()[1]
-            dead.close()
+            dead_port = 1  # refused on Darwin too (`_dead_port`)
 
             unconfigured = _egress_line([])
             degraded = _egress_line(
@@ -5112,10 +5118,7 @@ class TestChainRediscovery:
 
         from cswap_pin import proxy as pin_proxy
 
-        dead = socket.socket()
-        dead.bind(("127.0.0.1", 0))
-        dead_port = dead.getsockname()[1]
-        dead.close()
+        dead_port = 1  # refused on Darwin too (`_dead_port`)
 
         # Up, and answers CONNECT with a refusal — a proxy mid-restart whose
         # listener is live before its proxy logic is.
@@ -5154,7 +5157,7 @@ class TestChainRediscovery:
                     pass
             refused_lines = [
                 l for l in buf.getvalue().splitlines()
-                if f"{dead_port} unusable" in l
+                if f":{dead_port} unusable" in l
             ]
             assert refused_lines, (
                 f"a hop whose port is dead was skipped silently: "
@@ -5196,7 +5199,7 @@ class TestChainRediscovery:
         """
         from cswap_pin.proxy import PinProxy, write_upstream_hint
 
-        dead = self._dead_port()
+        dead = 1  # refused on Darwin too (`_dead_port`)
         write_upstream_hint(certdir, f"http://127.0.0.1:{dead}")
         monkeypatch.delenv("CSWAP_PIN_ALLOW_DIRECT", raising=False)
         proxy = PinProxy(
@@ -5229,9 +5232,9 @@ class TestChainRediscovery:
         finally:
             proxy.stop()
         lines = buf.getvalue().splitlines()
-        unusable = [i for i, l in enumerate(lines) if f"{dead} unusable" in l]
+        unusable = [i for i, l in enumerate(lines) if f":{dead} unusable" in l]
         refused = [i for i, l in enumerate(lines) if "egress REFUSED" in l]
-        assert unusable, f"no hop-unusable line at all: {buf.getvalue()!r}"
+        assert unusable, f"no hop-unusable line at all: {buf.getvalue()!r} {resp!r}"
         assert refused, f"no REFUSED line at all: {buf.getvalue()!r}"
         assert "dial failed" in lines[unusable[0]], lines[unusable[0]]
         assert unusable[0] < refused[0], (
@@ -5248,7 +5251,7 @@ class TestChainRediscovery:
         log above it."""
         from cswap_pin.proxy import PinProxy, write_upstream_hint
 
-        dead = self._dead_port()
+        dead = 1  # refused on Darwin too (`_dead_port`)
         write_upstream_hint(certdir, f"http://127.0.0.1:{dead}")
         monkeypatch.delenv("CSWAP_PIN_ALLOW_DIRECT", raising=False)
         proxy = PinProxy(
@@ -5278,7 +5281,7 @@ class TestChainRediscovery:
         finally:
             proxy.stop()
         lines = buf.getvalue().splitlines()
-        unusable = [i for i, l in enumerate(lines) if f"{dead} unusable" in l]
+        unusable = [i for i, l in enumerate(lines) if f":{dead} unusable" in l]
         refused = [i for i, l in enumerate(lines) if "egress REFUSED" in l]
         assert unusable, f"no hop-unusable line at all: {buf.getvalue()!r}"
         assert refused, f"no REFUSED line at all: {buf.getvalue()!r}"
@@ -5622,10 +5625,7 @@ class TestChainRediscovery:
         """
         from cswap_pin import proxy as pin_proxy
 
-        dead = socket.socket()
-        dead.bind(("127.0.0.1", 0))
-        dead_port = dead.getsockname()[1]
-        dead.close()
+        dead_port = 1  # refused on Darwin too (`_dead_port`)
 
         good = socket.socket()
         good.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -5659,7 +5659,7 @@ class TestChainRediscovery:
                 sock.close()
             first = [
                 l for l in buf.getvalue().splitlines()
-                if f"{dead_port} unusable" in l
+                if f":{dead_port} unusable" in l
             ]
             assert first, f"the first fault was not logged: {buf.getvalue()!r}"
 
@@ -5670,7 +5670,7 @@ class TestChainRediscovery:
                 sock.close()
             second = [
                 l for l in buf.getvalue().splitlines()
-                if f"{dead_port} unusable" in l
+                if f":{dead_port} unusable" in l
             ]
             assert not second, (
                 "A's fault was re-logged after B merely carried again — B "
@@ -5688,13 +5688,12 @@ class TestChainRediscovery:
         corporate inspector on this host. No error, nothing on screen.
         """
         outer = _LoopbackConnectProxy(("127.0.0.1", 0))
-        dead = self._dead_port()
         proxy = upstream = None
         try:
             outer._target = None  # set below, once the upstream exists
             proxy, upstream = self._proxy_over(
                 certdir, tmp_path,
-                f"http://127.0.0.1:{dead}",
+                "http://127.0.0.1:1",  # refused on Darwin too (`_dead_port`)
                 f"http://127.0.0.1:{outer.port}",
                 monkeypatch,
             )
@@ -5853,7 +5852,7 @@ class TestChainRediscovery:
         """
         from cswap_pin.proxy import PinProxy, write_upstream_hint
 
-        dead = self._dead_port()
+        dead = 1  # refused on Darwin too (`_dead_port`)
         # The hop BEHIND the dead one. A blind tunnel is opaque by
         # definition, so the discriminator is whether this hop is DIALLED at
         # all — not what comes back through it.
@@ -5914,7 +5913,7 @@ class TestChainRediscovery:
         """
         from cswap_pin.proxy import PinProxy, write_upstream_hint
 
-        dead = self._dead_port()
+        dead = 1  # refused on Darwin too (`_dead_port`)
         inner = _LoopbackConnectProxy(("127.0.0.1", 1))
         proxy = None
         try:
@@ -7844,9 +7843,7 @@ class TestChainRediscovery:
         assert f"127.0.0.1:{dead}" not in pp._ASKED_NOHEALTH, (
             "a hop that never answered was memoized as 4xx")
 
-        srv = socket.socket()
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", dead))
+        srv = self._held[-1]  # the socket holding `dead`, so no gap
         srv.listen(4)
 
         def serve():
@@ -9360,10 +9357,9 @@ class TestHealthEndpoint:
         """
         from cswap_pin.proxy import PinProxy, write_upstream_hint
 
-        # Two ports nothing listens on. The fake dial keys on them, so they
-        # only have to be distinct and unused.
-        _s = socket.socket(); _s.bind(("127.0.0.1", 0)); dead_port = _s.getsockname()[1]; _s.close()
-        _s = socket.socket(); _s.bind(("127.0.0.1", 0)); live_port = _s.getsockname()[1]; _s.close()
+        # Never dialled: the fake dial keys on these, so they only have to be
+        # distinct.
+        dead_port, live_port = 1, 2
 
         proxy = PinProxy(
             certdir=certdir,
@@ -9709,10 +9705,8 @@ class TestKeepAlive:
     def case_a_departing_daemon_closes_after_a_dead_chain_503(self, certdir):
         import cswap_pin.proxy as pp
 
-        dead = socket.socket()
-        dead.bind(("127.0.0.1", 0))
-        pp.write_upstream_hint(certdir, f"http://127.0.0.1:{dead.getsockname()[1]}")
-        dead.close()
+        # Port 1: refused on Darwin too (`TestChainRediscovery._dead_port`).
+        pp.write_upstream_hint(certdir, "http://127.0.0.1:1")
         self._closes_once_draining(
             certdir,
             pp.PinProxy(certdir=certdir, pin_token_provider=lambda: None,
@@ -28204,18 +28198,13 @@ class TestTheRefreshPostFollowsTheRecordedHop:
         assert hop.connects == 1, "the refresh did not go through the hop"
         assert upstream.heads_seen == [], "a request crossed an unverified hop"
 
-    @staticmethod
-    def _dead_port():
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            return s.getsockname()[1]
-
     def case_a_dead_hop_falls_through_to_the_next(self, tmp_path, monkeypatch):
         from cswap_pin import proxy
 
         with self._world(tmp_path, monkeypatch) as (_, signer, upstream, hop):
             proxy.write_upstream_hint(
-                _pin_dir(), f"http://alice:s3cr3t@127.0.0.1:{self._dead_port()}",
+                # Port 1: refused on Darwin too (`TestChainRediscovery._dead_port`).
+                _pin_dir(), "http://alice:s3cr3t@127.0.0.1:1",
                 str(signer / "ca.pem"), next_hop=f"http://127.0.0.1:{hop.port}")
             out = self._refresh()
         assert out.error is None, out
@@ -28254,7 +28243,7 @@ class TestTheRefreshPostFollowsTheRecordedHop:
         with self._world(tmp_path, monkeypatch) as (_, signer, _, hop):
             proxy.write_upstream_hint(
                 _pin_dir(), f"http://127.0.0.1:{hop.port}", str(signer / "ca.pem"),
-                next_hop=f"http://127.0.0.1:{self._dead_port()}")
+                next_hop="http://127.0.0.1:1")  # refused on Darwin too
             for exc in (ConnectionResetError, BrokenPipeError, TimeoutError):
                 sent = []
 

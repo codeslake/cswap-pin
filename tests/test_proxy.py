@@ -41172,6 +41172,278 @@ def test_the_host_has_the_strategy_bar_hook():
     assert callable(getattr(autoswitch, "last_engine_switch", None))
 
 
+# `TestThePinStateVerb` fakes these with lambdas that accept any call, so a
+# rename passes there. Bound here as `pin_state` calls them.
+@pytest.mark.needs_host_seam
+def test_the_host_has_the_pin_state_readers():
+    import inspect
+
+    from claude_swap import pin
+
+    for reader in (pin._dead_wired_configs, pin.serving_port):
+        inspect.signature(reader).bind(None, connect_timeout=2.0)
+    inspect.signature(pin._pinned_email_now).bind(None)
+
+
+class TestThePinStateVerb:
+    """`pin_state`, the verdict behind `cswap pin --state`. A caller's
+    `grep -c OK` must not see an unreachable host and a broken pin merge into
+    one number, so UNKNOWN has to stay distinguishable from NOT-OK.
+
+    Covers `WiredStale` x `ServingDaemon` x `HealthVerdict` x `PinnedRecord`
+    (the last only asked when nothing is served): a stale wiring or a
+    can_pin=false daemon is NOT-OK, a served daemon with no verdict is UNKNOWN,
+    and OK is a served can_pin=true daemon, or nothing served with no pin
+    recorded now. A pin recorded with nothing served is NOT-OK.
+
+    The host's `pin` is faked: CI installs the released claude-swap, which has
+    no `claude_swap.pin`.
+    """
+
+    def _sw(self, tmp_path):
+        backup = tmp_path / "backup"
+        (backup / "pin-proxy").mkdir(parents=True)
+        return types.SimpleNamespace(backup_dir=backup)
+
+    def _host(self, monkeypatch, *, dead=(), port=None):
+        from cswap_pin import proxy as pp
+
+        host = types.SimpleNamespace(
+            _dead_wired_configs=lambda *a, **k: list(dead),
+            serving_port=lambda *a, **k: port,
+            _pinned_email_now=lambda sw: (pp.load_pin(sw.backup_dir) or [None])[0],
+        )
+        real = pp.require
+        monkeypatch.setattr(
+            pp, "require", lambda n: host if n == "pin" else real(n))
+        return host
+
+    def test_nothing_wired_nothing_served_is_ok(self, tmp_path, monkeypatch):
+        """`no / no / none`: an unpinned machine has nothing to ask."""
+        from cswap_pin import proxy as pp
+
+        self._host(monkeypatch)
+        assert pp.pin_state(self._sw(tmp_path)) == (
+            "OK", "nothing wired, nothing served")
+
+    def test_the_daemon_half_decides_ok_or_not_ok(self, tmp_path, monkeypatch):
+        """`no / yes / ok` is the OK row. `no / yes / bad` is row 2b, the token
+        half fails: the same word as row 2a from a different probe, which is
+        why both must be driven."""
+        from cswap_pin import proxy as pp
+
+        host = self._host(monkeypatch)
+        got = []  # the timeout each of the three readers was handed
+        host._dead_wired_configs = (
+            lambda *a, **k: got.append(k.get("connect_timeout")) or [])
+        host.serving_port = (
+            lambda *a, **k: got.append(k.get("connect_timeout")) or 4242)
+        for verdict, word in (((True, "can_pin=true"), "OK"),
+                              ((False, "can_pin=false"), "NOT-OK")):
+            monkeypatch.setattr(
+                pp, "_daemon_can_pin",
+                lambda *a, _v=verdict, **k: got.append(k.get("timeout")) or _v)
+            assert pp.pin_state(
+                self._sw(tmp_path / word), connect_timeout=7.5) == (
+                    word, f"serving on port 4242, {verdict[1]}")
+        assert got == [7.5] * 6, got
+
+    def test_stale_wiring_is_not_ok(self, tmp_path, monkeypatch):
+        """`yes / no / none`: row 2a, the wiring half fails, and the token
+        probe is never reached."""
+        from cswap_pin import proxy as pp
+
+        host = self._host(monkeypatch, dead=[tmp_path / "cfg.json"])
+        calls = []
+        host.serving_port = lambda *a, **k: calls.append(1) or 4242
+        assert pp.pin_state(self._sw(tmp_path)) == (
+            "NOT-OK", "1 wired config(s) not answering on their own port")
+        assert not calls, "the token probe ran despite a stale wiring"
+
+    def test_pinned_but_nothing_served_is_not_ok(self, tmp_path, monkeypatch):
+        """A pin `--ensure` just tore down (dead wiring cleared, no daemon
+        restarted yet) must not read the same as a machine that was never
+        pinned: only the record's absence makes `nothing served` an honest
+        OK."""
+        from claude_swap.settings import settings_path
+        from cswap_pin import proxy as pp
+
+        sw = self._sw(tmp_path)
+        settings_path(sw.backup_dir).write_text(json.dumps(
+            {"remoteControl": {"pinnedEmail": "a@example.com"}}))
+        self._host(monkeypatch)
+        assert pp.pin_state(sw) == (
+            "NOT-OK", "a pin is recorded but nothing is wired or serving")
+
+    def test_not_ok_names_a_mint_stall_not_a_false_can_pin(
+            self, tmp_path, monkeypatch):
+        """A stalled mint and a plain `can_pin: false` are the same word,
+        NOT-OK, but different repairs: the detail must name the one that
+        happened."""
+        from cswap_pin import proxy as pp
+
+        self._host(monkeypatch, port=4242)
+        monkeypatch.setattr(
+            pp, "_daemon_can_pin",
+            lambda *a, **k: (False, "mint stalled 90s past the 60s wedge"))
+        assert pp.pin_state(self._sw(tmp_path)) == (
+            "NOT-OK",
+            "serving on port 4242, mint stalled 90s past the 60s wedge")
+
+    def test_daemon_with_no_verdict_is_unknown(self, tmp_path, monkeypatch):
+        """`no / yes / none`: row 3, THE CONTROL that separates UNKNOWN from
+        NOT-OK. Without it a verb that maps every non-OK probe outcome to
+        NOT-OK passes every other row in this class too."""
+        from cswap_pin import proxy as pp
+
+        self._host(monkeypatch, port=4242)
+        monkeypatch.setattr(
+            pp, "_daemon_can_pin", lambda *a, **k: (None, "no verdict"))
+        assert pp.pin_state(self._sw(tmp_path)) == (
+            "UNKNOWN",
+            "the daemon on port 4242 gave no verdict on /health (no verdict)")
+
+    def test_a_probe_raise_propagates(self, tmp_path, monkeypatch):
+        """The verb's caller words a raise as UNKNOWN and exits 0, so the
+        function must not turn one into a verdict of its own."""
+        from cswap_pin import proxy as pp
+
+        def _boom(*a, **k):
+            raise OSError("disk gone")
+
+        self._host(monkeypatch)._dead_wired_configs = _boom
+        with pytest.raises(OSError, match="disk gone"):
+            pp.pin_state(self._sw(tmp_path))
+
+
+class TestDaemonCanPinReadsHealth:
+    """Unreachable, malformed JSON and a missing `can_pin` field all collapse
+    to "no verdict" (None): none of them says whether the pin can read the
+    token, only that this probe cannot tell."""
+
+    def _stub_urlopen(self, monkeypatch, body=b"", *, raises=None):
+        """Stubs the OPENER `_daemon_can_pin` builds, not `urlopen`. Returns
+        the handler tuples `build_opener` was called with."""
+        calls = []
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return body
+
+        class _Opener:
+            def open(self, url, timeout=None):
+                if raises is not None:
+                    raise raises
+                return _Resp()
+
+        def _build_opener(*handlers):
+            calls.append(handlers)
+            return _Opener()
+
+        monkeypatch.setattr("urllib.request.build_opener", _build_opener)
+        return calls
+
+    def test_the_health_body_decides_the_verdict(self, monkeypatch):
+        from cswap_pin import proxy as pp
+
+        for body, verdict, why in (
+            (b'{"can_pin": true}', True, "can_pin true"),
+            (b'{"can_pin": false}', False, "can_pin false"),
+            (b'{"ok": true}', None, "an old daemon whose /health predates the field"),
+            (b"not json", None, "malformed json"),
+            (b"[1, 2, 3]", None, "valid json but not an object: no can_pin on it"),
+            # Exactly at the wedge is not past it: the pin's own strict `>`.
+            (json.dumps({"can_pin": True,
+                         "mint_stalled_s": pp._MINT_STALL_WEDGE_S}).encode(),
+             True, "at the wedge"),
+            # A healthy daemon publishes `mint_stalled_s: null`, distinct from
+            # a field genuinely absent (an old daemon).
+            (b'{"can_pin": true, "mint_stalled_s": null}', True, "explicit null"),
+            # The wedge check runs before `can_pin` is read, so it overrides a
+            # missing field too.
+            (b'{"mint_stalled_s": 90.0}', False, "past the wedge, no can_pin"),
+        ):
+            self._stub_urlopen(monkeypatch, body)
+            assert pp._daemon_can_pin(4242, timeout=1.0)[0] is verdict, why
+
+    def test_unreachable_is_no_verdict(self, monkeypatch):
+        from cswap_pin import proxy as pp
+
+        self._stub_urlopen(monkeypatch, raises=OSError("connection refused"))
+        assert pp._daemon_can_pin(4242, timeout=1.0) == (
+            None, "the daemon is unreachable")
+
+    def test_accepts_tcp_but_never_answers_is_not_can_pin(self, monkeypatch):
+        """A port this probe is handed already passed a raw connect, so a
+        socket timeout is a daemon accepting TCP and never responding: a
+        wedge, not "no verdict"."""
+        from cswap_pin import proxy as pp
+
+        self._stub_urlopen(monkeypatch, raises=TimeoutError("timed out"))
+        assert pp._daemon_can_pin(4242, timeout=1.0) == (
+            False, "accepted a connection but never answered /health")
+
+    def test_accepts_tcp_but_drops_mid_response_is_not_can_pin(self, monkeypatch):
+        """Same wedge, the other way it shows up: the connection resets before
+        a response arrives."""
+        import http.client
+
+        from cswap_pin import proxy as pp
+
+        self._stub_urlopen(
+            monkeypatch, raises=http.client.RemoteDisconnected("disconnected"))
+        assert pp._daemon_can_pin(4242, timeout=1.0) == (
+            False, "accepted a connection but never answered /health")
+
+    def test_mint_stalled_past_wedge_is_not_can_pin(self, monkeypatch):
+        """A reader of `/health` that skips the wedge calls OK a pin the pin
+        itself would already refuse to serve from."""
+        from cswap_pin import proxy as pp
+
+        self._stub_urlopen(
+            monkeypatch, b'{"can_pin": true, "mint_stalled_s": 90.0}')
+        can_pin, why = pp._daemon_can_pin(4242, timeout=1.0)
+        assert can_pin is False
+        assert "stall" in why, why
+
+    def test_bypasses_the_environments_proxy_settings(self, monkeypatch):
+        """A loopback health check must not be routed through `http_proxy`: a
+        probe of OUR daemon redirected through it would misread a healthy pin
+        as unreachable."""
+        import urllib.request
+
+        from cswap_pin import proxy as pp
+
+        calls = self._stub_urlopen(monkeypatch, b'{"can_pin": true}')
+        assert pp._daemon_can_pin(4242, timeout=1.0) == (True, "can_pin=true")
+        assert calls, "build_opener was never called"
+        assert any(
+            isinstance(h, urllib.request.ProxyHandler) and h.proxies == {}
+            for h in calls[0]
+        ), f"no empty ProxyHandler passed to build_opener: {calls[0]}"
+
+    def test_the_wedge_bound_is_the_pins_own(self, monkeypatch):
+        """Not the 60.0 literal cswap's copy carries: the pin's bound follows
+        the host's gate refresh timeout (T3657), so a stall between the two is
+        a healthy refresh in flight, not a wedge."""
+        from cswap_pin import proxy as pp
+
+        monkeypatch.setattr(pp, "_MINT_STALL_WEDGE_S", 80.0)
+        self._stub_urlopen(
+            monkeypatch, b'{"can_pin": true, "mint_stalled_s": 70.0}')
+        assert pp._daemon_can_pin(4242, timeout=1.0) == (True, "can_pin=true")
+        self._stub_urlopen(
+            monkeypatch, b'{"can_pin": true, "mint_stalled_s": 81.0}')
+        assert pp._daemon_can_pin(4242, timeout=1.0) == (
+            False, "mint stalled 81s past the 80s wedge")
+
+
 _ARENA_PROBE = """
 import ctypes, sys, threading
 from cswap_pin import proxy
