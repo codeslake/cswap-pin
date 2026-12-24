@@ -23453,7 +23453,7 @@ class TestTheTeardownSaysWhetherTheUnwireTook:
 
     @pytest.mark.parametrize("case", [
         "write-refused", "lock-held", "unreadable", "normal", "never-wired",
-        "another-port", "no-config"])
+        "another-port", "older-port-put-back", "no-config"])
     def test_the_log_line(self, tmp_path, monkeypatch, case):
         import claude_swap.claude_locks as claude_locks
         import claude_swap.paths as paths
@@ -23462,6 +23462,9 @@ class TestTheTeardownSaysWhetherTheUnwireTook:
         certdir, cfg, teardown = self._live_daemon(tmp_path, monkeypatch, paths)
         try:
             port = pin_proxy.read_daemon_state(certdir)["port"]
+            other = {"env": {"CSWAP_PIN_PORT": str(port + 1)}}
+            if case == "older-port-put-back":
+                cfg.write_text(json.dumps(other))  # the wire displaces it
             if case != "never-wired":
                 assert pin_proxy.wire_global_config(port, certdir / "ca.pem")
             assert (pin_proxy._wired_port() == port) == (case != "never-wired")
@@ -23482,8 +23485,7 @@ class TestTheTeardownSaysWhetherTheUnwireTook:
 
                 monkeypatch.setattr(claude_locks, "claude_config_lock", held)
                 if case == "another-port":
-                    cfg.write_text(json.dumps(
-                        {"env": {"CSWAP_PIN_PORT": str(port + 1)}}))
+                    cfg.write_text(json.dumps(other))
             elif case == "unreadable":
                 cfg.write_text("{")
             elif case == "no-config":
@@ -23502,6 +23504,9 @@ class TestTheTeardownSaysWhetherTheUnwireTook:
         if case == "normal":
             assert unwired, said
             assert pin_proxy._wired_port() is None
+        if case in ("never-wired", "another-port", "older-port-put-back"):
+            assert not unwired, said
+            assert "the config does not name this daemon's port" in said
 
 
 def _health_server(body: bytes | None):

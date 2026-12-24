@@ -837,7 +837,7 @@ class TestAnUnwireWithNothingToChangeInTheConfig:
 
 
 class TestClearPinAndTheLiveAccount:
-    PIN ={"emailAddress": "cloud@example.com", "accountUuid": "uuid-cloud"}
+    PIN = {"emailAddress": "cloud@example.com", "accountUuid": "uuid-cloud"}
     LIVE = {"emailAddress": "live@example.com", "accountUuid": "uuid-1"}
 
     def _spliced(self, box, oauth=None, live=None):

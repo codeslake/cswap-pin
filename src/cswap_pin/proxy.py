@@ -2877,7 +2877,8 @@ def wire_global_config(port: int | None, ca_path: Path | None,
     top of the process environment and would otherwise silently displace a
     wrapper's own proxy.
 
-    Passing ``port=None`` unwires. Returns True when the file changed.
+    Passing ``port=None`` unwires. Returns True when the config changed, or
+    when an unwire emptied a leftover receipt.
 
     Not retroactive: a session already running keeps the environment it was
     exec'd with (only a ``settings.json`` change re-applies env to a live
@@ -9533,11 +9534,11 @@ def _restore_record_from_wiring(
 
     AND SOMETHING IT WROTE, STILL THERE (`_wiring_is_live`). A receipt can
     outlive the wiring it once named -- this same module's own
-    `_read_ledger` docstring describes an emptied sidecar beside a config marker that survived it, and
-    the reverse happens too: a config truncated or hand-edited out from under
-    a receipt that never got the news. Trusting the mark alone there would
-    re-pin and re-wire a box the operator emptied by hand, from a receipt for
-    a wiring that no longer exists.
+    `_read_ledger` docstring describes an emptied sidecar beside a config
+    marker that survived it, and the reverse happens too: a config truncated
+    or hand-edited out from under a receipt that never got the news. Trusting
+    the mark alone there would re-pin and re-wire a box the operator emptied
+    by hand, from a receipt for a wiring that no longer exists.
 
     THE RECORD ONLY, NEVER THE WIRING, AND ONLY FROM `pin-identity.json`.
     `heal` ITSELF already re-wires once a record exists (its own code below
@@ -20626,13 +20627,17 @@ def daemon_main(account_num: str, email: str, certdir: Path) -> None:
             # `pin --clear` already does — the call simply never ran on the
             # path where the daemon goes away by itself.
             try:
-                wire_global_config(None, None)
-                # NOT ITS ANSWER: False is a refusal and also nothing to do.
+                changed = wire_global_config(None, None)
+                # NOT ITS ANSWER ALONE: False is a refusal and also nothing
+                # to do.
                 if _config_may_name_port(proxy.port):
                     _log_lifecycle("COULD NOT unwire .claude.json: it may "
                                    "still name this daemon's port")
-                    return
-                _log_lifecycle("unwired .claude.json — sessions fall back")
+                elif changed and _wired_port() is None:
+                    _log_lifecycle("unwired .claude.json — sessions fall back")
+                else:
+                    _log_lifecycle("the config does not name this daemon's "
+                                   "port")
             except Exception as exc:  # noqa: BLE001
                 # NAME THE FAILURE. If the unwire does not happen, every
                 # session started afterwards dials a port nothing serves, and
