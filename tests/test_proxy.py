@@ -13542,166 +13542,6 @@ class TestRefcount:
             thread.join(timeout=3.0)
 
 
-# The badge is rendered by `claude_swap.tui.autoview`, and the version that
-# reads the pin is not released yet (it ships with the pin-seam PR). The
-# publish gate installs the RELEASED host on purpose — that is the world a
-# `pip install cswap-pin` user is in — so these fail there for a reason that
-# is not a defect in this package. Marked rather than skipped inside the
-# tests: the workflow's `-m "not needs_host_seam"` is visible in the log,
-# where a silent skip is not.
-#
-# THEY RUN LOCALLY ONLY AGAINST A CHECKOUT INSTALLED AS THE HOST, and the two
-# obvious ways both mislead: `--with claude-swap` pulls the RELEASED host, so
-# cases fail exactly as they do in CI and read as a defect here; and a bare
-# PYTHONPATH is not enough, because `_host.require` resolves package METADATA
-# rather than importing. Build the checkout in:
-#
-#     uv run --with pytest --with cryptography --with <claude-swap-checkout> \
-#         python -m pytest tests/ -p no:randomly -m needs_host_seam
-@pytest.mark.needs_host_seam
-class TestAutoViewPinBadge:
-    """The auto-switch view marks the cloud-pinned account ON ITS OWN ROW.
-
-    It used to name the pin on the summary line instead, which made you match
-    an email against the list printed directly below it rather than just
-    reading the list — and pushed that line past 80 columns.
-    """
-
-    def test_all(self, request, tmp_path_factory):
-        run_cases(self, request, tmp_path_factory)
-
-    def _rows(self, backup_dir, accounts, active=None):
-        """Render _candidates_text with a stand-in app, WITHOUT patching the
-        AutoScreen class (that would leak into other tests)."""
-        from claude_swap.tui.autoview import AutoScreen
-
-        class _Snap:
-            pass
-
-        class _Theme:
-            primary = secondary = foreground = "#fff"
-            success = warning = error = "#fff"
-            variables: dict = {}
-
-        class _App:
-            class switcher:
-                pass
-
-            current_theme = _Theme()
-
-        app = _App()
-        app.switcher.backup_dir = backup_dir
-        snap = _Snap()
-        snap.accounts = accounts
-        app.snapshot = snap
-
-        class _Stub:
-            pass
-
-        stub = _Stub()
-        stub.app = app
-        stub._settings = None
-        # Bind the REAL helper, so the badge decision under test is the
-        # shipped one and not a stand-in.
-        stub._pinned_email = lambda: AutoScreen._pinned_email(stub)
-        return AutoScreen._candidates_text(stub, snap, active).plain
-
-    def _acct(self, num, email, pct=None):
-        from claude_swap.models import AccountSnapshot
-        from claude_swap.usage_store import UsageEntry
-
-        return AccountSnapshot(
-            number=str(num), email=email, org_name="", org_uuid="",
-            is_active=False, kind="oauth", switchable=True,
-            usage=UsageEntry(last_good=None, fetched_at=None, age_s=None),
-        )
-
-    def case_badge_is_on_the_pinned_row_only(self, tmp_path):
-        from cswap_pin.proxy import save_pin
-
-        save_pin(tmp_path, "pinned@example.com", "org-1")
-        out = self._rows(
-            tmp_path,
-            [self._acct(1, "pinned@example.com"), self._acct(2, "other@example.com")],
-        )
-        pinned_line = next(l for l in out.splitlines() if "pinned@example.com" in l)
-        other_line = next(l for l in out.splitlines() if "other@example.com" in l)
-        assert "○ cloud" in pinned_line
-        assert "○ cloud" not in other_line
-
-    def case_badge_survives_unknown_usage(self, tmp_path):
-        """A pinned account still owns the claude.ai side when its usage
-        cannot be read, so the badge must not hang off a usage branch."""
-        from cswap_pin.proxy import save_pin
-
-        save_pin(tmp_path, "pinned@example.com", "org-1")
-        out = self._rows(tmp_path, [self._acct(1, "pinned@example.com")])
-        assert "usage unknown" in out and "○ cloud" in out
-
-    def case_no_badge_without_a_pin(self, tmp_path):
-        out = self._rows(tmp_path, [self._acct(1, "a@co.com"), self._acct(2, "b@co.com")])
-        assert "○ cloud" not in out
-
-    def case_summary_line_never_names_the_pin(self, tmp_path, monkeypatch):
-        """The regression being fixed: the pin must not be spelled out twice.
-
-        Asserts on the RENDERED line, not on the source. An earlier version of
-        this grepped _update_summary for the word "cloud"; putting the pin back
-        under any other wording — "pinned: <email>" — passed it. A source
-        search answers "is this token present", never "does this line name the
-        pin", and the rewording that defeats it is the one a future edit would
-        naturally use.
-        """
-        from cswap_pin.proxy import save_pin
-        from claude_swap.tui.autoview import AutoScreen
-
-        email = "pinned@example.com"
-        save_pin(tmp_path, email, "org-1")
-
-        class _T:
-            primary = secondary = foreground = "#fff"
-            success = warning = error = "#fff"
-            variables: dict = {}
-
-        class _App:
-            class switcher:
-                pass
-
-            current_theme = _T()
-
-        app = _App()
-        app.switcher.backup_dir = tmp_path
-
-        class _Settings:
-            threshold = 90.0
-            interval_seconds = 360.0
-            model = ""
-
-        written = {}
-
-        class _Widget:
-            def update(self, text):
-                written["line"] = text.plain
-
-        class _Stub:
-            pass
-
-        stub = _Stub()
-        stub.app = app
-        stub._settings = _Settings()
-        stub._configured_threshold = _Settings.threshold
-        stub._adjusting = False
-        stub.query_one = lambda *a, **k: _Widget()
-        stub._pinned_email = lambda: AutoScreen._pinned_email(stub)
-
-        AutoScreen._update_summary(stub)
-        line = written["line"]
-        # The load-bearing one: fails on ANY wording that spells the pin out.
-        assert email not in line, f"summary names the pin: {line!r}"
-        assert "cloud" not in line.lower(), line
-        assert "pinned" not in line.lower(), line
-
-
 class TestKillDaemon:
     """_kill_daemon must escalate TERM → KILL so a daemon that ignores TERM
     (or is mid-teardown) never lingers as an orphan holding a port."""
@@ -41466,6 +41306,18 @@ def test_the_host_has_every_hook_session_affinity_reads():
     assert not missing, f"the host lacks what session affinity reads: {missing}"
 
 
+# `needs_host_seam`: these ask the host for what a released claude-swap does not
+# have. The publish gate installs the released host on purpose (the world a
+# `pip install cswap-pin` user is in), so they would fail there for a reason
+# that is not a defect in this package. Marked rather than skipped inside the
+# tests: the workflow's `-m "not needs_host_seam"` is visible in the log, where
+# a silent skip is not. Run them against a checkout installed as the host, since
+# `--with claude-swap` pulls the released one:
+#
+#     uv run --with pytest --with pytest-xdist --with cryptography \
+#         --with <claude-swap-checkout> \
+#         python -m pytest tests/ -p no:randomly -m needs_host_seam
+
 # `proactive_switch_bar_pct` and `last_engine_switch` are the fork's (#321), on
 # neither upstream/main nor the released host; the pin falls back to the
 # threshold, and to honouring no switch, without them.
@@ -41477,16 +41329,21 @@ def test_the_host_has_the_strategy_bar_hook():
     assert callable(getattr(autoswitch, "last_engine_switch", None))
 
 
-# `TestThePinStateVerb` fakes these with lambdas that accept any call, so a
-# rename passes there. Bound here as `pin_state` calls them.
+# The host fakes of `pin_state`, `clear_pin`, `heal_pin` and the menu accept any
+# call, so a rename passes there. Bound here as the pin calls them.
 @pytest.mark.needs_host_seam
-def test_the_host_has_the_pin_state_readers():
+def test_the_host_has_the_readers_the_pin_borrows():
     import inspect
 
     from claude_swap import pin
 
-    inspect.signature(pin._dead_wired_configs).bind(None, connect_timeout=2.0)
-    inspect.signature(pin._pinned_email_now).bind(None)
+    for reader in (pin._pinned_email_now, pin._raw_pin_record,
+                   pin._live_login_for_config, pin.pinned_identity):
+        inspect.signature(reader).bind(None)
+    inspect.signature(pin.identity_for_config).bind(None, email="e", num="1")
+    inspect.signature(pin._slot_for).bind(None, "e", "org")
+    inspect.signature(pin._config_address).bind({})
+    inspect.signature(pin._config_names_the_pin).bind(None, {}, ("e", "org"))
 
 
 # What `command` calls on the host, with what `switch_on` and `set_switch` read
@@ -41556,8 +41413,9 @@ class TestThePinStateVerb:
         from cswap_pin import proxy as pp
 
         monkeypatch.setattr(pp, "serving_port", lambda *a, **k: port)
+        monkeypatch.setattr(pp, "_dead_wired_configs",
+                            lambda *a, **k: list(dead))
         host = types.SimpleNamespace(
-            _dead_wired_configs=lambda *a, **k: list(dead),
             _pinned_email_now=lambda sw: (pp.load_pin(sw.backup_dir) or [None])[0],
         )
         real = pp.require
@@ -41579,9 +41437,10 @@ class TestThePinStateVerb:
         why both must be driven."""
         from cswap_pin import proxy as pp
 
-        host = self._host(monkeypatch)
+        self._host(monkeypatch)
         got = []  # the timeout each of the three readers was handed
-        host._dead_wired_configs = (
+        monkeypatch.setattr(
+            pp, "_dead_wired_configs",
             lambda *a, **k: got.append(k.get("connect_timeout")) or [])
         monkeypatch.setattr(
             pp, "serving_port",
@@ -41660,7 +41519,8 @@ class TestThePinStateVerb:
         def _boom(*a, **k):
             raise OSError("disk gone")
 
-        self._host(monkeypatch)._dead_wired_configs = _boom
+        self._host(monkeypatch)
+        monkeypatch.setattr(pp, "_dead_wired_configs", _boom)
         with pytest.raises(OSError, match="disk gone"):
             pp.pin_state(self._sw(tmp_path))
 

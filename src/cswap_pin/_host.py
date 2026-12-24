@@ -9,7 +9,8 @@ scattered across 2800 lines is a dependency nobody can see the shape of.
 This module IS that shape. Listed once:
 
     paths.get_global_config_path      where the env block lives
-    paths.get_default_global_config_path  the default profile's config, whose
+    paths.get_default_global_config_path  the default profile's config: the
+                                      other one a wiring can be in, and whose
                                       lock a launch also probes
     paths.get_claude_config_home      the config dir root
     paths.get_backup_root             cswap's data dir, which holds pin-proxy/
@@ -42,18 +43,17 @@ This module IS that shape. Listed once:
     credentials                       the Keychain service name it asks for
     oauth                             token extraction and refresh
     claude_locks.claude_config_lock   serialize config rewrites
-    claude_locks.proper_lockfile      probe a config lock under a launch's own
-                                      budget
+    claude_locks.proper_lockfile      the same lock on each config, for the
+                                      clear and heal (with DEFAULT_TIMEOUT_S),
+                                      and probed under a launch's own budget
     subscription.identity_key         the plan cache's key for the pinned
                                       account
     pin                               cswap's identity readers over its own
-                                      backup store, for set/show/re-pin, its
-                                      wiring and pin-record readers, for
-                                      --state, and `run`, for the verbs that
-                                      must work without this package; for the
-                                      TUI menu, the wiring probe, the identity
-                                      for display and clear_pin; and, for the
-                                      live login's tier, `_tier_of`,
+                                      backup store (set, show, re-pin, clear,
+                                      heal and the TUI menu), its pin-record
+                                      readers, and `run`, for the verbs that
+                                      must work without this package; and, for
+                                      the live login's tier, `_tier_of`,
                                       `_with_tier`, `_SEAT_TIERS`, `_slot_for`
                                       and `pinned_identity`
     printer                           accent, dimmed, warning, error: the CLI's

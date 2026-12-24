@@ -9628,23 +9628,21 @@ def shell_prefix_main() -> int:
 
 # -- set, show and re-pin ------------------------------------------------------
 #
-# The half of `cswap pin` that only works WITH this package, and its parser.
-# What must still work when the package is absent or broken (--clear, --heal,
-# --ensure, --state, --get_certdir, the wiring removal) stays in cswap's
-# `pin.run`: `command` hands exactly those verbs to it, and its arms for them
-# never come back to `command`.
+# The half of `cswap pin` that only works WITH this package, its parser, and
+# the clear and heal of the wiring. `command` hands --clear, --heal, --ensure,
+# --state and --get_certdir to cswap's `pin.run`, which must answer them with
+# this package absent or broken; its arms never come back to `command`.
 #
 # NEVER CALL BACK INTO THE HOST'S `pin.set_pin`, `pin.repin_current`,
-# `pin._warn_if_bridges_disagree`, `pin.wire_launch_env` OR
-# `pin.splice_live_tier`, NOR INTO `pin.run` FOR ANY OTHER VERB. cswap's
-# `set_pin` and `run`'s show and set arms delegate here, so a call back recurses
-# without end, and any other of these may delegate at any release. What else is
-# asked of the host is only what
-# reads or writes ITS account store, settings or console: the identity lookups,
-# the tier rules over its credential, the pin record as its own settings file
-# has it, its settings file for the switches, the JSON writer, the address
-# casefold, the credential scrub, the wiring readers, and the printer; for the
-# menu, also the identity for display and `clear_pin`.
+# `pin._warn_if_bridges_disagree`, `pin.clear_pin`, `pin.heal`,
+# `pin.wire_launch_env` OR `pin.splice_live_tier`, NOR INTO `pin.run` FOR ANY
+# OTHER VERB. cswap's `set_pin` and `run`'s show and set arms delegate here, so
+# a call back recurses without end, and any other of these may delegate at any
+# release. What else is asked of the host is only what reads or writes ITS
+# account store, settings or console: the identity lookups and the display
+# identity, the tier rules over its credential, the pin record as its own
+# settings file has it, its settings file for the switches, the JSON writer, the
+# address casefold, the credential scrub, and the printer.
 
 
 def repin_current(switcher) -> bool:
@@ -9894,6 +9892,510 @@ def splice_live_tier(switcher, credentials: str) -> str:
         return credentials
 
 
+# -- heal, clear, and the wiring readers under them --------------------------
+#
+# NOT merged with `_read_ledger`, which stops at an emptied sidecar:
+# `_wire_mark_of` still finds a marker inside `.claude.json` under one.
+
+_host_log = logging.getLogger("claude-swap")
+
+
+def _each_config(level: int = logging.DEBUG):
+    """Both global configs in read order, once each (one path when
+    ``CLAUDE_CONFIG_DIR`` is unset)."""
+    paths = require("paths")
+    seen = set()
+    for get in (paths.get_global_config_path,
+                paths.get_default_global_config_path):
+        # THE GETTER CAN RAISE (`Path.home()` with no HOME), and a config that
+        # cannot be located is no reason to abandon the other.
+        try:
+            path = get()
+        except Exception as exc:  # noqa: BLE001
+            _host_log.log(level, "%s could not be resolved: %s", get.__name__,
+                          exc, stacklevel=2)
+            continue
+        if path not in seen:
+            seen.add(path)
+            yield path
+
+
+def _read_receipt(config_path: Path) -> dict:
+    """The sidecar receipt, or ``{}``. A present one that cannot be read is
+    said, since it hides a live wiring from heal and clear alike."""
+    try:
+        path = _ledger_path(config_path)
+    except Exception as exc:  # noqa: BLE001, no backup root means no pin
+        _host_log.debug("no pin receipt path for %s: %r", config_path, exc)
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:  # never pinned: silent
+        return {}
+    except Exception as exc:  # noqa: BLE001
+        _host_log.warning(
+            "%s exists but could not be read (%s), so it is treated as no pin "
+            "receipt. If a pin IS wired, heal/purge/--ensure will all report "
+            "nothing to do while the env block still names its proxy.",
+            path, exc)
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _nonempty_mark(raw: object) -> list | None:
+    mark = raw.get(_WIRE_MARK) if isinstance(raw, dict) else None
+    return mark if isinstance(mark, list) and mark else None
+
+
+def _saved_from(raw: object) -> dict:
+    saved = raw.get(f"{_WIRE_MARK}Saved") if isinstance(raw, dict) else None
+    return dict(saved) if isinstance(saved, dict) else {}
+
+
+def _saved_of(raw: object, config_path: Path) -> dict:
+    """What the wiring displaced, from the receipt `_wire_mark_of` answers
+    from: else one wiring's values go back over another's keys."""
+    side = _read_receipt(config_path)
+    if _WIRE_MARK in side and not (
+            _nonempty_mark(side) is None and _nonempty_mark(raw) is not None):
+        return _saved_from(side)
+    return _saved_from(raw)
+
+
+def _wire_mark_of(raw: object, config_path: Path) -> list | None:
+    """The keys the pin wrote, or None. An emptied sidecar does not silence a
+    marker the config itself carries: an older package writes only that one."""
+    return _nonempty_mark(_read_receipt(config_path)) or _nonempty_mark(raw)
+
+
+def _port_of_config(path: Path) -> int | None:
+    """The pin port one config names, None when it names none or is unreadable."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        # Only a port the pin wired: an unmarked one says nothing about ours.
+        if _wire_mark_of(raw, path) is None:
+            return None
+        port = int((raw.get("env") or {}).get("CSWAP_PIN_PORT") or 0)
+    except Exception:  # noqa: BLE001
+        return None
+    # Range-checked here: `connect` raises OverflowError, not OSError.
+    return port if 0 < port <= 65535 else None
+
+
+def wired_config_paths(_switcher=None) -> list:
+    """Every config that still carries the pin's marker, in read order."""
+    wired = []
+    for path in _each_config():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001, unreadable or absent is not wired
+            continue
+        if _wire_mark_of(raw, path) is not None:
+            wired.append(path)
+    return wired
+
+
+def wired_env_keys(_switcher=None) -> dict:
+    """``{config path: {env key: value a clear puts back, or None}}``, read
+    BEFORE a clear: the receipt can go while the wiring stays. The values can
+    hold a proxy password, so they never go into a message or a log."""
+    keys = {}
+    for path in wired_config_paths(_switcher):
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001, nothing to promise about
+            continue
+        mark = _wire_mark_of(raw, path)
+        if mark:
+            saved = _saved_of(raw, path)
+            # A displaced block naming a pin port is a pin wiring, not the
+            # user's: none of it counts as put back.
+            if "CSWAP_PIN_PORT" in saved:
+                saved = {}
+            keys[path] = {key: saved.get(key) for key in mark}
+    return keys
+
+
+def _env_of_config(path: Path) -> dict | None:
+    """One config's ``env`` block, None when the file cannot be read."""
+    try:
+        env = json.loads(path.read_text(encoding="utf-8")).get("env")
+    except Exception:  # noqa: BLE001
+        return None
+    # A string here would make `key in env` a substring test.
+    return env if isinstance(env, dict) else {}
+
+
+def env_keys_survive(before: dict) -> dict:
+    """``{config path: keys still in its env}`` for what `wired_env_keys` read,
+    by the env block and not the marker. An unreadable config counts."""
+    left = {}
+    for path, put_back in before.items():
+        env = _env_of_config(path)
+        if env is None:
+            left[path] = list(put_back)
+            continue
+        still = [n for n, old in put_back.items() if n in env and env[n] != old]
+        if still:
+            left[path] = still
+    return left
+
+
+def clear_wiring(switcher, timeout: float | None = None, only=None,
+                 unsplice=None) -> bool:
+    """Take the pin's keys back out of both configs (or those in ``only``) and
+    restore what they displaced. True when one changed; False also means a
+    lock was not got, so a caller re-reads.
+
+    ``timeout`` is the total over both locks. ``unsplice`` is `clear_pin`'s
+    ``(pinned, identity)``: the owner field, in the same file, same lock.
+    """
+    locks = require("claude_locks")
+    paths = list(_each_config(logging.WARNING))
+    if only is not None:
+        wanted = {str(p) for p in only}
+        paths = [p for p in paths if str(p) in wanted]
+    if timeout is None:
+        timeout = locks.DEFAULT_TIMEOUT_S
+    deadline = time.monotonic() + timeout
+    changed = False
+    for i, path in enumerate(paths):
+        # A fair share of what is left, so one held lock cannot starve the
+        # other. A zero share still takes a free lock.
+        share = max(0.0, deadline - time.monotonic()) / (len(paths) - i)
+        try:
+            with locks.proper_lockfile(
+                    path.parent / (path.name + ".lock"), timeout=share):
+                if _clear_wiring_locked(switcher, path, unsplice):
+                    changed = True
+        except Exception as exc:  # noqa: BLE001, skips this file only
+            _host_log.warning("%s could not be unwired: %s", path, exc)
+    return changed
+
+
+def _clear_wiring_locked(switcher, path: Path, unsplice=None) -> bool:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    config_error = require("exceptions").ConfigError
+    unspliced = False
+    if unsplice:
+        pinned, identity = unsplice
+        current = raw.get("oauthAccount")
+        # Decided on the account: a whole-dict compare never matches a file
+        # Claude Code maintains.
+        if identity and isinstance(current, dict) and require(
+                "pin")._config_names_the_pin(switcher, current, pinned):
+            raw["oauthAccount"] = identity
+            unspliced = True
+
+    ours = _wire_mark_of(raw, path)
+    if ours is None:
+        if unspliced:
+            try:
+                switcher._write_json(path, raw)
+            except (OSError, config_error):
+                pass
+        return False
+
+    env = raw.get("env")
+    env = dict(env) if isinstance(env, dict) else {}
+    saved = _saved_of(raw, path)
+    for key in ours:
+        env.pop(key, None)
+    env.update(saved)
+    # Both receipt locations go, or the one left claims a wiring that is gone.
+    raw.pop(_WIRE_MARK, None)
+    raw.pop(f"{_WIRE_MARK}Saved", None)
+    if env:
+        raw["env"] = env
+    else:
+        raw.pop("env", None)
+    try:
+        # The host's writer: atomic, 0600, and through a symlink.
+        switcher._write_json(path, raw)
+    except (OSError, config_error):
+        return False
+    # After the config, never before: a dropped receipt over a failed write
+    # leaves keys nothing can remove.
+    return _write_ledger(path, {_WIRE_MARK: []})
+
+
+def _pid_may_be_alive(pid: int) -> bool:
+    """False only when ``pid`` is confirmed gone. `_pid_alive` also says False
+    for a pid that is not ours to signal; a wiring is condemned on this answer,
+    so that one, and one out of range, read as alive."""
+    if pid <= 0 or pid > 2**31 - 1:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
+_SPARE_ALL = object()  # the daemon record protects every port
+
+
+def _corroborating_daemon_port(switcher, timeout: float = 1.0):
+    """What the daemon's record protects after a missed connect: its port,
+    None for nothing, `_SPARE_ALL` when it cannot be narrowed to one."""
+    try:
+        certdir = Path(switcher.backup_dir) / "pin-proxy"
+    except Exception:  # noqa: BLE001
+        return None
+    if not (certdir / _STATE_FILE).exists():
+        return None
+    state = read_daemon_state(certdir)
+    if state is None:
+        return _SPARE_ALL
+    try:
+        pid = int(state["pid"])
+    except (TypeError, ValueError):
+        return _SPARE_ALL
+    try:
+        port = int(state["port"])
+    except (TypeError, ValueError):
+        port = 0
+    in_range = 0 < port <= 65535
+    if not _pid_may_be_alive(pid):
+        # A live daemon in another pid namespace reads as gone too: only the
+        # pin's own /health vouches for it.
+        body = (_health_body(port, timeout) if in_range else None) or {}
+        if not (body.get("pin_proxy") is True
+                and type(body.get("pid")) is int and body["pid"] == pid):
+            return None
+    return port if in_range else _SPARE_ALL
+
+
+def _dead_wired_configs(switcher, connect_timeout: float = 2.0) -> list:
+    """Every wired config whose OWN port does not answer, less the one the
+    daemon's record vouches for. One dead config must not condemn a live one."""
+    dead = [
+        (path, port)
+        for path in _each_config()
+        if (port := _port_of_config(path))
+        and not _port_answers(port, connect_timeout)
+    ]
+    if dead:
+        recorded = _corroborating_daemon_port(switcher, connect_timeout)
+        if recorded is _SPARE_ALL:
+            return []
+        dead = [(path, port) for path, port in dead if port != recorded]
+    return [path for path, _port in dead]
+
+
+def _config_still_names(email: str, instead_of: dict | None) -> bool:
+    """A config still naming ``email`` that is not what the clear put there
+    (told apart by accountUuid). An unreadable one counts; an absent one names
+    nobody."""
+    address = require("pin")._config_address
+    want = (instead_of or {}).get("accountUuid")
+    for path in _each_config():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return True
+        oauth = raw.get("oauthAccount") if isinstance(raw, dict) else None
+        if not isinstance(oauth, dict):
+            continue
+        if address(oauth) != email.casefold():
+            continue
+        if want and oauth.get("accountUuid") == want:
+            continue
+        return True
+    return False
+
+
+def _clear_pin_record(switcher, everywhere: bool = False) -> None:
+    """Drop the pin pair from settings.json. Never raises.
+
+    A symlinked settings.json is ONE record for every host linking it, so
+    unless ``everywhere`` the pair stays and this host's clear marker is
+    written instead. Only the two pin keys go, and in place, so a committed
+    file keeps its key order.
+    """
+    try:
+        settings = require("settings")
+        path = settings.settings_path(switcher.backup_dir)
+        if path.is_symlink() and not everywhere:
+            if require("pin")._raw_pin_record(switcher) is not None:
+                _pin_cleared_path(switcher.backup_dir).touch()
+            return
+        raw = settings._read_raw_for_write(path)
+        section = raw.get("remoteControl")
+        if isinstance(section, dict):
+            n = len(section)
+            section.pop("pinnedEmail", None)
+            section.pop("pinnedOrganizationUuid", None)
+            changed = len(section) != n
+            if not section:
+                del raw["remoteControl"]
+        else:
+            changed = raw.pop("remoteControl", None) is not None
+        if changed:
+            settings.atomic_write_json(path, raw)
+    except Exception:  # noqa: BLE001, the caller re-reads and reports
+        pass
+
+
+def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
+    """Remove the pin AND its wiring. ``(ok, message)``.
+
+    Both are re-read afterwards: `apply_pin` cannot report on the wiring, and
+    `clear_wiring`'s False also means a held lock. On a shared settings.json
+    this clears this host only, unless ``everywhere``.
+    """
+    host = require("pin")
+    # Marker-blind for `everywhere`: a host that already cleared must be able to.
+    record = host._raw_pin_record if everywhere else host._pinned_email_now
+    pinned = record(switcher)
+    # Captured before `apply_pin`, the first thing that unwires.
+    before = wired_env_keys(switcher)
+    try:
+        back_to = host._live_login_for_config(switcher)
+    except Exception:  # noqa: BLE001, nothing optional may block a clear
+        back_to = None
+    try:
+        apply_pin(switcher, None, None, identity=back_to, everywhere=everywhere)
+        by_hand = False
+    except Exception:  # noqa: BLE001, this works when `apply_pin` does not
+        by_hand = True
+    # One that returned and cleared nothing gets the same fallback.
+    if record(switcher) is not None:
+        by_hand = True
+    cleared = clear_wiring(
+        switcher,
+        unsplice=(pinned, back_to)
+        if by_hand and pinned and pinned[0] and back_to else None)
+    survivors = env_keys_survive(before)
+    # THE RECORD GOES LAST, and only once the wiring is gone: a process killed
+    # with the record kept converges on a re-run, the reverse never does.
+    if by_hand and not survivors:
+        _clear_pin_record(switcher, everywhere=everywhere)
+    still_pinned = record(switcher) is not None
+    # The marker goes with the wiring and the record, whoever dropped them.
+    if everywhere and not survivors and not still_pinned:
+        try:
+            _pin_cleared_path(switcher.backup_dir).unlink(missing_ok=True)
+        except OSError as exc:
+            _host_log.warning(
+                "could not remove the clear marker (%s); this host keeps "
+                "reading as unpinned until it is removed by hand", exc)
+    if still_pinned or survivors:
+        what = " and ".join(
+            w for w, on in (("the pin", still_pinned),
+                            ("the wiring", bool(survivors)))
+            if on)
+        return False, f"Could not remove {what}; re-run once it frees up"
+    # Asked before the stale-receipt ending, which must not swallow it.
+    left_spliced = bool(
+        pinned and pinned[0] and _config_still_names(pinned[0], back_to))
+    stale = wired_config_paths(switcher)
+    if stale:
+        return True, (
+            "Removed the cloud pin wiring. A stale receipt could not be "
+            "deleted; remove "
+            + " and ".join(str(_ledger_path(p)) for p in stale)
+            + " by hand, or cswap will keep reporting a wiring that is gone"
+            + (". A config also still names the ex-pin as the logged-in "
+               "account; switch to the account you want."
+               if left_spliced else ""))
+    if left_spliced:
+        return True, (
+            "Unpinned the cloud account, but a config still names it as the "
+            "logged-in account. Switch to the account you want, so new "
+            "sessions stop being owned by the old one")
+    if not cleared and pinned is None:
+        return True, "No cloud account pinned"
+    return True, "Unpinned the cloud account"
+
+
+def _wired_port_is_serving(connect_timeout: float) -> bool:
+    """Every port a config names answers, and one does."""
+    ports = [port for path in _each_config() if (port := _port_of_config(path))]
+    return bool(ports) and all(_port_answers(p, connect_timeout) for p in ports)
+
+
+def _nothing_to_heal(switcher) -> tuple[bool, str]:
+    """The healthy verdict, unless a wired config names no readable port: that
+    one is left alone, and named."""
+    unreadable = [path for path in wired_config_paths(switcher)
+                  if _port_of_config(path) is None]
+    if not unreadable:
+        return False, "Nothing to heal"
+    receipts = wired_env_keys(switcher)
+    # A receipt naming keys the env no longer has is a leftover, not a broken
+    # port value. An unreadable env block is not a clean one.
+    stale = [p for p in unreadable
+             if (env := _env_of_config(p)) is not None
+             and not (set(receipts.get(p, ())) & set(env))]
+    if stale:
+        return False, (
+            "A leftover cloud pin receipt names "
+            + " and ".join(str(path) for path in stale)
+            + ", whose env block no longer carries the wiring, so nothing is "
+            "misrouted. Run `cswap pin --clear` to drop the receipt")
+    return False, (
+        "A cloud pin wiring names no readable CSWAP_PIN_PORT in "
+        + " and ".join(str(path) for path in unreadable)
+        + ": it is left alone (it may still be serving) and cannot be "
+        "checked. Fix that value, or run `cswap pin --clear` to remove the "
+        "wiring")
+
+
+def heal_pin(switcher, *, connect_timeout: float = 2.0,
+             lock_timeout: float | None = None) -> tuple[bool, str]:
+    """Make the pin serve again, or make it harmless. ``(changed, message)``.
+
+    Never raises: it runs before a hand-launched ``claude``, so that launch
+    bounds the probes (``connect_timeout``) and the locks (``lock_timeout``).
+    """
+    host = require("pin")
+    # `heal` runs before any serving check: a daemon serving obsolete code
+    # still has to be recycled.
+    try:
+        email, org = host.pinned_identity(switcher) or (None, None)
+        budget = {} if lock_timeout is None else {"lock_timeout": lock_timeout}
+        identity = host.identity_for_config(
+            switcher, email=email, num=host._slot_for(switcher, email, org))
+        # A True is re-read too: only a connect says something serves.
+        if (heal(switcher.backup_dir, identity=identity, **budget)
+                and _wired_port_is_serving(connect_timeout)):
+            return True, "Restored the cloud pin"
+    except Exception:  # noqa: BLE001, fall through to the safe outcome
+        pass
+    # False is also "already serving", and a serving pin is never unwired.
+    if _wired_port_is_serving(connect_timeout):
+        return _nothing_to_heal(switcher)
+    try:
+        dead = _dead_wired_configs(switcher, connect_timeout=connect_timeout)
+        if dead:
+            wanted = {str(d) for d in dead}
+            before = {p: keys for p, keys in wired_env_keys(switcher).items()
+                      if str(p) in wanted}
+            clear_wiring(switcher, timeout=lock_timeout, only=dead)
+            if not env_keys_survive(before):
+                return True, (
+                    "Removed a cloud pin wiring whose proxy was gone. "
+                    "sessions fall back to the proxy they had before the pin")
+            return False, (
+                "A cloud pin wiring points at a proxy that is gone, and it "
+                "could not be removed; re-run `cswap pin --heal`, or "
+                "`cswap pin --heal --debug` for the reason (a held config "
+                "lock and a config directory you cannot write both land here)")
+    except Exception as exc:  # noqa: BLE001
+        return False, f"Could not heal the cloud pin ({host._safe(exc)})"
+    return _nothing_to_heal(switcher)
+
+
 def menu_root(switcher) -> tuple[str, str]:
     """The cloud row of the TUI's root menu: ``(label, submenu title)``."""
     identity = require("pin").pinned_identity(switcher)
@@ -9916,7 +10418,7 @@ def menu_rows(switcher, accounts) -> list[tuple[str, str]]:
         # THE COMPOSITE: two slots may share one address across organizations.
         badge = "  ○ cloud" if (acc.email, acc.org_uuid or "") == pinned else ""
         rows.append((f"{acc.number}  {name}{badge}", f"pin:{acc.number}"))
-    if pinned or host._wiring_present(switcher):
+    if pinned or wired_config_paths(switcher):
         rows.append(("Clear cloud pin", "pin:clear"))
     return rows
 
@@ -9928,7 +10430,7 @@ def menu_action(switcher, action_id: str,
     show. Nothing slow runs before ``op()``."""
     target = action_id.split(":", 1)[1]
     if target == "clear":
-        return "clear cloud pin", lambda: require("pin").clear_pin(switcher)
+        return "clear cloud pin", lambda: clear_pin(switcher)
     acc = next((a for a in accounts if a.number == target), None)
     if acc is None:
         return f"Account {target} is no longer in the list, so nothing was pinned"
@@ -10098,20 +10600,19 @@ def _daemon_can_pin(port: int, *, timeout: float) -> tuple[bool | None, str]:
 def pin_state(switcher, *, connect_timeout: float = 2.0) -> tuple[str, str]:
     """``cswap pin --state``'s verdict and detail: OK / NOT-OK / UNKNOWN.
 
-    The wiring half is the host's `_dead_wired_configs`, the staleness verdict
-    `--ensure` clears on. The daemon is asked only where `serving_port` found
+    The wiring half is `_dead_wired_configs`, the staleness verdict
+    `heal_pin` clears on. The daemon is asked only where `serving_port` found
     one. With nothing served, a pin still RECORDED is NOT-OK: `--ensure` clears
     a dead wiring without touching the record. A served daemon that cannot say
     is UNKNOWN, not NOT-OK, which is the point of the verb. A raise propagates
     to the caller.
     """
-    host = require("pin")
-    dead = host._dead_wired_configs(switcher, connect_timeout=connect_timeout)
+    dead = _dead_wired_configs(switcher, connect_timeout=connect_timeout)
     if dead:
         return "NOT-OK", f"{len(dead)} wired config(s) not answering on their own port"
     port = serving_port(switcher, connect_timeout=connect_timeout)
     if port is None:
-        if host._pinned_email_now(switcher) is not None:
+        if require("pin")._pinned_email_now(switcher) is not None:
             return "NOT-OK", "a pin is recorded but nothing is wired or serving"
         return "OK", "nothing wired, nothing served"
     can_pin, why = _daemon_can_pin(port, timeout=connect_timeout)
@@ -20058,20 +20559,8 @@ _LAUNCH_LOCK_BUDGET_S = 0.5
 def _config_locks_are_free(budget: float) -> bool:
     """Can the session and the default config's lock each be taken within
     ``budget`` seconds? A probe, not a hold."""
-    paths = require("paths")
     proper_lockfile = require("claude_locks").proper_lockfile
-    seen = set()
-    for get in (paths.get_global_config_path,
-                paths.get_default_global_config_path):
-        try:
-            path = get()
-        except Exception as exc:  # noqa: BLE001 -- unresolvable: no opinion
-            logging.getLogger("claude-swap").debug(
-                "%s could not be resolved: %s", get.__name__, exc)
-            continue
-        if path in seen:
-            continue
-        seen.add(path)
+    for path in _each_config():
         try:
             with proper_lockfile(
                     path.parent / (path.name + ".lock"), timeout=budget):

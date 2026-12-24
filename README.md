@@ -1716,17 +1716,16 @@ S="$(mktemp -d)" && HOME="$S" XDG_DATA_HOME="$S/.local/share" \
          python -m pytest tests -q
 ```
 
-Measured, both: 114 passed / 6 skipped for the first, 115 / 6 for the second.
-The extra one is `TestAutoViewPinBadge` — it reads a seam that only exists in a
-host new enough to have it, so it is `@pytest.mark.needs_host_seam` and CI
-excludes it by marker rather than skipping it silently.
+The seam tests ask the host for what a released claude-swap does not have, so
+they are marked `needs_host_seam` and CI excludes them by marker rather than
+skipping them silently.
 
-**`--with claude-swap` (or `--with-editable`) is not optional.** Five test
-files import the HOST, and `claude-swap` is deliberately absent from
-`[dependency-groups] dev` — listing it there made `uv run` unresolvable and
+**`--with claude-swap` (or `--with-editable`) is not optional.** The tests
+import the HOST, and `claude-swap` is deliberately absent from
+`[dependency-groups] dev`: listing it there made `uv run` unresolvable and
 took the publish workflow down with it (the reason sits beside the group in
 `pyproject.toml`). So the host arrives on the command line or not at all.
-Without it the suite does not fail, it **errors**: 14 collection errors,
+Without it the suite does not fail, it **errors** during collection:
 `ModuleNotFoundError: No module named 'claude_swap'`.
 
 `--with pytest-xdist` is not optional either: `addopts` carries `-n 4`, and a
