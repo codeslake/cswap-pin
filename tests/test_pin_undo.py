@@ -702,7 +702,12 @@ class TestClearPinAndTheLiveAccount:
             box.session.write_text("{}")
             box.session.chmod(0o000)
 
-        ok, msg = pin_proxy.clear_pin(box.sw)
+        try:
+            ok, msg = pin_proxy.clear_pin(box.sw)
+        finally:
+            # Sibling cases read every file under the run's temp root.
+            if config == "no-permission":
+                box.session.chmod(0o600)
 
         assert ok
         assert ("still names it" in msg) is (config != "absent"), msg
