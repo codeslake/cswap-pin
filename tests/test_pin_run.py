@@ -3,10 +3,11 @@
 The half of `cswap pin` that only works WITH cswap-pin (setting a pin, showing
 it, re-pinning) is `set_pin`, `repin_current`, `_warn_if_bridges_disagree` and
 `pin_run` here; `command_args` and `command` are the parser and the verbs on
-top of them. `--clear`, `--heal`, `--ensure`, `--state`, `--get_certdir` and
-the wiring removal stay in cswap because they must work when this package is
-what is broken. These cases were written against cswap's own copies and are
-ported with them: the behaviours
+top of them. `menu_root`, `menu_rows`, `menu_action` and `view_switches` are
+what the TUI's cloud menu and watch view show and do. `--clear`, `--heal`,
+`--ensure`, `--state`, `--get_certdir` and the wiring removal stay in cswap
+because they must work when this package is what is broken. These cases were
+written against cswap's own copies and are ported with them: the behaviours
 they defend (the rollback verdict is re-read, the pin names its account in the
 live config, a note never fails the action) moved with the code.
 
@@ -14,8 +15,9 @@ THE HOST'S `pin` IS FAKED. CI installs the released claude-swap, which has no
 `claude_swap.pin`, so the identity readers this code asks the host for
 (`identity_for_config`, `_slot_for`, `_live_login_for_config`,
 `_pinned_email_now`, `_config_address`, `_safe`) are stand-ins here, each a few
-lines of what the host does, and the two follow switches' `settings` is faked
-for the cases that reach it. The host's `printer` is a stand-in too, tagging
+lines of what the host does, and so are the TUI menu's `pinned_identity`,
+`_wiring_present` and `clear_pin`. `settings` is the installed claude-swap's,
+over a real settings.json. The host's `printer` is a stand-in too, tagging
 each styling call so a case sees WHICH styler an arm used.
 
 THE FAKE HOST `pin` CARRIES THE FOUR ENTRY POINTS THAT MUST NEVER BE CALLED BACK
@@ -1059,30 +1061,9 @@ def _writable(tmp_path):
         _write_json=lambda p, d: p.write_text(json.dumps(d), encoding="utf-8"))
 
 
-@pytest.fixture
-def switches(host, monkeypatch):
-    """The two follow switches in a fake host `settings`: CI's released
-    claude-swap may have neither the keys nor `load_pin_settings`."""
-    values, roots = {}, []
-
-    def set_setting(root, key, value):
-        roots.append(root)
-        values[key] = value == "on"
-        return values[key]
-
-    def load_pin_settings(root):
-        roots.append(root)
-        return types.SimpleNamespace(
-            desktop_follows=values.get("pin.desktopFollows", False),
-            connectors_follow_pin=values.get("pin.connectorsFollowPin", False))
-
-    fake = types.SimpleNamespace(
-        set_setting=set_setting, load_pin_settings=load_pin_settings,
-        values=values, roots=roots)
-    real = pin_proxy.require
-    monkeypatch.setattr(pin_proxy, "require",
-                        lambda n: fake if n == "settings" else real(n))
-    return fake
+def _switches(sw):
+    """The settings.json the two follow switches live in, parsed."""
+    return json.loads((sw.backup_dir / "settings.json").read_text())
 
 
 SWITCH_FLAGS = [
@@ -1193,7 +1174,7 @@ class TestCommandRunsTheVerbs:
         [], ["2"], ["--get_port"], ["--set_port", "5"], ["--desktop", "on"],
         ["--connectors", "on"], ["--print-shell-prefix-path"]])
     def test_a_moved_verb_never_reaches_the_hosts_run(
-            self, host, switches, tmp_path, monkeypatch, argv):
+            self, host, tmp_path, monkeypatch, argv):
         """The `host` fixture's `run` records a call and fails the case."""
         monkeypatch.setattr(pin_proxy, "pin_run", lambda sw, account: 0)
         monkeypatch.setattr(pin_proxy, "shell_prefix_main", lambda: 0)
@@ -1300,28 +1281,43 @@ class TestCommandRunsTheVerbs:
 
     @pytest.mark.parametrize("flag, key, label", SWITCH_FLAGS)
     def test_a_switch_writes_its_key_and_prints_the_new_state(
-            self, switches, tmp_path, capsys, flag, key, label):
+            self, host, tmp_path, capsys, flag, key, label):
         sw = _writable(tmp_path)
+        section, name = key.split(".")
         for value in ("on", "off"):
             assert pin_proxy.command(sw, _args(f"--{flag}", value)) == 0
             assert capsys.readouterr().out == f"{label}: {value}\n"
-            assert switches.values == {key: value == "on"}
-        assert switches.roots == [sw.backup_dir] * 2
+            assert _switches(sw) == {
+                "schemaVersion": 1, section: {name: value == "on"}}
 
     @pytest.mark.parametrize("flag, key, label", SWITCH_FLAGS)
     def test_a_switch_reports_an_unwritable_settings_file(
-            self, switches, tmp_path, capsys, flag, key, label):
+            self, host, tmp_path, monkeypatch, capsys, flag, key, label):
         def _read_only(*a):
             raise OSError("read-only file system")
 
-        switches.set_setting = _read_only
+        monkeypatch.setattr(
+            pin_proxy.require("settings"), "atomic_write_json", _read_only)
         assert pin_proxy.command(
             _writable(tmp_path), _args(f"--{flag}", "off")) == 1
         assert capsys.readouterr() == ("", (
             f"[error:Could not save {label.lower()}: read-only file system]\n"))
 
+    @pytest.mark.parametrize("flag, key, label", SWITCH_FLAGS)
+    def test_a_switch_leaves_a_corrupt_settings_file_as_it_is(
+            self, host, tmp_path, capsys, flag, key, label):
+        sw = _writable(tmp_path)
+        path = sw.backup_dir / "settings.json"
+        path.write_text("{not json")
+        assert pin_proxy.command(sw, _args(f"--{flag}", "on")) == 1
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert err.startswith(f"[error:Could not save {label.lower()}: "), err
+        assert "not valid JSON" in err
+        assert path.read_bytes() == b"{not json"
+
     def test_the_bare_show_also_says_whether_each_switch_follows(
-            self, switches, tmp_path, monkeypatch, capsys):
+            self, host, tmp_path, monkeypatch, capsys):
         def _pin_run(sw, account):
             print("Pinned: 1 (a@b.c)")
             return 7
@@ -1332,8 +1328,9 @@ class TestCommandRunsTheVerbs:
         assert capsys.readouterr().out.splitlines() == [
             "Pinned: 1 (a@b.c)", "Desktop follows: off",
             "Connectors follow pin: off"]
-        switches.values.update(dict.fromkeys(
-            (key for _, key, _ in SWITCH_FLAGS), True))
+        (sw.backup_dir / "settings.json").write_text(json.dumps(
+            {"pin": dict.fromkeys(
+                (key.split(".")[1] for _, key, _ in SWITCH_FLAGS), True)}))
         assert pin_proxy.command(sw, _args()) == 7
         assert capsys.readouterr().out.splitlines() == [
             "Pinned: 1 (a@b.c)", "Desktop follows: on",

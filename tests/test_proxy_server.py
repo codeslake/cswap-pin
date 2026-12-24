@@ -28968,9 +28968,8 @@ class TestSessionAffinityOnMessages:
             cache_ttl_seconds=3600.0)
         monkeypatch.setattr(cs_settings, "load_settings",
                             lambda root: seen.loaded)
-        monkeypatch.setattr(
-            pp, "switch_on",
-            lambda root, key: getattr(seen.loaded, "cache_aware", False))
+        monkeypatch.setattr(pp, "switch_on",
+                            lambda root, key: seen.loaded.cache_aware)
         # the bar is the threshold, as on the CI host, whatever `dynamic`
         # means to the installed claude-swap
         monkeypatch.setattr(autoswitch, "proactive_switch_bar_pct",
@@ -30932,19 +30931,29 @@ class TestSessionAffinityOnMessages:
         assert pp.session_affinity_config(certdir) is None
         assert not hasattr(pp, "_AFFINITY_SWITCH_FILE")
 
-    def case_an_older_cswap_stays_unarmed_on_the_wire(
-            self, monkeypatch, certdir):
+    def case_the_file_switch_alone_arms_the_wire(self, monkeypatch, tmp_path):
+        """On a cswap whose loaded settings have no `cache_aware`, what arms
+        the wire is `autoswitch.cacheAware` in its settings.json."""
         from claude_swap import autoswitch
         from cswap_pin import proxy as pp
-        seen = self._wire(monkeypatch, certdir)
+        certdir = _make_certdir(_mkdir(tmp_path / "pin-proxy"))
+        reads_the_file = pp.switch_on
         monkeypatch.delattr(autoswitch, "cache_aware_active", raising=False)
-        seen.loaded = types.SimpleNamespace(strategy="dynamic", threshold=90.0)
-        self._seed("S", "tok-A")
-        _, auths = self._send(
-            certdir, [("tok-B", "S"), ("tok-A", "S")], body=self._body())
-        assert auths == ["Bearer tok-B", "Bearer tok-A"], auths
-        assert not (seen.reads or seen.fetches), seen
-        assert not pp._affinity_last
+        for switch, armed in ((None, False), (False, False), (True, True)):
+            (tmp_path / "settings.json").write_text(json.dumps(
+                {} if switch is None
+                else {"autoswitch": {"cacheAware": switch}}))
+            seen = self._wire(monkeypatch, certdir)
+            monkeypatch.setattr(pp, "switch_on", reads_the_file)
+            seen.loaded = types.SimpleNamespace(
+                strategy="dynamic", threshold=90.0, cache_ttl_seconds=3600.0)
+            self._seed("S", "tok-A")
+            _, auths = self._send(
+                certdir, [("tok-B", "S"), ("tok-A", "S")], body=self._body())
+            first = "tok-A" if armed else "tok-B"
+            assert auths == [f"Bearer {first}", "Bearer tok-A"], (switch, auths)
+            assert bool(seen.reads or seen.fetches) is armed, (switch, seen)
+            assert bool(pp._affinity_last) is armed, switch
 
     def case_keepalive_due_answers_reason_for_reason(self, monkeypatch):
         """The pin's rule, reason for reason and in its order. A cswap that

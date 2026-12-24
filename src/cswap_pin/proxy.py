@@ -10331,19 +10331,18 @@ def command(switcher, args) -> int:
 
     if args.desktop is not None or args.connectors is not None:
         # The host's own settings.json, read per request: no restart.
-        settings = require("settings")
         key, label, value = (
             ("pin.desktopFollows", "Desktop follows", args.desktop)
             if args.desktop is not None
             else ("pin.connectorsFollowPin", "Connectors follow pin",
                   args.connectors))
         try:
-            on = settings.set_setting(switcher.backup_dir, key, value)
+            set_switch(switcher.backup_dir, key, value == "on")
         except Exception as exc:  # noqa: BLE001 (bad file, or the write failed)
             require("printer").error(
                 f"Could not save {label.lower()}: {require('pin')._safe(exc)}")
             return 1
-        print(f"{label}: {'on' if on else 'off'}")
+        print(f"{label}: {value}")
         return 0
 
     if args.get_port:
@@ -10359,10 +10358,11 @@ def command(switcher, args) -> int:
 
     rc = pin_run(switcher, args.account)
     if args.account is None:  # the bare show also names the two switches
-        loaded = require("settings").load_pin_settings(switcher.backup_dir)
-        print(f"Desktop follows: {'on' if loaded.desktop_follows else 'off'}")
-        print("Connectors follow pin: "
-              f"{'on' if loaded.connectors_follow_pin else 'off'}")
+        for label, key in (
+                ("Desktop follows", "pin.desktopFollows"),
+                ("Connectors follow pin", "pin.connectorsFollowPin")):
+            on = switch_on(switcher.backup_dir, key)
+            print(f"{label}: {'on' if on else 'off'}")
     return rc
 
 

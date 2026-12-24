@@ -65,7 +65,9 @@ writes no `pin-cleared` and a pin recorded later from another machine reaches
 this one. `cswap pin --clear --everywhere` drops the shared record, for
 every machine that links it. A `cswap pin <account>` that fails puts the shared
 record, and this machine's `pin-cleared`, back as they were. A claude-swap too
-old to know `pin-cleared` still shows the shared pin in its own views.
+old to know `pin-cleared` drops the shared record in its own `--clear`, as
+before. The `pin-cleared` written there stays behind, and hides a pin recorded
+later from another machine until `cswap pin <account>` runs on this one.
 
 What it does not undo:
 
