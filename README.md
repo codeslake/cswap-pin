@@ -733,6 +733,11 @@ start](#before-you-start-and-if-it-breaks)); `cswap pin --get_certdir` prints
 | `~/.claude.json` `env` (`$CLAUDE_CONFIG_DIR/.claude.json` when that is set) | sets `HTTPS_PROXY`, `https_proxy`, `ALL_PROXY` and `all_proxy` to the pin's loopback address, `NODE_EXTRA_CA_CERTS` to the pin's CA (or to `ca-bundle.pem` when a hop's CA is merged in) and `CSWAP_PIN_PORT` to its port; deletes `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` | the six removed and whatever they replaced restored; the three deleted stay deleted |
 | `~/.claude.json` `oauthAccount` | the pinned account's identity, re-asserted by every `--ensure` | the account you are logged in as |
 | `<data>/pin-wiring/<key>.json` | the receipt: `_cswapPinWiredKeys` (what was set), `_cswapPinWiredKeysSaved` (what that replaced), `writtenBy`, and `config` and `port` (a wired receipt names its config file and port) | emptied |
+| `<data>/pin-wiring/.prune-list` | the receipts of settings files that are gone, those that name none and still list wired keys (at any age), and the emptied ones over 7 days old that name none: file name, config (`-` for none), date and number of wired keys. Written once; on its own it removes nothing | left in place; can be deleted with the pin |
+| `<data>/pin-wiring/.prune-yes` | you create it, after reading `.prune-list`, to let the pin remove dead receipts (at most once an hour). One that names no config and still lists wired keys goes only if `.prune-list` names it, it is over 7 days old and it has not been written since the list | left in place; can be deleted with the pin |
+| `<data>/pin-wiring/.prune-lock` | an empty file: keeps the removing passes one at a time, and its time says when the last one ran | left in place; can be deleted with the pin |
+| `<data>/pin-wiring/.pruned` | each removed receipt, whole, so it can be put back. Only this file and `.pruned.1` are kept, so the oldest records go at the second rotation. Its saved values are what the wiring replaced, so they can hold a proxy password | left in place; can be deleted with the pin |
+| `<data>/pin-wiring/.pruned.1` | the earlier `.pruned`, moved here once that passes 5 MB, with the same content | left in place; can be deleted with the pin |
 | `<data>/settings.json`, `remoteControl` | `pinnedEmail`, `pinnedOrganizationUuid` (a `debugSlowMs` you add there is yours and is left alone) | the two pin keys dropped; when the file is a symlink (shared across machines) they are left alone unless you add `--everywhere` |
 | `<data>/pin-cleared` | written only by a `--clear` on a symlinked `settings.json` that records a pin: this machine reads the shared record as "nothing pinned" while it exists | removed by `cswap pin <account>` and by `--clear --everywhere` |
 | `<data>/pin-proxy/` | the CA and its keys, `ca-bundle.pem`, `upstream.json`, `shell-prefix.proxy` (the proxy the opt-in shell prefix hands the programs Claude Code starts), `proxy.json` (port and pid), `port.hint`, `settings.json` (from `--set_port`), `daemon.log`, locks and a FIFO, and `shell-prefix` only if you ran the command that writes it | left in place |
@@ -1467,11 +1472,10 @@ Its traffic comes through this proxy when the Code tab's `HTTPS_PROXY` names it
 ([not every Desktop does](#when-the-code-tab-does-not-reach-this-proxy)), and
 its User-Agent names the entrypoint (`claude-cli/<ver> (external,
 claude-desktop)`). So, opt-in, the proxy can re-bill it: turn on cswap's
-`pin.desktopFollows` setting (a bool, default `false`). Any of the three flips
+`pin.desktopFollows` setting (a bool, default `false`). Either of these flips
 it:
 
 ```bash
-cswap config set pin.desktopFollows true      # or false
 cswap pin --desktop on                        # or off
 # or press `d` in the Auto view
 ```
@@ -1571,8 +1575,8 @@ token to swap goes out as it came, never as a 503 of the pin's own.
 It is **off by default**, and while it is off no request changes:
 `mcp-proxy.anthropic.com` stays the blind tunnel it always was. The switch
 puts the pin in the path of a host it has only ever tunnelled, so an upgrade
-does not turn it on for anyone; it ships dark until it is chosen. The
-environment variable works now:
+does not turn it on for anyone; it ships dark until it is chosen. For an
+environment variable:
 
 ```bash
 CSWAP_PIN_CONNECTORS_FOLLOW_PIN=1    # 1/true/on arms it; empty, 0, false, off force it off
@@ -1580,9 +1584,8 @@ CSWAP_PIN_CONNECTORS_FOLLOW_PIN=1    # 1/true/on arms it; empty, 0, false, off f
 
 The variable wins over cswap's `pin.connectorsFollowPin` setting (a bool,
 re-read every 2 seconds like `pin.desktopFollows`, so it reaches a daemon that
-is already serving). Once cswap knows that key, `cswap config set
-pin.connectorsFollowPin on` is how it is set; the `cswap pin` flag and the
-Auto view key live in cswap, not here.
+is already serving). Set it with `cswap pin --connectors on|off`, or press `o`
+in the Auto view.
 
 When Claude Code's own `disableClaudeAiConnectors` setting is true (or
 `ENABLE_CLAUDEAI_MCP_SERVERS` is off) Claude Code never asks for the list or

@@ -42,6 +42,7 @@ import socket
 import stat
 import sys
 import ssl
+import tempfile
 import threading
 import time
 import zlib
@@ -676,6 +677,222 @@ def _write_ledger(config_path: Path, ledger: dict) -> bool:
             except OSError:
                 pass
         return False
+
+
+#: A receipt that names no settings file is dead at this age; one that still
+#: lists wired keys only if `.prune-list` names it too and is not older than it.
+_UNNAMED_RECEIPT_S = 7 * 86400
+#: `.pruned` becomes `.pruned.1` once it is past this.
+_PRUNED_CAP_BYTES = 5 * 1024 * 1024
+#: The least time between two removing passes.
+_PRUNE_EVERY_S = 3600
+
+
+def _dead_receipt(
+    path: Path, cutoff: float
+) -> "tuple[str, str, float, int] | None":
+    """``(content, config or "-", mtime, wired keys)`` of a receipt whose
+    settings file is gone, else None. Whatever cannot be judged is kept."""
+    try:
+        text = path.read_text(encoding="utf-8")
+        receipt = json.loads(text)
+        if not isinstance(receipt, dict):
+            return None
+        mtime = path.stat().st_mtime
+        wired = len(receipt.get(_WIRE_MARK) or ())
+        if "config" not in receipt:
+            return (text, "-", mtime, wired) if mtime < cutoff else None
+        config = receipt["config"]
+        # A relative path depends on who asks, so its absence proves nothing.
+        if isinstance(config, str) and os.path.isabs(config):
+            try:
+                os.lstat(config)
+            except (FileNotFoundError, NotADirectoryError):
+                return text, config, mtime, wired
+    except Exception:  # noqa: BLE001, unreadable or not JSON
+        pass
+    return None
+
+
+def _receipts_in_use(written: Path) -> "tuple[set[str], bool]":
+    """The receipt names of every settings file this user may have, and False
+    when the set may miss some: one of cswap's path getters raised, or the
+    user database has no entry for this user.
+
+    Both file names of a profile count, whichever one a getter picks now. So
+    does the account's own home, which a process with another ``HOME`` and the
+    same store would not find.
+    """
+    paths = require("paths")
+    configs = [written]
+    complete = True
+    # Not `_each_config`, which hides a getter that raises.
+    for get in (paths.get_global_config_path,
+                paths.get_default_global_config_path):
+        try:
+            configs.append(get())
+        except Exception:  # noqa: BLE001
+            complete = False
+    homes = []
+    try:
+        homes.append(Path.home())
+    except Exception:  # noqa: BLE001, the default getter raised on it too
+        pass
+    try:
+        import pwd
+    except ImportError:  # a platform with no user database
+        pass
+    else:
+        try:
+            homes.append(Path(pwd.getpwuid(os.getuid()).pw_dir))
+        except KeyError:
+            complete = False
+    # Each folder that holds a `.config.json`, with that of its `.claude.json`.
+    profiles = [(home / ".claude", home) for home in homes]
+    relocated = os.environ.get("CLAUDE_CONFIG_DIR")
+    if relocated:
+        profiles.append((Path(relocated), Path(relocated)))
+    profiles += [(folder, folder) for home in homes
+                 for folder in home.glob(".claude*")]
+    sessions = _ledger_path(written).parent.parent / "sessions"
+    profiles += [(folder, folder) for folder in sessions.glob("*")]
+    for legacy, current in profiles:
+        configs += [legacy / ".config.json", current / ".claude.json"]
+    names = {_ledger_path(path).name for config in configs
+             for path in (config, Path(os.path.realpath(config)))}
+    return names, complete
+
+
+def _put_back(aside: Path) -> None:
+    """Give a receipt set aside its name again, unless a newer one has it.
+    One that cannot be moved is logged and stays for the next pass."""
+    target = aside.with_suffix("")
+    try:
+        try:
+            os.link(aside, target)
+        except FileExistsError:
+            pass
+        except OSError:  # no hard links on this file system
+            # ponytail: a wiring between the check and the rename is
+            # overwritten. Only where `link` is refused.
+            if not os.path.lexists(target):
+                os.replace(aside, target)
+                return
+        aside.unlink()
+    except OSError as exc:
+        _log_lifecycle(f"could not put back {aside.name}: {exc!r}")
+
+
+def _remove_receipts(
+    folder: Path, names: "list[str]", cutoff: float, seen: "set[str]",
+    shown: float,
+) -> None:
+    """Remove the dead receipts among ``names``, each recorded first. One that
+    names no settings file and lists wired keys also has to be in ``seen``,
+    and not written after ``shown``."""
+    record = folder / ".pruned"
+    try:
+        if record.stat().st_size > _PRUNED_CAP_BYTES:
+            os.replace(record, folder / ".pruned.1")
+    except FileNotFoundError:
+        pass
+    fd = os.open(record, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        for name in names:
+            found = _dead_receipt(folder / name, cutoff)
+            if not found or (found[1] == "-" and found[3]
+                             and (name not in seen or found[2] > shown)):
+                continue
+            fh.write(json.dumps({"name": name, "content": found[0]}) + "\n")
+            fh.flush()
+            # A wiring can replace the file at any moment, so take it off its
+            # name first and judge what was taken.
+            aside = folder / f"{name}.aside"
+            os.replace(folder / name, aside)
+            again = _dead_receipt(aside, cutoff)
+            if again and again[0] == found[0]:
+                aside.unlink()
+            else:
+                _put_back(aside)
+
+
+def _prune_receipts(written: Path) -> None:
+    """Remove the receipts of settings files that are gone. Never raises.
+
+    Each ``CLAUDE_CONFIG_DIR`` that was ever wired leaves a receipt behind.
+    The first pass on a host only lists the dead ones in ``.prune-list``:
+    nothing is removed until a person creates ``.prune-yes`` beside them.
+    A receipt that names no file and lists wired keys is listed at any age,
+    and goes only once it is old and the list names it as it is (not written
+    since): no code can find every custom config folder.
+    From then on a pass runs at most once an hour, one at a time, and each
+    receipt it removes is first appended to ``.pruned``, so it can be put back.
+    """
+    try:
+        folder = _ledger_path(written).parent
+        listed = folder / ".prune-list"
+        lock = folder / ".prune-lock"
+        yes = (folder / ".prune-yes").exists()
+        if yes:
+            # Read before the lock is opened, which sets this time itself.
+            try:
+                if time.time() - lock.stat().st_mtime < _PRUNE_EVERY_S:
+                    return
+            except FileNotFoundError:
+                pass
+        elif listed.exists():
+            return
+        cutoff = time.time() - _UNNAMED_RECEIPT_S
+
+        def candidates(known: "set[str]") -> "list[str]":
+            return [name for name in sorted(os.listdir(folder))
+                    if name.endswith(".json") and name not in known]
+
+        if not yes:
+            known, complete = _receipts_in_use(written)
+            if not complete:
+                return  # the next write tries again
+            rows = [
+                f"{name}\t{found[1]}\t{_dt.date.fromtimestamp(found[2])}"
+                f"\t{found[3]}\n"
+                for name in candidates(known)
+                if (found := _dead_receipt(folder / name, float("inf")))
+                # An emptied one that names no file is listed only when old.
+                and (found[1] != "-" or found[3] or found[2] < cutoff)
+            ]
+            fd, tmp = tempfile.mkstemp(dir=folder, prefix=".prune-list.")
+            try:
+                # A path that is not UTF-8 must not cost the whole list.
+                with os.fdopen(fd, "w", encoding="utf-8",
+                               errors="backslashreplace") as fh:
+                    fh.writelines(rows)
+                os.replace(tmp, listed)
+            finally:
+                Path(tmp).unlink(missing_ok=True)
+            return
+        try:
+            with _spawn_lock(folder, lock.name, timeout=0):
+                try:
+                    for aside in folder.glob("*.json.aside"):
+                        _put_back(aside)  # left by a pass that died
+                    known, complete = _receipts_in_use(written)
+                    try:
+                        shown = listed.stat().st_mtime
+                        seen = {row.split("\t")[0] for row in
+                                listed.read_text(encoding="utf-8").splitlines()}
+                    except (OSError, ValueError):
+                        shown, seen = 0.0, set()
+                    # With a settings file possibly unknown, a receipt that
+                    # names none cannot be called dead.
+                    _remove_receipts(folder, candidates(known),
+                                     cutoff if complete else float("-inf"),
+                                     seen, shown)
+                finally:
+                    os.utime(lock)
+        except SpawnLockBusy:
+            return
+    except Exception as exc:  # noqa: BLE001, a wiring never fails on this
+        _log_lifecycle(f"could not prune the wiring receipts: {exc!r}")
 
 
 def _merged_ca(ca_path: Path, existing: str | None) -> Path:
@@ -2655,12 +2872,16 @@ def wire_global_config(port: int | None, ca_path: Path | None,
         # reaches this through `heal`, and a hardcoded five put the stall back
         # on the path the budget exists to bound.
         with claude_config_lock(timeout=lock_timeout):
-            return _wire_global_config_locked(path, port, ca_path)
+            changed = _wire_global_config_locked(path, port, ca_path)
     except Exception:
         # A lock we cannot take is a reason to skip the write, not to fail a
         # launch: the pin degrades to "not wired", which is the fail-open
         # behaviour the rest of this module is built on.
         return False
+    # Outside the lock: other writers of this config wait on it.
+    if changed:
+        _prune_receipts(path)
+    return changed
 
 
 def _wire_global_config_locked(
@@ -10726,9 +10947,9 @@ Examples:
   cswap pin --get_certdir  print the cert directory (for scripts)
   cswap pin --set_port N   serve on port N from the next start (0 = dynamic)
   cswap pin --desktop on|off  let the Claude Desktop app's inference follow
-                       the account swap (cswap config: pin.desktopFollows)
+                       the account swap (stored as pin.desktopFollows)
   cswap pin --connectors on|off  let claude.ai MCP connectors follow the pinned
-                       account (cswap config: pin.connectorsFollowPin)
+                       account (stored as pin.connectorsFollowPin)
   cswap pin --ensure   repair a stale wiring before a launch (rc hooks)
   cswap pin --state    print OK/NOT-OK/UNKNOWN and exit 0, for a monitor
   cswap pin --print-shell-prefix-path  write the opt-in CLAUDE_CODE_SHELL_PREFIX
@@ -10780,8 +11001,8 @@ Examples:
             "the kernel picks the port, which is the default."
         ),
     )
-    # The same setting as `cswap config set pin.desktopFollows`, in cswap's own
-    # settings.json.
+    # The way to set it: stored as `pin.desktopFollows` in cswap's own
+    # settings.json, a key `cswap config set` does not accept.
     one_of.add_argument(
         "--desktop",
         choices=("on", "off"),
