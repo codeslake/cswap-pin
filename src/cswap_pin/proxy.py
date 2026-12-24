@@ -648,9 +648,11 @@ def _write_ledger(config_path: Path, ledger: dict) -> bool:
 
     NEVER RAISES, but the answer is load-bearing. The config write POPS the
     old config-key copies, so a wiring whose receipt did not land has it in
-    NEITHER location and needs a hand edit; a receipt with no wiring is a
-    no-op. So a wire writes this FIRST and abandons the config write when it
-    fails, and an unwire writes it AFTER the config.
+    NEITHER location and needs a hand edit; a receipt with no wiring is
+    finished by the next clear (until then, a value set by hand under one of
+    its keys is replaced by the saved one). So a wire writes this FIRST and
+    abandons the config write when it fails, and an unwire writes it AFTER
+    the config.
     """
     tmp = None
     try:
@@ -671,6 +673,24 @@ def _write_ledger(config_path: Path, ledger: dict) -> bool:
             except OSError:
                 pass
         return False
+
+
+def _wiring_is_live(receipt: dict, env: object) -> bool:
+    """Whether ``env`` still holds something the pin wrote, not only a key the
+    receipt names: an unwire stopped before it emptied the receipt leaves the
+    user's displaced values under those keys.
+
+    `env_keys_survive`'s test, by `wired_env_keys`' rule that a displaced block
+    naming a pin port is a pin wiring, not the user's. So no wiring of ours
+    fails it: each writes CSWAP_PIN_PORT, hence displaced values equal to all
+    it wrote name one.
+    """
+    mark = receipt.get(_WIRE_MARK)
+    if not mark or not isinstance(env, dict):
+        return False
+    saved = _saved_from(receipt)
+    return any(k in env and ("CSWAP_PIN_PORT" in saved or env[k] != saved.get(k))
+               for k in mark)
 
 
 #: A receipt that names no settings file is dead at this age; one that still
@@ -2827,6 +2847,16 @@ def _wired_port() -> int | None:
         return None
 
 
+def _config_may_name_port(port: int) -> bool:
+    """False only when the global config is absent, or reads and does not name
+    ``port`` as the pin's."""
+    path = require("paths").get_global_config_path()
+    env = _env_of_config(path)
+    if env is None:
+        return os.path.lexists(path)
+    return str(env.get("CSWAP_PIN_PORT")) == str(port)
+
+
 def wire_global_config(port: int | None, ca_path: Path | None,
                        lock_timeout: float = _SPLICE_LOCK_S) -> bool:
     """Route hand-launched ``claude`` sessions through the pin proxy.
@@ -3024,6 +3054,10 @@ def _wire_global_config_locked(
     if env == before and _WIRE_MARK not in raw and not ours:
         return False
     unwiring = port is None or ca_path is None
+    # NOTHING LEFT TO CHANGE IN THE CONFIG: only the receipt remains, and one
+    # that cannot be written must not rewrite the file on every call.
+    if unwiring and env == before and _WIRE_MARK not in raw:
+        return _write_ledger(path, ledger)
     # A WIRE WRITES THE RECEIPT FIRST, AND IT MUST SUCCEED (see
     # `_write_ledger`): wired-with-no-receipt is an outage nobody can clear.
     if not unwiring and not _write_ledger(path, ledger):
@@ -3065,8 +3099,9 @@ def _wire_global_config_locked(
             os.close(fd)
         os.replace(tmp, path)
     except OSError:
-        # A wire's receipt now overstates, which is a no-op, not an outage. An
-        # unwire's is untouched, so the next clear still knows the keys.
+        # A receipt that now overstates (a wire's) or was never emptied (an
+        # unwire's) is finished by the next clear; until then a value set by
+        # hand under one of its keys is replaced by the saved one.
         return False
     # AN UNWIRE WRITES THE RECEIPT LAST, over a config already clean. One that
     # overstates is finished by the next clear; a wired config with an empty
@@ -9140,8 +9175,9 @@ def apply_pin(switcher, email: str | None, org_uuid: str | None,
         wire_global_config(None, None)
         cfg = require("paths").get_global_config_path()
         # A RECEIPT THAT STILL NAMES KEYS means the unwire did not finish: a
-        # kill, a failed config write or a failed receipt write. The next
-        # clear finishes it, since an unwire empties the receipt last.
+        # config lock not got in its budget, a config that could not be read
+        # or written, or a receipt that could not be emptied. The next clear
+        # finishes it, since an unwire empties the receipt last.
         if _read_ledger(cfg, _read_json(cfg)).get(_WIRE_MARK):
             # THE SAME RECEIPT `heal` and `rewire_if_version_changed` trust
             # for "this wiring is ours", not a bare port read: a key this
@@ -9495,9 +9531,9 @@ def _restore_record_from_wiring(
     wiring is OURS" (see that function). A proxy the user or their launcher
     configured for themselves carries no such mark and must be left alone.
 
-    AND AT LEAST ONE OF ITS OWN KEYS, STILL LIVE. A receipt can outlive the
-    wiring it once named -- this same module's own `_read_ledger` docstring
-    describes an emptied sidecar beside a config marker that survived it, and
+    AND SOMETHING IT WROTE, STILL THERE (`_wiring_is_live`). A receipt can
+    outlive the wiring it once named -- this same module's own
+    `_read_ledger` docstring describes an emptied sidecar beside a config marker that survived it, and
     the reverse happens too: a config truncated or hand-edited out from under
     a receipt that never got the news. Trusting the mark alone there would
     re-pin and re-wire a box the operator emptied by hand, from a receipt for
@@ -9540,11 +9576,8 @@ def _restore_record_from_wiring(
             return None
         cfg = require("paths").get_global_config_path()
         raw = _read_json(cfg)
-        mark = _read_ledger(cfg, raw).get(_WIRE_MARK)
-        if not mark:
-            return None
         env = raw.get("env") if isinstance(raw, dict) else None
-        if not isinstance(env, dict) or not any(k in env for k in mark):
+        if not _wiring_is_live(_read_ledger(cfg, raw), env):
             return None
         email = str(ident["emailAddress"])
         org = str(ident.get("organizationUuid") or "")
@@ -10526,11 +10559,11 @@ def _nothing_to_heal(switcher) -> tuple[bool, str]:
     if not unreadable:
         return False, "Nothing to heal"
     receipts = wired_env_keys(switcher)
-    # A receipt naming keys the env no longer has is a leftover, not a broken
-    # port value. An unreadable env block is not a clean one.
+    # A receipt naming keys the env no longer has, or holds at the displaced
+    # value, is a leftover, not a broken port value. An unreadable env block is
+    # not a clean one, and `env_keys_survive` counts it.
     stale = [p for p in unreadable
-             if (env := _env_of_config(p)) is not None
-             and not (set(receipts.get(p, ())) & set(env))]
+             if not env_keys_survive({p: receipts.get(p, {})})]
     if stale:
         return False, (
             "A leftover cloud pin receipt names "
@@ -11485,13 +11518,11 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
             # -- trusting the memo by itself there re-pins a box the
             # operator genuinely cleared. Same test `_restore_record_from_
             # wiring` already makes before `heal` will trust this file:
-            # `_read_ledger`'s receipt, plus one of its own keys still live
-            # in `env`.
+            # `_wiring_is_live`.
             cfg = require("paths").get_global_config_path()
             raw = _read_json(cfg)
-            mark = _read_ledger(cfg, raw).get(_WIRE_MARK)
             env = raw.get("env") if isinstance(raw, dict) else None
-            if not mark or not isinstance(env, dict) or not any(k in env for k in mark):
+            if not _wiring_is_live(_read_ledger(cfg, raw), env):
                 provider._lost_record = False
                 return None
             _note_lost_record()
@@ -20596,6 +20627,11 @@ def daemon_main(account_num: str, email: str, certdir: Path) -> None:
             # path where the daemon goes away by itself.
             try:
                 wire_global_config(None, None)
+                # NOT ITS ANSWER: False is a refusal and also nothing to do.
+                if _config_may_name_port(proxy.port):
+                    _log_lifecycle("COULD NOT unwire .claude.json: it may "
+                                   "still name this daemon's port")
+                    return
                 _log_lifecycle("unwired .claude.json — sessions fall back")
             except Exception as exc:  # noqa: BLE001
                 # NAME THE FAILURE. If the unwire does not happen, every

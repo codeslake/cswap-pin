@@ -11976,11 +11976,6 @@ class TestWireGlobalConfig:
         it. Only a hand edit fixes it, which is exactly what `clear_wiring`
         exists to make unnecessary.
 
-        `_write_ledger`'s docstring claims the failure "degrades to the
-        pre-existing behaviour — `--clear` still finds the wiring through the
-        config keys an older pin left". That is false FOR THIS PATH: the same
-        function popped those keys three lines earlier.
-
         So the config write is the one that must be conditional. If the
         receipt cannot be written, leave the file alone: unwired is a working
         session, and wired-with-no-receipt is an outage nobody can clear.
@@ -23447,6 +23442,66 @@ class TestTheDaemonWatchesItsOwnCode:
         if srv is not None:
             srv.stop(drain=0)
             self._live_srv = None
+
+
+class TestTheTeardownSaysWhetherTheUnwireTook:
+    """The log line of the REAL `_teardown`, over an unwire that answers False
+    for a refusal and for nothing to do alike."""
+
+    _live_daemon = TestTheDaemonWatchesItsOwnCode._live_daemon
+    _stop_live = TestTheDaemonWatchesItsOwnCode._stop_live
+
+    @pytest.mark.parametrize("case", [
+        "write-refused", "lock-held", "unreadable", "normal", "never-wired",
+        "another-port", "no-config"])
+    def test_the_log_line(self, tmp_path, monkeypatch, case):
+        import claude_swap.claude_locks as claude_locks
+        import claude_swap.paths as paths
+        from cswap_pin import proxy as pin_proxy
+
+        certdir, cfg, teardown = self._live_daemon(tmp_path, monkeypatch, paths)
+        try:
+            port = pin_proxy.read_daemon_state(certdir)["port"]
+            if case != "never-wired":
+                assert pin_proxy.wire_global_config(port, certdir / "ca.pem")
+            assert (pin_proxy._wired_port() == port) == (case != "never-wired")
+            said = []
+            monkeypatch.setattr(pin_proxy, "_log_lifecycle", said.append)
+            if case == "write-refused":
+                replace = os.replace
+
+                def refusing(src, dst):
+                    if str(dst) == str(cfg):
+                        raise OSError("read-only")
+                    replace(src, dst)
+
+                monkeypatch.setattr(os, "replace", refusing)
+            elif case in ("lock-held", "another-port"):
+                def held(*_a, **_k):
+                    raise TimeoutError("held")
+
+                monkeypatch.setattr(claude_locks, "claude_config_lock", held)
+                if case == "another-port":
+                    cfg.write_text(json.dumps(
+                        {"env": {"CSWAP_PIN_PORT": str(port + 1)}}))
+            elif case == "unreadable":
+                cfg.write_text("{")
+            elif case == "no-config":
+                cfg.unlink()
+
+            teardown("refcount")
+        finally:
+            self._stop_live()
+
+        unwired = [ln for ln in said if ln.startswith("unwired .claude.json")]
+        alarm = [ln for ln in said if "COULD NOT unwire" in ln]
+        if case in ("write-refused", "lock-held", "unreadable"):
+            assert alarm and not unwired, said
+        else:
+            assert not alarm, said
+        if case == "normal":
+            assert unwired, said
+            assert pin_proxy._wired_port() is None
 
 
 def _health_server(body: bytes | None):
