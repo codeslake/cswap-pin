@@ -9554,10 +9554,11 @@ def shell_prefix_main() -> int:
 # NEVER CALL BACK INTO THE HOST'S `pin.set_pin`, `pin.repin_current` OR
 # `pin._warn_if_bridges_disagree`, NOR INTO `pin.run` FOR ANY OTHER VERB.
 # cswap's copies are passthroughs to the functions below, so a call back would
-# recurse without end. What else is asked of the host is only what reads ITS
-# account store, settings or console: the identity lookups, the pin record as
-# its own settings file has it, the two follow switches, the address casefold,
-# the credential scrub, the wiring readers, and the printer.
+# recurse without end. What else is asked of the host is only what reads or
+# writes ITS account store, settings or console: the identity lookups, the pin
+# record as its own settings file has it, the two follow switches, the JSON
+# writer, the address casefold, the credential scrub, the wiring readers, and
+# the printer.
 
 
 def repin_current(switcher) -> bool:

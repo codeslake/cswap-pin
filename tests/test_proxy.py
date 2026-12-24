@@ -13797,13 +13797,10 @@ class TestThePortIsConfigurable:
 
     @staticmethod
     def _set_port(certdir, port):
-        """Write the setting the way the HOST writes it.
+        """Write the setting as raw JSON, not through `command`'s writer.
 
-        Deliberately raw JSON rather than a writer of ours. This package only
-        READS this file — `cswap pin --set_port` is what writes it, one repo
-        over — and a helper here would let a schema change pass by updating
-        both ends at once. What we assert is that we can still parse what
-        something else produced.
+        A schema change that updated the writer and the reader at once would
+        pass through a shared helper; a file already on disk would not follow.
         """
         import json as _json
 
@@ -13943,15 +13940,9 @@ class TestThePortIsConfigurable:
     def case_a_setting_beside_the_port_is_still_read(self, tmp_path, monkeypatch):
         """A file carrying MORE than the port still answers for the port.
 
-        The read-modify-write that keeps those neighbours alive belongs to the
-        writer, which is `cswap pin --set_port` in the host repo — asserted
-        there by `test_set_port_keeps_the_rest_of_the_settings_file`. It used
-        to be asserted HERE, against a `write_pin_settings` in this module
-        that nothing called: the property was proven on a writer that never
-        ran while the one that does had no test at all.
-
-        What is ours is the other half — parsing a file we did not write, and
-        not caring what else is in it.
+        The writer's half, keeping the neighbours alive, is `--set_port`'s,
+        asserted by `test_set_port_persists_keeps_the_rest_and_zero_clears`.
+        Here: the reader does not care what else is in the file.
         """
         import json as _json
 
@@ -41182,6 +41173,26 @@ def test_the_host_has_the_pin_state_readers():
 
     inspect.signature(pin._dead_wired_configs).bind(None, connect_timeout=2.0)
     inspect.signature(pin._pinned_email_now).bind(None)
+
+
+# The same for `command`: its tests fake the host, so the names are bound here.
+@pytest.mark.needs_host_seam
+def test_the_host_has_what_command_calls():
+    import dataclasses
+    import inspect
+
+    from claude_swap import pin, printer, settings, switcher
+
+    inspect.signature(pin.run).bind(
+        None, None, clear=False, everywhere=False, heal_only=False,
+        get_certdir=False, ensure=False, state=False)
+    inspect.signature(settings.set_setting).bind(None, "key", "on")
+    inspect.signature(settings.load_pin_settings).bind(None)
+    assert {"desktop_follows", "connectors_follow_pin"} <= {
+        f.name for f in dataclasses.fields(settings.PinSettings)}
+    inspect.signature(printer.error).bind("message")
+    inspect.signature(switcher.ClaudeAccountSwitcher._write_json).bind(
+        None, "path", {})
 
 
 class TestThePinStateVerb:

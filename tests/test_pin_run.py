@@ -1061,6 +1061,21 @@ class TestCommandRunsTheVerbs:
             (sw.backup_dir / "pin-proxy" / "proxy.json").write_text(text)
         assert pin_proxy.serving_port(sw) is None
 
+    def test_serving_port_probes_through_port_answers(
+            self, tmp_path, monkeypatch):
+        """One probe, with the caller's budget: `_port_answers` has a shorter
+        default of its own, which a slow but live daemon would miss."""
+        sw = _writable(tmp_path)
+        (sw.backup_dir / "pin-proxy" / "proxy.json").write_text(
+            json.dumps({"port": 41234}))
+        seen = []
+        monkeypatch.setattr(
+            pin_proxy, "_port_answers",
+            lambda port, timeout=None: seen.append((port, timeout)) or True)
+        assert pin_proxy.serving_port(sw, connect_timeout=0.25) == 41234
+        assert pin_proxy.serving_port(sw) == 41234
+        assert seen == [(41234, 0.25), (41234, 2.0)]
+
     def test_set_port_persists_keeps_the_rest_and_zero_clears(
             self, host, tmp_path):
         sw = _writable(tmp_path)
