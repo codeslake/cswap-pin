@@ -1,10 +1,12 @@
-"""`cswap pin`'s set, show and re-pin arms, which live in THIS package.
+"""`cswap pin`'s parser and the verbs that live in THIS package.
 
 The half of `cswap pin` that only works WITH cswap-pin (setting a pin, showing
 it, re-pinning) is `set_pin`, `repin_current`, `_warn_if_bridges_disagree` and
-`pin_run` here; clear, heal, `--ensure` and the wiring removal stay in cswap
-because they must work when this package is what is broken. These cases were
-written against cswap's own copies and are ported with them: the behaviours
+`pin_run` here; `command_args` and `command` are the parser and the verbs on
+top of them. `--clear`, `--heal`, `--ensure`, `--state`, `--get_certdir` and
+the wiring removal stay in cswap because they must work when this package is
+what is broken. These cases were written against cswap's own copies and are
+ported with them: the behaviours
 they defend (the rollback verdict is re-read, the pin names its account in the
 live config, a note never fails the action) moved with the code.
 
@@ -12,19 +14,24 @@ THE HOST'S `pin` IS FAKED. CI installs the released claude-swap, which has no
 `claude_swap.pin`, so the identity readers this code asks the host for
 (`identity_for_config`, `_slot_for`, `_live_login_for_config`,
 `_pinned_email_now`, `_config_address`, `_safe`) are stand-ins here, each a few
-lines of what the host does. The host's `printer` is a stand-in too, tagging
+lines of what the host does, and the two follow switches' `settings` is faked
+for the cases that reach it. The host's `printer` is a stand-in too, tagging
 each styling call so a case sees WHICH styler an arm used.
 
 THE FAKE HOST `pin` CARRIES THE FOUR ENTRY POINTS THAT MUST NEVER BE CALLED BACK
 (`set_pin`, `run`, `repin_current`, `_warn_if_bridges_disagree`): once cswap's
 copies delegate to this package, a call from here into them is an infinite
-recursion. They record the call before raising, and the fixture asserts none
+recursion (`command` hands `run` only the verbs `run` never sends back, and the
+case for that replaces it). They record the call before raising, and the fixture asserts none
 was recorded at teardown for EVERY case in this file, because a raise alone is
 swallowed by the very `except Exception` guards these arms are full of.
 """
 
+import itertools
 import json
 import re
+import socket
+import sys
 import types
 
 import pytest
@@ -79,6 +86,7 @@ def host(monkeypatch):
         accent=lambda t: f"[accent:{t}]",
         dimmed=lambda t: f"[dim:{t}]",
         warning=lambda msg, *, file=None: print(f"[warn:{msg}]"),
+        error=lambda msg: print(f"[error:{msg}]", file=sys.stderr),
     )
     real = pin_proxy.require
     fakes = {"pin": pin, "printer": printer}
@@ -866,3 +874,302 @@ class TestTheStatusLineNamesABridgeThePinDoesNotOwn:
                          owners={"cse_a": None},
                          login=("login@example.com", "org-login"))
         assert "do not belong to it" not in out, out
+
+
+# -- the parser, and the verbs `command` runs ---------------------------------
+
+
+def _args(*argv):
+    return pin_proxy.command_args(list(argv), prog="cswap pin")
+
+
+def _writable(tmp_path):
+    """A switcher with cswap's JSON writer, and the pin's state directory."""
+    backup = tmp_path / "backup"
+    (backup / "pin-proxy").mkdir(parents=True)
+    return types.SimpleNamespace(
+        backup_dir=backup,
+        _write_json=lambda p, d: p.write_text(json.dumps(d), encoding="utf-8"))
+
+
+@pytest.fixture
+def switches(host, monkeypatch):
+    """The two follow switches in a fake host `settings`: CI's released
+    claude-swap may have neither the keys nor `load_pin_settings`."""
+    values, roots = {}, []
+
+    def set_setting(root, key, value):
+        roots.append(root)
+        values[key] = value == "on"
+        return values[key]
+
+    def load_pin_settings(root):
+        roots.append(root)
+        return types.SimpleNamespace(
+            desktop_follows=values.get("pin.desktopFollows", False),
+            connectors_follow_pin=values.get("pin.connectorsFollowPin", False))
+
+    fake = types.SimpleNamespace(
+        set_setting=set_setting, load_pin_settings=load_pin_settings,
+        values=values, roots=roots)
+    real = pin_proxy.require
+    monkeypatch.setattr(pin_proxy, "require",
+                        lambda n: fake if n == "settings" else real(n))
+    return fake
+
+
+SWITCH_FLAGS = [
+    ("desktop", "pin.desktopFollows", "Desktop follows"),
+    ("connectors", "pin.connectorsFollowPin", "Connectors follow pin"),
+]
+
+#: argv, and the one field of the Namespace it sets.
+ONE_OF = [
+    (["2"], "account", "2"),
+    (["--clear"], "clear", True),
+    (["--heal"], "heal", True),
+    (["--get_port"], "get_port", True),
+    (["--get_certdir"], "get_certdir", True),
+    (["--set_port", "5"], "set_port", 5),
+    (["--ensure"], "ensure", True),
+    (["--state"], "state", True),
+    (["--print-shell-prefix-path"], "print_shell_prefix_path", True),
+    (["--desktop", "on"], "desktop", "on"),
+    (["--connectors", "on"], "connectors", "on"),
+]
+
+
+class TestCommandArgs:
+    def test_every_pair_of_verbs_is_refused(self):
+        for (a, *_), (b, *_) in itertools.combinations(ONE_OF, 2):
+            with pytest.raises(SystemExit) as exc:
+                _args(*a, *b)
+            assert exc.value.code == 2, a + b
+
+    @pytest.mark.parametrize("argv, field, value", ONE_OF)
+    def test_each_one_alone_parses_with_and_without_debug(
+            self, argv, field, value):
+        for debug in ([], ["--debug"]):
+            args = _args(*argv, *debug)
+            assert getattr(args, field) == value
+            assert args.debug is bool(debug)
+
+    @pytest.mark.parametrize("flag", [f[0] for f in SWITCH_FLAGS])
+    def test_a_switch_takes_on_or_off_and_nothing_else(self, flag):
+        for value in ("on", "off"):
+            assert getattr(_args(f"--{flag}", value), flag) == value
+        with pytest.raises(SystemExit) as exc:
+            _args(f"--{flag}", "maybe")
+        assert exc.value.code == 2
+
+    @pytest.mark.parametrize("argv", [["--everywhere"],
+                                      ["--heal", "--everywhere"]])
+    def test_everywhere_without_clear_is_a_usage_error(self, argv, capsys):
+        with pytest.raises(SystemExit) as exc:
+            _args(*argv)
+        assert exc.value.code == 2
+        assert "--everywhere only applies to --clear" in capsys.readouterr().err
+
+    def test_an_abbreviated_clear_is_a_clear(self):
+        assert _args("--cl").clear is True
+        assert _args("--clear", "--everywhere").everywhere is True
+
+    def test_the_help_names_the_given_prog_every_flag_and_the_examples(
+            self, capsys, monkeypatch):
+        monkeypatch.setenv("COLUMNS", "200")
+        with pytest.raises(SystemExit) as exc:
+            pin_proxy.command_args(["-h"], prog="some-host pin")
+        assert exc.value.code == 0
+        out = capsys.readouterr().out
+        assert out.startswith("usage: some-host pin ["), out
+        for argv, field, _ in ONE_OF[1:]:
+            assert argv[0] in out, argv
+        for flag in ("--everywhere", "--debug", "NUM|EMAIL"):
+            assert flag in out, flag
+        assert "\nExamples:\n  cswap pin 2 " in out, out
+        assert "script if missing and print its absolute path" in out, out
+
+    def test_the_script_flags_are_the_parsers_and_cover_its_queries(
+            self, capsys):
+        with pytest.raises(SystemExit):
+            _args("-h")
+        flags = set(re.findall(r"--[a-z][a-z_-]*", capsys.readouterr().out))
+        assert pin_proxy.SCRIPT_FLAGS <= flags
+        queries = {f for f in flags if f.startswith(("--get_", "--print-"))}
+        assert len(queries) >= 3, queries
+        # `--ensure` and `--get_certdir` are on the host's own list.
+        assert queries <= pin_proxy.SCRIPT_FLAGS | {"--ensure", "--get_certdir"}
+
+
+class TestCommandRunsTheVerbs:
+    @pytest.mark.parametrize("argv, on", [
+        (["--clear"], ["clear"]),
+        (["--cl"], ["clear"]),
+        (["--clear", "--everywhere"], ["clear", "everywhere"]),
+        (["--heal"], ["heal_only"]),
+        (["--ensure"], ["ensure"]),
+        (["--state"], ["state"]),
+        (["--get_certdir"], ["get_certdir"]),
+    ])
+    def test_a_verb_that_must_work_without_the_package_goes_to_the_host(
+            self, host, argv, on):
+        seen = []
+        host.run = lambda *a, **k: seen.append((a, k)) or 7
+        sw = object()
+        assert pin_proxy.command(sw, _args(*argv)) == 7
+        kw = dict.fromkeys(("clear", "everywhere", "heal_only", "get_certdir",
+                            "ensure", "state"), False)
+        kw.update(dict.fromkeys(on, True))
+        assert seen == [((sw, None), kw)]
+
+    @pytest.mark.parametrize("argv", [
+        [], ["2"], ["--get_port"], ["--set_port", "5"], ["--desktop", "on"],
+        ["--connectors", "on"], ["--print-shell-prefix-path"]])
+    def test_a_moved_verb_never_reaches_the_hosts_run(
+            self, host, switches, tmp_path, monkeypatch, argv):
+        """The `host` fixture's `run` records a call and fails the case."""
+        monkeypatch.setattr(pin_proxy, "pin_run", lambda sw, account: 0)
+        monkeypatch.setattr(pin_proxy, "shell_prefix_main", lambda: 0)
+        rc = pin_proxy.command(_writable(tmp_path), _args(*argv))
+        assert rc == (1 if argv == ["--get_port"] else 0)
+
+    def test_get_port_answers_only_a_serving_pin(self, host, tmp_path, capsys):
+        sw = _writable(tmp_path)
+        record = sw.backup_dir / "pin-proxy" / "proxy.json"
+        with socket.socket() as dead:
+            dead.bind(("127.0.0.1", 0))
+            dead_port = dead.getsockname()[1]
+        record.write_text(json.dumps({"port": dead_port, "pid": 999}))
+        assert pin_proxy.command(sw, _args("--get_port")) == 1
+        assert capsys.readouterr() == ("", "")
+        with socket.socket() as lsn:
+            lsn.bind(("127.0.0.1", 0))
+            lsn.listen(4)
+            port = lsn.getsockname()[1]
+            record.write_text(json.dumps({"port": port, "pid": 999}))
+            assert pin_proxy.command(sw, _args("--get_port")) == 0
+        assert capsys.readouterr().out == f"{port}\n"
+
+    @pytest.mark.parametrize("text", [None, "{not json", "[]", "{}",
+                                      '{"port": "x"}', '{"port": 0}',
+                                      '{"port": 70000}'])
+    def test_no_usable_record_is_no_served_port(
+            self, tmp_path, monkeypatch, text):
+        monkeypatch.setattr(pin_proxy, "_port_answers", lambda *a: True)
+        sw = _writable(tmp_path)
+        if text is not None:
+            (sw.backup_dir / "pin-proxy" / "proxy.json").write_text(text)
+        assert pin_proxy.serving_port(sw) is None
+
+    def test_serving_port_probes_through_port_answers(
+            self, tmp_path, monkeypatch):
+        """One probe, with the caller's budget: `_port_answers` has a shorter
+        default of its own, which a slow but live daemon would miss."""
+        sw = _writable(tmp_path)
+        (sw.backup_dir / "pin-proxy" / "proxy.json").write_text(
+            json.dumps({"port": 41234}))
+        seen = []
+        monkeypatch.setattr(
+            pin_proxy, "_port_answers",
+            lambda port, timeout=None: seen.append((port, timeout)) or True)
+        assert pin_proxy.serving_port(sw, connect_timeout=0.25) == 41234
+        assert pin_proxy.serving_port(sw) == 41234
+        assert seen == [(41234, 0.25), (41234, 2.0)]
+
+    def test_set_port_persists_keeps_the_rest_and_zero_clears(
+            self, host, tmp_path):
+        sw = _writable(tmp_path)
+        certdir = sw.backup_dir / "pin-proxy"
+        path = certdir / "settings.json"
+        path.write_text(json.dumps({"somethingElse": "keep me"}))
+        assert pin_proxy.command(sw, _args("--set_port", "43333")) == 0
+        assert json.loads(path.read_text()) == {
+            "somethingElse": "keep me", "port": 43333}
+        assert pin_proxy.configured_port(certdir) == 43333
+        assert pin_proxy.command(sw, _args("--set_port", "0")) == 0
+        assert json.loads(path.read_text()) == {"somethingElse": "keep me"}
+        assert pin_proxy.configured_port(certdir) is None
+
+    @pytest.mark.parametrize("old", ["{not json", "[1]"])
+    def test_set_port_starts_clean_over_a_garbage_file(
+            self, host, tmp_path, old):
+        sw = _writable(tmp_path)
+        path = sw.backup_dir / "pin-proxy" / "settings.json"
+        path.write_text(old)
+        assert pin_proxy.command(sw, _args("--set_port", "5")) == 0
+        assert json.loads(path.read_text()) == {"port": 5}
+
+    @pytest.mark.parametrize("bad", ["70000", "-1"])
+    def test_set_port_refuses_a_number_that_is_not_a_port(
+            self, host, tmp_path, capsys, bad):
+        sw = _writable(tmp_path)
+        assert pin_proxy.command(sw, _args("--set_port", bad)) == 1
+        assert capsys.readouterr().err == f"[error:Not a port: {bad}]\n"
+        assert not (sw.backup_dir / "pin-proxy" / "settings.json").exists()
+
+    def test_set_port_reports_a_write_that_failed_scrubbed(
+            self, host, tmp_path, capsys):
+        sw = _writable(tmp_path)
+
+        def _boom(path, data):
+            raise OSError("via http://u:secret@h")
+
+        sw._write_json = _boom
+        assert pin_proxy.command(sw, _args("--set_port", "5")) == 1
+        assert capsys.readouterr().err == (
+            "[error:Could not save the port: via http://***@h]\n")
+
+    @pytest.mark.parametrize("rc, printed", [(0, "/x/shell-prefix\n"), (1, "")])
+    def test_print_shell_prefix_path_is_the_packages_entry(
+            self, monkeypatch, capsys, rc, printed):
+        def entry():
+            print(printed, end="")
+            return rc
+
+        monkeypatch.setattr(pin_proxy, "shell_prefix_main", entry)
+        assert pin_proxy.command(
+            object(), _args("--print-shell-prefix-path")) == rc
+        assert capsys.readouterr().out == printed
+
+    @pytest.mark.parametrize("flag, key, label", SWITCH_FLAGS)
+    def test_a_switch_writes_its_key_and_prints_the_new_state(
+            self, switches, tmp_path, capsys, flag, key, label):
+        sw = _writable(tmp_path)
+        for value in ("on", "off"):
+            assert pin_proxy.command(sw, _args(f"--{flag}", value)) == 0
+            assert capsys.readouterr().out == f"{label}: {value}\n"
+            assert switches.values == {key: value == "on"}
+        assert switches.roots == [sw.backup_dir] * 2
+
+    @pytest.mark.parametrize("flag, key, label", SWITCH_FLAGS)
+    def test_a_switch_reports_an_unwritable_settings_file(
+            self, switches, tmp_path, capsys, flag, key, label):
+        def _read_only(*a):
+            raise OSError("read-only file system")
+
+        switches.set_setting = _read_only
+        assert pin_proxy.command(
+            _writable(tmp_path), _args(f"--{flag}", "off")) == 1
+        assert capsys.readouterr() == ("", (
+            f"[error:Could not save {label.lower()}: read-only file system]\n"))
+
+    def test_the_bare_show_also_says_whether_each_switch_follows(
+            self, switches, tmp_path, monkeypatch, capsys):
+        def _pin_run(sw, account):
+            print("Pinned: 1 (a@b.c)")
+            return 7
+
+        monkeypatch.setattr(pin_proxy, "pin_run", _pin_run)
+        sw = _writable(tmp_path)
+        assert pin_proxy.command(sw, _args()) == 7
+        assert capsys.readouterr().out.splitlines() == [
+            "Pinned: 1 (a@b.c)", "Desktop follows: off",
+            "Connectors follow pin: off"]
+        switches.values.update(dict.fromkeys(
+            (key for _, key, _ in SWITCH_FLAGS), True))
+        assert pin_proxy.command(sw, _args()) == 7
+        assert capsys.readouterr().out.splitlines() == [
+            "Pinned: 1 (a@b.c)", "Desktop follows: on",
+            "Connectors follow pin: on"]
+        assert pin_proxy.command(sw, _args("2")) == 7
+        assert capsys.readouterr().out == "Pinned: 1 (a@b.c)\n"
