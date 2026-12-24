@@ -23,6 +23,7 @@ import copy
 import datetime as _dt
 import errno
 import functools
+import gc
 import glob
 import hashlib
 import inspect
@@ -2798,7 +2799,11 @@ def _wire_global_config_locked(
                   # WHO WROTE THIS, so a later launch can tell a
                   # wiring produced by the installed code from one
                   # produced by the version before it.
-                  "writtenBy": _own_version()}
+                  "writtenBy": _own_version(),
+                  # The file name is only a hash of the path, so an undo
+                  # holding this receipt alone needs both named here.
+                  "config": str(path),
+                  "port": port}
 
     if env == before and _WIRE_MARK not in raw and not ours:
         return False
@@ -3723,6 +3728,11 @@ _CARRY_IN_S = 300.0
 # bodies sent to a successor, and landed from a predecessor, since this process
 # started (`/health` `cache_aware.carry`)
 _affinity_carry = {"sent": 0, "landed": 0}
+# Held by a carry for its whole send, and taken before `_affinity_lock` by
+# whoever empties the bodies, so none goes unsent. Reentrant: a signal teardown
+# can land in a carry of its own thread.
+# But the request path's switch-off clear takes only `_affinity_lock`: no wait.
+_carry_lock = threading.RLock()
 # The ping forms the sandbox measured safe ("full": the session's last body, the
 # whole history; "rebuilt": a `message-threads-` session's whole history, which
 # the pin rebuilds as a `create`, see `_Rebuild`). Step 0, client 2.1.302, P ~=
@@ -4296,11 +4306,15 @@ def _affinity_pick(certdir, headers) -> "tuple[str, tuple, str] | None":
                    and _affinity_rest.get(held, 0.0) > now)
         # An `expiring-window` switch or a hand switch (`manual`) moves the
         # work to its target: a session whose client now sends the target's
-        # bearer is not held back on the slot that was left (T3321). Any other
-        # trigger keeps.
+        # bearer is not held back on the slot that was left (T3321). So does
+        # an `overloaded` one: the account that was left answers 529, which the
+        # pin relays and never takes back, so a session kept there gets no
+        # answer. The record names no source slot, so a session warm on a third
+        # account moves too (one cache rewrite, accepted). Any other trigger
+        # keeps.
         switch = _affinity_snap["switch"]
         moved = (held in _affinity_kept and mine and switch
-                 and switch[1] in ("expiring-window", "manual")
+                 and switch[1] in ("expiring-window", "manual", "overloaded")
                  and str(switch[0]) == mine[0])
         stored = (held and mine and held != mine and not resting and not moved
                   and _affinity_kept.get(held))
@@ -4331,6 +4345,8 @@ def _affinity_pick(certdir, headers) -> "tuple[str, tuple, str] | None":
                    else "resting after a refusal" if resting
                    else f"a hand switch moved to slot {mine[0]}"
                    if moved and switch[1] == "manual"
+                   else "the engine left an overloaded or refusing account for "
+                   f"slot {mine[0]}" if moved and switch[1] == "overloaded"
                    else f"the engine moved to slot {mine[0]} for an "
                    "expiring window" if moved
                    else "its stored token has expired" if stored
@@ -4589,38 +4605,39 @@ def _carry_out(certdir) -> int:
     return how many bodies went. The connect and the send together stop at
     `_CARRY_OUT_S`; what has not gone by then, or to a socket nobody listens
     on, is dropped."""
-    end, sent = time.monotonic() + _CARRY_OUT_S, 0
-    pid = (read_daemon_state(certdir) or {}).get("pid")
-    named = f"{_CARRY_SOCK_PREFIX}{pid}.sock"
-    socks = []
-    for path in Path(certdir).glob(f"{_CARRY_SOCK_PREFIX}*.sock"):
-        with contextlib.suppress(OSError):  # gone since the listing
-            socks.append((path.name == named, path.stat().st_mtime, path))
-    for *_, path in sorted(socks, reverse=True):
-        if (left := end - time.monotonic()) <= 0:
-            break
-        with socket.socket(socket.AF_UNIX) as s:
-            try:
-                s.settimeout(left)
-                s.connect(str(path))
-            except OSError:
-                continue  # a socket nobody listens on
-            try:
-                for line in _carry_lines():
-                    if (left := end - time.monotonic()) <= 0:
-                        break
+    with _carry_lock:
+        end, sent = time.monotonic() + _CARRY_OUT_S, 0
+        pid = (read_daemon_state(certdir) or {}).get("pid")
+        named = f"{_CARRY_SOCK_PREFIX}{pid}.sock"
+        socks = []
+        for path in Path(certdir).glob(f"{_CARRY_SOCK_PREFIX}*.sock"):
+            with contextlib.suppress(OSError):  # gone since the listing
+                socks.append((path.name == named, path.stat().st_mtime, path))
+        for *_, path in sorted(socks, reverse=True):
+            if (left := end - time.monotonic()) <= 0:
+                break
+            with socket.socket(socket.AF_UNIX) as s:
+                try:
                     s.settimeout(left)
-                    s.sendall(line + b"\n")
-                    sent += 1
-            except OSError:
-                pass  # too slow, or gone: the rest is dropped
-        break
-    if sent:
-        with _affinity_lock:
-            _affinity_carry["sent"] += sent
-        _log_lifecycle(
-            f"session affinity: carried {sent} kept body(ies) out to the successor")
-    return sent
+                    s.connect(str(path))
+                except OSError:
+                    continue  # a socket nobody listens on
+                try:
+                    for line in _carry_lines():
+                        if (left := end - time.monotonic()) <= 0:
+                            break
+                        s.settimeout(left)
+                        s.sendall(line + b"\n")
+                        sent += 1
+                except OSError:
+                    pass  # too slow, or gone: the rest is dropped
+            break
+        if sent:
+            with _affinity_lock:
+                _affinity_carry["sent"] += sent
+            _log_lifecycle(
+                f"session affinity: carried {sent} kept body(ies) out to the successor")
+        return sent
 
 
 def _carry_land(rows: list) -> int:
@@ -19092,6 +19109,63 @@ def _raise_nofile_soft_limit() -> None:
     _log_lifecycle(f"nofile before {had} after {now}{why}")
 
 
+_M_ARENA_MAX = -8  # mallopt's parameter, <malloc.h>
+_MALLOC_ARENAS = 4
+
+
+def _glibc():
+    """This process's glibc through ctypes, else None. `gnu_get_libc_version`
+    is a symbol glibc alone exports, so macOS and musl answer None."""
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None)
+        libc.gnu_get_libc_version
+    except Exception:  # noqa: BLE001
+        return None
+    return libc
+
+
+def _cap_malloc_arenas() -> None:
+    """At most `_MALLOC_ARENAS` glibc arenas. glibc allows 8 a core (384 on a
+    48-core host) and a request thread that held a body of megabytes leaves its
+    arena's memory behind: a daemon held 4.8 GB, 98% of it in arenas. Before any
+    thread starts. Never raises; without glibc a no-op."""
+    with contextlib.suppress(Exception):
+        _glibc().mallopt(_M_ARENA_MAX, _MALLOC_ARENAS)
+
+
+def _resident() -> str:
+    """This process's resident and swapped memory, "" without /proc."""
+    try:
+        with open("/proc/self/status") as f:
+            return ", ".join(" ".join(line.split()) for line in f
+                             if line.startswith(("VmRSS:", "VmSwap:")))
+    except OSError:
+        return ""
+
+
+def _give_back_memory(server) -> None:
+    """A process that handed its port over relays its streams for hours and
+    takes on nothing new: drop the kept bodies (the successor has them) and
+    give the freed pages back to the system. Run as `_wait_for_tunnels` starts,
+    so by every drain on no clock and by no capped one nobody took over.
+    Nothing while `_carry_owed`: the successor has not had them yet. Never
+    raises."""
+    if getattr(server, "_carry_owed", False):
+        return
+    with contextlib.suppress(Exception):
+        before = _resident()
+        with _carry_lock, _affinity_lock:
+            _held_clear("handed over")
+        gc.collect()
+        with contextlib.suppress(Exception):
+            _glibc().malloc_trim(0)
+        if before:
+            _log_lifecycle(
+                f"gave memory back for the drain: {before} -> {_resident()}")
+
+
 def daemon_main(account_num: str, email: str, certdir: Path) -> None:
     """Entry point for the detached proxy process (``-m claude_swap.pin_proxy``).
 
@@ -19103,6 +19177,7 @@ def daemon_main(account_num: str, email: str, certdir: Path) -> None:
     probe, and self-terminates when the last refcount holder closes the FIFO
     (idle teardown).
     """
+    _cap_malloc_arenas()  # first: it only holds before a thread exists
     _raise_nofile_soft_limit()
     ClaudeAccountSwitcher = require("switcher").ClaudeAccountSwitcher
 
@@ -21433,7 +21508,8 @@ class PinProxy:
         if not hand_down and not self._stop and _affinity_last:
             with contextlib.suppress(Exception):  # a carry never costs the release
                 _carry_out(self._certdir)
-        self._carry_owed = hand_down
+        if hand_down:  # a later release (a TERM's) forgives no debt
+            self._carry_owed = True
         self._stop = True
         srv, self._srv = self._srv, None
         # JOIN, do not merely set the flag. The loop polls with a 0.5s
@@ -22769,6 +22845,8 @@ class PinProxy:
         `_DRAIN_SECONDS + 2` (`_wait_for_exit`, `_terminate_proc`), so the wait
         here cannot outlast that.
         """
+        # HERE, NOT AT EACH EXIT: every drain on no clock passes this way.
+        _give_back_memory(self)
         # A LIVE BRIDGE IS SERVED UNTIL IT ENDS, ON NO CLOCK. This loop once
         # carried a deadline that released the keepalived Remote Control stream
         # once it passed, on the reasoning that waiting can never outlast a
@@ -26366,7 +26444,7 @@ class PinProxy:
         if cfg is None or self._stop:
             if getattr(self, "_carry_owed", False):
                 return True  # `_watch_own_code` sends these once its successor is up
-            with _affinity_lock:
+            with _carry_lock, _affinity_lock:
                 _held_clear("switched off")
             return False
         now = time.monotonic()

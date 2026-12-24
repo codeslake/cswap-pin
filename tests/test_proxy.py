@@ -11030,10 +11030,14 @@ class TestWireGlobalConfig:
         # OLDER VERSION IN THE RECEIPT -> exactly one rewrite.
         led = _read_ledger(cfg, {})
         led["writtenBy"] = "0.0.1"
+        led.pop("config", None)  # an older pin's receipt has neither
+        led.pop("port", None)
         _ledger_path(cfg).write_text(json.dumps(led))
         assert rewire_if_version_changed(certdir) is True, (
             "an upgraded pin must re-apply the block once")
-        assert _read_ledger(cfg, {}).get("writtenBy") != "0.0.1"
+        led = _read_ledger(cfg, {})
+        assert led.get("writtenBy") != "0.0.1"
+        assert (led.get("config"), led.get("port")) == (str(cfg), 9955)
         assert rewire_if_version_changed(certdir) is False, (
             "a second call must be a no-op, or the hook writes on every launch")
 
@@ -11076,6 +11080,40 @@ class TestWireGlobalConfig:
         assert rewire_if_version_changed(certdir) is False
         assert json.loads(bare.read_text())["env"] == {"HTTPS_PROXY": "x"}, (
             "a user's own proxy must not be touched on an unpinned machine")
+
+    def case_the_receipt_names_its_config_and_port(self, tmp_path,
+                                                   monkeypatch):
+        """The receipt's file name is a hash of the config path, so only the
+        receipt itself can say which config and which port it is for."""
+        from cswap_pin.proxy import (_ledger_path, _own_version,
+                                     wire_global_config)
+
+        ca = Path(tmp_path) / "ca.pem"
+        ca.write_text("PIN-CA\n")
+        mine = {"env": {"HTTPS_PROXY": "http://user:1"}, "theme": "dark"}
+        cfg = self._config(tmp_path, monkeypatch, mine)
+        receipt = _ledger_path(cfg)
+
+        assert wire_global_config(9955, ca) is True
+        text = receipt.read_text()
+        assert text == json.dumps({
+            "_cswapPinWiredKeys": [
+                "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy",
+                "NODE_EXTRA_CA_CERTS", "CSWAP_PIN_PORT"],
+            "_cswapPinWiredKeysSaved": mine["env"],
+            "writtenBy": _own_version(),
+            "config": str(cfg),
+            "port": 9955})
+        named = json.loads(text)["config"].encode()
+        assert hashlib.sha256(named).hexdigest()[:16] == receipt.stem
+        assert set(json.loads(cfg.read_text())) == {"env", "theme"}
+
+        # An unwired receipt names neither.
+        assert wire_global_config(None, None) is True
+        assert receipt.read_text() == json.dumps({
+            "_cswapPinWiredKeys": [], "_cswapPinWiredKeysSaved": {},
+            "writtenBy": _own_version()})
+        assert json.loads(cfg.read_text()) == mine
 
     def case_a_receipt_that_cannot_be_written_leaves_the_config_unwired(
         self, tmp_path, monkeypatch
@@ -34197,21 +34235,6 @@ class TestABlindDaemonRepairsItself:
 
     _Ticks = _Ticks
 
-    @pytest.fixture(autouse=True)
-    def _no_drain_outlives_a_test(self):
-        """A replace announces a drain its exiting process never withdraws.
-        `os._exit` is stubbed here, so the drain would answer yes for every
-        later test and `mark_daemon_unpinnable` would stand down for it."""
-        from cswap_pin import proxy as pin_proxy
-
-        def clear():
-            with pin_proxy._DRAINING_LOCK:
-                pin_proxy._DRAINING_DEPTH.clear()
-
-        clear()
-        yield
-        clear()
-
     def _drive_with(self, monkeypatch, tmp_path, srv):
         """`_drive` for a server the caller already holds, so a test can read
         state back off the instance."""
@@ -41147,3 +41170,269 @@ def test_the_host_has_the_strategy_bar_hook():
 
     assert callable(getattr(autoswitch, "proactive_switch_bar_pct", None))
     assert callable(getattr(autoswitch, "last_engine_switch", None))
+
+
+_ARENA_PROBE = """
+import ctypes, sys, threading
+from cswap_pin import proxy
+if sys.argv[2] == "cap":
+    proxy._cap_malloc_arenas()
+gate = threading.Barrier(32)
+def work():
+    gate.wait()  # all 32 alive at once, so each takes an arena of its own
+    held = [bytes(64 << 10) for _ in range(8)]  # under M_MMAP_THRESHOLD
+    gate.wait()
+threads = [threading.Thread(target=work) for _ in range(32)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+libc = ctypes.CDLL(None)
+libc.fopen.restype = ctypes.c_void_p
+out = ctypes.c_void_p(libc.fopen(sys.argv[1].encode(), b"w"))
+libc.malloc_info(0, out)
+libc.fclose(out)
+"""
+
+
+@pytest.mark.skipif("CS_GNU_LIBC_VERSION" not in getattr(os, "confstr_names", {}),
+                    reason="arenas are glibc's")
+def test_the_daemon_holds_glibc_to_four_arenas(tmp_path):
+    import subprocess
+    import sys
+
+    from cswap_pin import proxy as pp
+
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("MALLOC_ARENA_MAX", "GLIBC_TUNABLES")}
+    env["PYTHONPATH"] = str(Path(pp.__file__).parents[1])
+    arenas = {}
+    for mode in ("cap", "bare"):
+        out = tmp_path / f"{mode}.xml"
+        subprocess.run([sys.executable, "-c", _ARENA_PROBE, str(out), mode],
+                       env=env, check=True, timeout=60)
+        arenas[mode] = out.read_text().count("<heap nr=")
+    assert arenas["cap"] <= 4 < arenas["bare"], arenas
+
+
+def test_daemon_main_caps_the_arenas_before_anything_else(monkeypatch, tmp_path):
+    from cswap_pin import proxy as pp
+
+    calls = []
+
+    def stop(name):
+        raise RuntimeError(name)
+
+    monkeypatch.setattr(pp, "_cap_malloc_arenas", lambda: calls.append("cap"))
+    monkeypatch.setattr(pp, "_raise_nofile_soft_limit",
+                        lambda: calls.append("nofile"))
+    monkeypatch.setattr(pp, "require", stop)
+    with pytest.raises(RuntimeError):
+        pp.daemon_main("1", "a@b.c", tmp_path)
+    assert calls == ["cap", "nofile"]
+
+
+def _a_kept_body():
+    return [[], b"body", 3600.0, 0, time.monotonic(), 0, None, "/v1/messages",
+            "tok", "full", None, None]
+
+
+@pytest.mark.parametrize("cdll", ["no symbols", "no dlopen"])
+def test_a_libc_without_mallopt_or_malloc_trim_is_a_quiet_no_op(monkeypatch, cdll):
+    import ctypes
+
+    from cswap_pin import proxy as pp
+
+    def load(name):
+        if cdll == "no dlopen":
+            raise OSError("no such library")
+        return types.SimpleNamespace()
+
+    monkeypatch.setattr(ctypes, "CDLL", load)
+    monkeypatch.setattr(pp, "_affinity_last", {"S": _a_kept_body()})
+    pp._cap_malloc_arenas()
+    pp._give_back_memory(types.SimpleNamespace(_carry_owed=False))
+    assert not pp._affinity_last, "the bodies go whatever the libc"
+
+
+def test_bodies_still_owed_to_the_successor_are_not_dropped(monkeypatch):
+    from cswap_pin import proxy as pp
+
+    trimmed = []
+    monkeypatch.setattr(pp, "_glibc", lambda: types.SimpleNamespace(
+        malloc_trim=trimmed.append))
+    monkeypatch.setattr(pp, "_affinity_last", {"S": _a_kept_body()})
+    pp._give_back_memory(types.SimpleNamespace(_carry_owed=True))
+    assert "S" in pp._affinity_last and not trimmed
+
+
+@pytest.mark.parametrize("drain", [
+    "no cap", "promoted once idle", "promoted while owed", "capped, nobody took over"])
+def test_a_drain_with_no_clock_gives_memory_back_before_its_tunnel_wait(
+        monkeypatch, tmp_path, drain):
+    from cswap_pin import proxy as pp
+
+    events = []
+
+    class Pump:
+        pairs = 1
+
+        def live_pairs(self):
+            return self.pairs
+
+        def quiet_for(self):
+            events.append("wait")
+            self.pairs = 0
+            return 0.0
+
+        def release_pairs(self):
+            return 0
+
+    for name, value in (
+            ("_PUMP", Pump()),
+            ("_DRAINING_BEAT_SECONDS", 0),
+            ("_superseded_on_the_port",
+             lambda certdir: drain.startswith("promoted")),
+            ("_held_clear", lambda why: events.append("drop")),
+            ("gc", types.SimpleNamespace(
+                collect=lambda: events.append("collect"))),
+            ("_glibc", lambda: types.SimpleNamespace(
+                malloc_trim=lambda pad: events.append("trim")))):
+        monkeypatch.setattr(pp, name, value)
+    server = pp.PinProxy(certdir=tmp_path, pin_token_provider=lambda: None)
+    owed = iter([drain == "promoted while owed"])
+    monkeypatch.setattr(server, "_owed_still_moving",
+                        lambda started: next(owed, False))
+    monkeypatch.setattr(server, "_successor_is_due", lambda started: False)
+    server.await_inflight(float("inf") if drain == "no cap" else 30.0)
+    assert events == ([] if drain.startswith("capped")
+                      else ["drop", "collect", "trim", "wait"]), events
+
+
+def test_a_second_release_forgives_no_carry_still_owed(monkeypatch, tmp_path):
+    """A TERM in a hand-down's spawn wait releases again, and its drain must not
+    drop what the successor has not been sent."""
+    from cswap_pin import proxy as pp
+
+    server = pp.PinProxy(certdir=tmp_path, pin_token_provider=lambda: None)
+    server.release_listener(hand_down=True)
+    server.release_listener()
+    monkeypatch.setattr(pp, "_affinity_last", {"S": _a_kept_body()})
+    pp._give_back_memory(server)
+    assert "S" in pp._affinity_last
+
+
+@pytest.fixture
+def _a_carry_of_two(monkeypatch):
+    """Two bodies to carry, and a socket that receives them: (certdir, got)."""
+    import shutil
+
+    from cswap_pin import proxy as pp
+
+    monkeypatch.setattr(pp, "_affinity_last",
+                        {s: _a_kept_body() for s in "AB"})
+    monkeypatch.setattr(pp, "_affinity",
+                        {s: ("tok", time.monotonic()) for s in "AB"})
+    monkeypatch.setattr(pp, "_affinity_idents", {"tok": ("1", "a@b.c")})
+    monkeypatch.setattr(pp, "_affinity_carry", {"sent": 0, "landed": 0})
+    certdir = short_root()
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(str(certdir / ".carry-1.sock"))
+    srv.listen(1)
+    srv.settimeout(10)
+    got = []
+
+    def receive():
+        with contextlib.suppress(OSError):
+            with srv.accept()[0] as conn, conn.makefile("rb") as f:
+                got.extend(f)
+
+    receiver = threading.Thread(target=receive, daemon=True)
+    receiver.start()
+
+    def received():
+        receiver.join(10)
+        return [json.loads(line)["s"] for line in got]
+
+    yield certdir, received
+    srv.close()
+    shutil.rmtree(certdir, ignore_errors=True)
+
+
+@pytest.mark.parametrize("dropper", ["the helper", "the keep-alive tick"])
+def test_bodies_are_not_dropped_while_a_carry_is_sending(
+        monkeypatch, _a_carry_of_two, dropper):
+    from cswap_pin import proxy as pp
+
+    certdir, received = _a_carry_of_two
+    if dropper == "the helper":
+        def drop():
+            pp._give_back_memory(types.SimpleNamespace(_carry_owed=False))
+    else:
+        monkeypatch.setattr(pp, "session_affinity_config", lambda certdir: None)
+        drop = pp.PinProxy(certdir=certdir,
+                           pin_token_provider=lambda: None)._keepalive_tick
+    dropping = threading.Thread(target=drop, daemon=True)
+    real = pp._carry_lines
+
+    def lines():
+        for n, line in enumerate(real()):
+            yield line
+            if not n:
+                dropping.start()
+                dropping.join(0.5)  # returns early only if nothing holds it off
+
+    monkeypatch.setattr(pp, "_carry_lines", lines)
+    assert pp._carry_out(certdir) == 2
+    dropping.join(10)
+    assert received() == ["A", "B"]
+    assert not pp._affinity_last, "dropped once the carry is over"
+
+
+def test_a_carry_that_waited_for_another_starts_its_own_clock(
+        monkeypatch, _a_carry_of_two):
+    from cswap_pin import proxy as pp
+
+    certdir, received = _a_carry_of_two
+    monkeypatch.setattr(pp, "_CARRY_OUT_S", 0.5)
+    held = threading.Event()
+
+    def another():
+        with pp._carry_lock:
+            held.set()
+            time.sleep(0.8)
+
+    threading.Thread(target=another, daemon=True).start()
+    assert held.wait(5)
+    assert pp._carry_out(certdir) == 2
+    assert received() == ["A", "B"]
+
+
+def test_an_orphan_under_a_new_holder_carries_before_its_drain(
+        monkeypatch, _a_carry_of_two):
+    """The hand-down there releases without carrying, so the watcher sends the
+    bodies itself and owes nothing once it drains."""
+    from cswap_pin import proxy as pp
+
+    certdir, received = _a_carry_of_two
+    server = pp.PinProxy(certdir=certdir, pin_token_provider=lambda: None)
+    owed = []
+    monkeypatch.setattr(server, "await_inflight",
+                        lambda budget: owed.append(server._carry_owed))
+
+    def leave(code):
+        raise SystemExit(code)
+
+    for name, value in (
+            ("held_by_a_holder", lambda *a: False),
+            ("_orphaned_from_its_holder", lambda *a: True),
+            ("_holder_owns", lambda *a, **k: True),
+            ("_successor_serves_the_port", lambda *a: True)):
+        monkeypatch.setattr(pp, name, value)
+    monkeypatch.setattr(os, "_exit", leave)
+    with pytest.raises(SystemExit):
+        pp._watch_own_code(
+            server, "1", "a@b.c", certdir, threading.Event(),
+            lambda *a: None, interval=0.01, _own_fingerprint="never-matches")
+    assert received() == ["A", "B"]
+    assert owed == [False]

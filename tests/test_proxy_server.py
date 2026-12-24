@@ -29652,7 +29652,8 @@ class TestSessionAffinityOnMessages:
         hand (`manual`), is meant to move the work: the session warm on slot 1
         follows a client that sends the target slot's bearer (T3321; measured
         on lmd42, the keep held 2375 replies on the old slot and 48 on the
-        new after a hand switch). Any other trigger, a target that is not the
+        new after a hand switch). An `overloaded` switch moves it too: the
+        account left answers 529. Any other trigger, a target that is not the
         client's slot, and no switch keep it. The decline line names the
         trigger."""
         from claude_swap import autoswitch
@@ -29660,9 +29661,12 @@ class TestSessionAffinityOnMessages:
                 (("2", "expiring-window"), "tok-B",
                  "the engine moved to slot 2 for an expiring window"),
                 (("2", "manual"), "tok-B", "a hand switch moved to slot 2"),
+                (("2", "overloaded"), "tok-B",
+                 "the engine left an overloaded or refusing account for slot 2"),
                 (("2", "alternation"), "tok-A", None),
                 (("1", "expiring-window"), "tok-A", None),
                 (("1", "manual"), "tok-A", None),
+                (("1", "overloaded"), "tok-A", None),
                 (None, "tok-A", None)):
             seen = self._wire(monkeypatch, certdir)
             monkeypatch.setattr(autoswitch, "last_engine_switch",
@@ -30271,13 +30275,14 @@ class TestSessionAffinityOnMessages:
 
     def case_a_switch_that_moves_the_work_moves_a_warm_subagent_too(
             self, monkeypatch, certdir):
-        """`expiring-window` and `manual` move a warm subagent as they move a
-        main thread, and its binding with it: it stays there once the switch
-        record is gone. Any other trigger keeps it."""
+        """`expiring-window`, `manual` and `overloaded` move a warm subagent as
+        they move a main thread, and its binding with it: it stays there once
+        the switch record is gone. Any other trigger keeps it."""
         from claude_swap import autoswitch
         from cswap_pin import proxy as pp
         for trigger, want in (("expiring-window", "Bearer tok-B"),
                               ("manual", "Bearer tok-B"),
+                              ("overloaded", "Bearer tok-B"),
                               ("alternation", "Bearer tok-A")):
             self._wire(monkeypatch, certdir)
             monkeypatch.setattr(autoswitch, "last_engine_switch",
