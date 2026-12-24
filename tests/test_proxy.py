@@ -5519,8 +5519,9 @@ class TestAHeldDaemonThatStoppedAccepting:
             assert log.count("spawn") == 2, (
                 f"a successor that exited 0 with the pin cleared was "
                 f"respawned: {log}")
-            pin["set"] = ("a@b.c", "org-1")
+            # The record first: with none yet, a set pin is wanted here.
             pp.write_daemon_state(tmp_path, holder.port + 1, 4243, "fp")
+            pin["set"] = ("a@b.c", "org-1")
             time.sleep(2.0)
             assert log.count("spawn") == 2, (
                 f"a successor that exited 0 was respawned on a port the pin "
