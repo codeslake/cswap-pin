@@ -17,6 +17,7 @@ not a dependency.
 from __future__ import annotations
 
 import base64
+import collections
 import contextlib
 import copy
 import datetime as _dt
@@ -28544,8 +28545,9 @@ def _switch_takes_refused() -> bool:
 
 
 def _report_entry():
-    """cswap's `autoswitch.report_reply`, which takes a limit or a refusal and
-    decides about the active account itself; None on a host without it."""
+    """cswap's `autoswitch.report_reply`, which takes a limit, a refusal or an
+    overload and decides about the active account itself; None on a host
+    without it."""
     try:
         return getattr(require("autoswitch"), "report_reply", None)
     except Exception:  # noqa: BLE001 (never let this break the relay)
@@ -29600,11 +29602,100 @@ def _note_usage_headers(
     _spawn_usage_header_recorder(_run)
 
 
+# bearer token -> (monotonic time, was it a 529) per recent model reply;
+# `_overload_due` holds the tokens with a 529 not yet reported, `_overload_busy`
+# says the one reporting thread is up. A reply is counted for two minutes, so
+# healthy ones from before a storm do not hide it; the last five are kept for
+# ten, as a quiet host makes fewer than five calls in two minutes.
+_OVERLOAD_WINDOW_S = 120.0
+_OVERLOAD_QUIET_WINDOW_S = 600.0
+_OVERLOAD_QUIET_CALLS = 5
+_overload_lock = threading.Lock()
+_overload_seen: dict[str, collections.deque] = {}
+_overload_due: set[str] = set()
+_overload_busy = False
+
+
+def _note_overload(
+    status_line: bytes, path: str | None, auth: str, ua: str,
+    kept: "tuple[str, str] | None",
+) -> None:
+    """Count the live account's model replies and, on a 529, report them to
+    cswap (`_report_overloads`). 529 only: the pin answers its own egress
+    failures with a 503."""
+    global _overload_busy
+    token = _bearer(auth)
+    if (not token or kept or ua.startswith("claude-swap/")
+            or _is_interim(status_line) or not _model_route(path or "")):
+        return
+    overload = status_line[9:12] == b"529"
+    now = time.monotonic()
+    with _overload_lock:
+        seen = _overload_seen.pop(token, None) or collections.deque()
+        _overload_seen[token] = seen
+        if len(_overload_seen) > 8:
+            del _overload_seen[next(iter(_overload_seen))]
+        seen.append((now, overload))
+        while now - seen[0][0] > (
+                _OVERLOAD_WINDOW_S if len(seen) > _OVERLOAD_QUIET_CALLS
+                else _OVERLOAD_QUIET_WINDOW_S):
+            seen.popleft()
+        if not overload:
+            return
+        _overload_due.add(token)
+        if _overload_busy:
+            return
+        _overload_busy = True
+    try:
+        _spawn_usage_header_recorder(_report_overloads)
+    except Exception:
+        _overload_busy = False  # no thread: the next 529 tries again
+        raise
+
+
+def _report_overloads() -> None:
+    """Hand each due token's counts to cswap's `report_reply`, which alone
+    decides whether they are a burst. One thread: a 529 that lands during a
+    report makes it go round once more.
+
+    INERT WHILE CSWAP READS THE TRACE (`_message_error_burst`), so one
+    overload is never acted on twice: deleting that reader in cswap turns this
+    on, and reverting that turns it off.
+    """
+    global _overload_busy
+    while True:
+        with _overload_lock:
+            if not _overload_due:
+                _overload_busy = False
+                return
+            token = _overload_due.pop()
+        try:
+            report = _report_entry()
+            if report is None or hasattr(
+                    require("autoswitch"), "_message_error_burst"):
+                continue
+            # Slot first: a switch between the two fails the token match. The
+            # other direction (a 529 of the new account under the old slot's
+            # number) is dropped by cswap, which compares the number with the
+            # active account.
+            slot = _live_account_slot()
+            if slot is None or token != _active_oauth_token():
+                continue
+            sw = require("switcher").ClaudeAccountSwitcher()
+            with _overload_lock:
+                seen = list(_overload_seen.get(token, ()))
+            report(sw, slot, "overload",
+                   errors=sum(bad for _, bad in seen), calls=len(seen))
+        except Exception as exc:  # noqa: BLE001 (never let this break the relay)
+            _log_lifecycle(
+                f"overload report raised {exc.__class__.__name__}, dropped")
+
+
 def _spawn_usage_header_recorder(fn) -> None:
-    """Where `_note_usage_headers` (and `_affinity_kick`, and the create's
-    carry in `_reassert_pin_identity`) start their detached thread, a seam so
-    a test can run ``fn`` synchronously instead of racing a real one, same idea
-    as `_config_home_for_policy`."""
+    """Where `_note_usage_headers` (and `_note_overload`, `_affinity_kick`,
+    and the create's carry in `_reassert_pin_identity`) start their detached
+    thread, a seam so a test can run ``fn`` synchronously instead of racing a
+    real one, same idea as `_config_home_for_policy`."""
     threading.Thread(target=fn, daemon=True).start()
 
 
@@ -30155,6 +30246,7 @@ def _relay_response(
         except Exception:  # noqa: BLE001 — never let a statistic break a reply
             pass
     try:
+        _note_overload(_upstream_status_line, path, auth, ua, affinity)
         _note_usage_headers(_upstream_status_line, lines, path, auth,
                             kept=affinity)
     except Exception:  # noqa: BLE001 — never let a statistic break a reply

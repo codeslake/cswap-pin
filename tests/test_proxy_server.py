@@ -22658,7 +22658,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
     @classmethod
     def _relay(cls, path="/v1/messages", reset=None, status=b"429 Too Many Requests",
                auth="", session="", extra_headers=b"", body=b"no", withhold=0,
-               framed=True, method="POST", ua=""):
+               framed=True, method="POST", ua="", affinity=None):
         """``ua`` is the request's User-Agent, as `_forward` hands it on.
         ``withhold`` holds back that many trailing body bytes and sends
         them after a delay, so the head read ends before the body does.
@@ -22722,7 +22722,8 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
             reader.start()
             st0 = _os.fstat(cl_a.fileno())
             pp._relay_response(up_a, cl_a, 0, method=method, path=path,
-                               auth=auth, session=session, ua=ua)
+                               auth=auth, session=session, ua=ua,
+                               affinity=affinity)
             cl_a.shutdown(_s.SHUT_WR)
             reader.join(cls.EOF_GRACE)
             if reader.is_alive():
@@ -27367,6 +27368,208 @@ class TestASessionThatWaitedOutAReport:
         host.marked.add("2")
         got = host.send("1", session="s3", reset=b"%d" % (own + 2))
         assert self._sent_reset(got) == until and len(host.reports) == 2
+
+
+class _OverloadHost(_RescueHost):
+    """A `_RescueHost` whose `report_reply` keeps the counts of an overload
+    report, with the pin's detached thread run on the spot."""
+
+    def __init__(self, monkeypatch, flavour="report"):
+        from cswap_pin import proxy as pp
+        super().__init__(monkeypatch, flavour)
+        self.spawns = 0
+        self.during = None  # run while the next report is in flight
+        pp._overload_seen.clear()
+        pp._overload_due.clear()
+        monkeypatch.setattr(pp, "_overload_busy", False)
+
+        def spawn(fn):
+            if fn is pp._report_overloads:
+                self.spawns += 1
+                fn()
+
+        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", spawn)
+
+    def report_reply(self, switcher, number, kind, *, errors=0, calls=0):
+        self.reports.append((number, kind, errors, calls))
+        during, self.during = self.during, None
+        if during:
+            during()
+        if self.raises is not None:
+            raise self.raises
+        return {"moved": False, "until": None}
+
+    def answer(self, code=200, num="1", **kw):
+        """An API reply on slot ``num``'s bearer, through `_relay_response`."""
+        return TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount._relay(
+            status=b"%d x" % code, reset=False,
+            auth="Bearer " + self.token(num), **kw)
+
+
+class TestAnOverloadIsReportedToCswap:
+    """The pin counts the live account's 529s and hands them to cswap's
+    `report_reply`, which alone decides whether they are a burst."""
+
+    def test_all(self, request, tmp_path_factory):
+        run_cases(self, request, tmp_path_factory)
+
+    def case_the_live_accounts_529s_are_reported_with_its_calls(
+            self, monkeypatch):
+        host = _OverloadHost(monkeypatch)
+        for code in (200, 529, 200, 529, 529):
+            got = host.answer(code)
+        t = TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount
+        assert got == (
+            b"HTTP/1.1 529 x\r\n" + t.RETRY_AFTER + b"\r\n" + t.UNIFIED_STATUS
+            + b"\r\n" + t.SHOULD_RETRY + b"\r\nContent-Length: 2\r\n\r\nno")
+        assert host.reports[-1] == ("1", "overload", 3, 5), host.reports
+
+    def case_nothing_is_reported_while_cswap_reads_the_trace_or_has_no_entry(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        host = _OverloadHost(monkeypatch)
+        pp.require("autoswitch")._message_error_burst = lambda: None
+        host.answer(529)
+        assert host.reports == []
+        host = _OverloadHost(monkeypatch, "switch")
+        host.answer(529)
+        assert host.reports == []
+
+    def case_only_the_live_accounts_model_calls_count(self, monkeypatch):
+        from cswap_pin import proxy as pp
+        interim = lambda host: pp._note_overload(
+            b"HTTP/1.1 100 Continue", "/v1/messages",
+            "Bearer " + host.token("1"), "", None)
+        # name -> (what arrives first, the calls the report of one 529 has)
+        rows = {
+            "count_tokens": (lambda h: h.answer(
+                529, path="/v1/messages/count_tokens"), 1),
+            "kept": (lambda h: h.answer(
+                529, affinity=("1", "acct-1@example.com")), 1),
+            "probe": (lambda h: h.answer(529, ua="claude-swap/1.0"), 1),
+            "interim": (interim, 1),
+            "another bearer": (lambda h: h.answer(529, num="2"), 1),
+            "503": (lambda h: h.answer(503), 2),
+            "500": (lambda h: h.answer(500), 2),
+        }
+        for name, (first, calls) in rows.items():
+            host = _OverloadHost(monkeypatch)
+            first(host)
+            assert host.reports == [], name
+            host.answer(529)
+            assert host.reports == [("1", "overload", 1, calls)], name
+
+    def case_a_bearer_that_is_no_longer_live_is_not_reported(self, monkeypatch):
+        host = _OverloadHost(monkeypatch)
+        host.live = "2"
+        host.answer(529)
+        assert (host.spawns, host.reports) == (1, [])
+
+    @staticmethod
+    def _clock(monkeypatch):
+        """The pin's monotonic clock, moved on by ``at[0]`` seconds."""
+        from cswap_pin import proxy as pp
+        real, at = time.monotonic, [0]
+        monkeypatch.setattr(pp, "time", types.SimpleNamespace(
+            **{**vars(time), "monotonic": lambda: real() + at[0]}))
+        return at
+
+    def case_healthy_replies_do_not_hide_a_storm_for_long(self, monkeypatch):
+        host = _OverloadHost(monkeypatch)
+        at = self._clock(monkeypatch)
+        for at[0] in range(0, 300, 10):
+            host.answer(200)
+        for at[0] in range(300, 421, 10):  # the storm's first two minutes
+            host.answer(529)
+        assert any(calls >= 5 and errors * 2 >= calls
+                   for _, _, errors, calls in host.reports), host.reports
+
+    def case_old_replies_are_dropped_down_to_five(self, monkeypatch):
+        # name -> (when each reply came, the last a 529; the calls counted)
+        rows = {
+            "a quiet host is heard": ((0, 130, 260, 390, 520), 5),
+            "only five outlast two minutes": ((0, 10, 20, 30, 40, 200), 5),
+            "none outlasts ten": ((0, 601), 1),
+        }
+        for name, (times, calls) in rows.items():
+            host = _OverloadHost(monkeypatch)
+            at = self._clock(monkeypatch)
+            for at[0] in times[:-1]:
+                host.answer(200)
+            at[0] = times[-1]
+            host.answer(529)
+            assert host.reports == [("1", "overload", 1, calls)], name
+
+    def case_at_most_eight_bearers_are_counted(self, monkeypatch):
+        from cswap_pin import proxy as pp
+        host = _OverloadHost(monkeypatch)
+        for n in (*range(8), 0, 8, 9):  # bearer 0 is used again when full
+            host.answer(200, num=str(n))
+        assert list(pp._overload_seen) == [
+            host.token(str(n)) for n in (3, 4, 5, 6, 7, 0, 8, 9)]
+
+    def case_a_slot_unknown_or_moved_between_the_reads_reports_nothing(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        host = _OverloadHost(monkeypatch)
+        with monkeypatch.context() as patch:
+            # cswap switches as whichever read comes first returns
+            for name in ("_live_account_slot", "_active_oauth_token"):
+                def read(real=getattr(pp, name)):
+                    got, host.live = real(), "2"
+                    return got
+
+                patch.setattr(pp, name, read)
+            host.answer(529)
+        assert (host.live, host.spawns, host.reports) == ("2", 1, [])
+        host = _OverloadHost(monkeypatch)
+        monkeypatch.setattr(pp, "_live_account_slot", lambda: None)
+        host.answer(529)
+        assert (host.spawns, host.reports) == (1, [])
+
+    def case_a_529_that_lands_while_the_slot_is_read_is_in_that_report(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        host = _OverloadHost(monkeypatch)
+        real = pp._live_account_slot
+
+        def read():
+            monkeypatch.setattr(pp, "_live_account_slot", real)
+            host.answer(529)
+            return real()
+
+        monkeypatch.setattr(pp, "_live_account_slot", read)
+        host.answer(529)
+        assert host.reports[0] == ("1", "overload", 2, 2), host.reports
+
+    def case_more_529s_during_a_report_go_out_on_the_same_thread(
+            self, monkeypatch):
+        host = _OverloadHost(monkeypatch)
+        host.during = lambda: [host.answer(529), host.answer(529)]
+        host.answer(529)
+        assert host.spawns == 1
+        assert host.reports == [("1", "overload", 1, 1), ("1", "overload", 3, 3)]
+        host.answer(529)  # that thread is gone: the next one starts another
+        assert (host.spawns, host.reports[-1]) == (2, ("1", "overload", 4, 4))
+
+    def case_a_report_or_thread_that_raises_is_not_the_last(self, monkeypatch):
+        from cswap_pin import proxy as pp
+        host = _OverloadHost(monkeypatch)
+        host.raises = RuntimeError("secret")
+        got = host.answer(529)
+        assert got.startswith(b"HTTP/1.1 529 "), got
+        assert host.log == ["overload report raised RuntimeError, dropped"]
+        host.raises = None
+        spawn = pp._spawn_usage_header_recorder
+
+        def no_thread(fn):
+            raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", no_thread)
+        assert host.answer(529).startswith(b"HTTP/1.1 529 ")
+        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", spawn)
+        host.answer(529)
+        assert host.reports[-1] == ("1", "overload", 3, 3), host.reports
 
 
 class TestTheEvidenceSurvivesAHandover:

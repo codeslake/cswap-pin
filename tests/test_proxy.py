@@ -4273,15 +4273,20 @@ class TestLiveRemoteControlSessions:
                     break
                 time.sleep(0.01)
             assert d.ticks == ["titles"], d.ticks
+            # JUDGED BY THE PIN'S OWN STAMPS, set before each sweep is called.
+            # Looking after a fixed sleep read a second pass that was on time as
+            # early whenever the runner stood still for a few seconds.
+            first_pass = d._last_early_pass
+            assert first_pass > float("-inf"), "the early pass was not stamped"
             d._note_rename("PUT", path, b"HTTP/1.1 200 OK")
-            time.sleep(1.5)
-            assert d.ticks == ["titles"], (
-                "a second early pass ran inside the gap", d.ticks)
             for _ in range(800):
                 if len(d.ticks) == 2:
                     break
                 time.sleep(0.01)
             assert d.ticks == ["titles", "titles"], d.ticks
+            assert d._last_early_pass >= first_pass + 4.0, (
+                "a second early pass ran inside the gap",
+                d._last_early_pass - first_pass)
         finally:
             d._stop = True
 
@@ -5519,8 +5524,9 @@ class TestAHeldDaemonThatStoppedAccepting:
             assert log.count("spawn") == 2, (
                 f"a successor that exited 0 with the pin cleared was "
                 f"respawned: {log}")
-            pin["set"] = ("a@b.c", "org-1")
+            # The record first: with none yet, a set pin is wanted here.
             pp.write_daemon_state(tmp_path, holder.port + 1, 4243, "fp")
+            pin["set"] = ("a@b.c", "org-1")
             time.sleep(2.0)
             assert log.count("spawn") == 2, (
                 f"a successor that exited 0 was respawned on a port the pin "
