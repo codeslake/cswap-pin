@@ -28781,7 +28781,7 @@ class TestSessionAffinityOnMessages:
     """A warm session keeps the account it was on after cswap switches the
     live one: the pin sends its `/v1/messages` with the kept slot's STORED
     token. Opt-in, off by default (`_wire` arms these cases by cswap's
-    settings: `dynamic` plus `cache_aware`; the arming cases cover the rule). Anything the
+    settings: `dynamic` plus `autoswitch.cacheAware`; the arming cases cover the rule). Anything the
     pin cannot vouch for (cold, new, no headroom, expired, unknown slot)
     forwards the client's bearer exactly as it always did.
 
@@ -28912,9 +28912,9 @@ class TestSessionAffinityOnMessages:
         pp._rebuild_counts["dropped"].clear()
         pp._form_pings.clear()
         pp._affinity_carry.update(sent=0, landed=0)
-        # ARMED BY CSWAP'S SETTINGS: dynamic + cache_aware. The CI host's
-        # claude-swap has no `cache_aware` and turns `dynamic` into `best`, so
-        # the loaded settings are faked; `seen.loaded` is what a case flips.
+        # ARMED BY CSWAP'S SETTINGS: dynamic + cacheAware. The CI host's
+        # claude-swap turns `dynamic` into `best`, so the loaded settings and
+        # the pin's reader are faked; `seen.loaded` is what a case flips.
         # The real modules are patched, not replaced: other cases patch
         # attributes of `claude_swap.autoswitch` the pin reads.
         from claude_swap import autoswitch, settings as cs_settings
@@ -28923,6 +28923,9 @@ class TestSessionAffinityOnMessages:
             cache_ttl_seconds=3600.0)
         monkeypatch.setattr(cs_settings, "load_settings",
                             lambda root: seen.loaded)
+        monkeypatch.setattr(
+            pp, "switch_on",
+            lambda root, key: getattr(seen.loaded, "cache_aware", False))
         # the bar is the threshold, as on the CI host, whatever `dynamic`
         # means to the installed claude-swap
         monkeypatch.setattr(autoswitch, "proactive_switch_bar_pct",
@@ -30833,9 +30836,9 @@ class TestSessionAffinityOnMessages:
         assert "kept=" not in rows[1], rows
 
     def case_arming_is_dynamic_plus_cache_aware(self, monkeypatch, tmp_path):
-        """The pin's rule is dynamic plus `cache_aware`, and a host with no
-        `cache_aware` field is unarmed. A cswap that ships
-        `cache_aware_active` is asked first."""
+        """The pin's rule is dynamic plus `autoswitch.cacheAware` as the file
+        has it; the loaded settings need no `cache_aware` field. A cswap that
+        ships `cache_aware_active` is asked first."""
         from claude_swap import autoswitch, settings as cs_settings
         from cswap_pin import proxy as pp
         certdir = tmp_path / "pin-proxy"
@@ -30844,25 +30847,27 @@ class TestSessionAffinityOnMessages:
         monkeypatch.setattr(cs_settings, "load_settings",
                             lambda root: loaded["v"])
 
-        def read(**fields):
+        def read(strategy, cache_aware=None):
+            (tmp_path / "settings.json").write_text(json.dumps(
+                {} if cache_aware is None
+                else {"autoswitch": {"cacheAware": cache_aware}}))
             loaded["v"] = types.SimpleNamespace(
-                threshold=90.0, cache_ttl_seconds=3600.0, **fields)
+                strategy=strategy, threshold=90.0, cache_ttl_seconds=3600.0)
             pp._AFFINITY_CACHE.clear()
             return pp.session_affinity_config(certdir)
 
         monkeypatch.delattr(autoswitch, "cache_aware_active", raising=False)
-        assert read(strategy="dynamic", cache_aware=True) == (
-            3600.0, 90.0, "dynamic")
-        assert read(strategy="dynamic", cache_aware=False) is None
-        assert read(strategy="best", cache_aware=True) is None
-        assert read(strategy="consume-first", cache_aware=True) is None
-        assert read(strategy="dynamic", cache_aware="yes") is None
-        assert read(strategy="dynamic") is None, "an older cswap has no field"
+        assert read("dynamic", True) == (3600.0, 90.0, "dynamic")
+        assert read("dynamic", "yes") == (3600.0, 90.0, "dynamic")
+        assert read("dynamic", False) is None
+        assert read("best", True) is None
+        assert read("consume-first", True) is None
+        assert read("dynamic") is None, "no switch in the file"
         monkeypatch.setattr(autoswitch, "cache_aware_active",
                             lambda s: s.strategy == "best", raising=False)
-        assert read(strategy="best") == (3600.0, 90.0, "best"), (
+        assert read("best") == (3600.0, 90.0, "best"), (
             "cswap's own answer was not the one used")
-        assert read(strategy="dynamic", cache_aware=True) is None
+        assert read("dynamic", True) is None
         assert pp.session_affinity_config(None) is None
 
     def case_the_marker_and_the_settings_key_no_longer_arm(

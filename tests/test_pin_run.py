@@ -73,6 +73,9 @@ def host(monkeypatch):
         identity_for_config=lambda sw, email=None, num=None: None,
         _slot_for=lambda sw, email, org: None,
         _live_login_for_config=lambda sw: None,
+        pinned_identity=lambda sw: _record(sw.backup_dir),
+        _wiring_present=lambda sw: False,
+        clear_pin=lambda sw: (True, "Unpinned the cloud account"),
         **{name: _forbidden(name) for name in FORBIDDEN},
     )
     printer = types.SimpleNamespace(
@@ -139,6 +142,170 @@ class TestNothingCallsBackIntoTheHost:
                 getattr(host, name)()
         assert host.calls == list(FORBIDDEN)
         host.calls.clear()
+
+
+def _acc(number, email="one@example.com", *, alias="", org="", kind="oauth"):
+    return types.SimpleNamespace(number=number, email=email, alias=alias,
+                                 org_uuid=org, kind=kind)
+
+
+class TestTheCloudMenu:
+    def test_the_root_row_names_the_pinned_address(self, host, tmp_path):
+        sw = _sw(tmp_path)
+        title = "cloud account (slot order: numbers stay put)"
+        assert pin_proxy.menu_root(sw) == (
+            "Cloud account (RC/artifacts)\u2026 none", title)
+        _write_record(sw.backup_dir, "cloud@example.com", "org-1")
+        assert pin_proxy.menu_root(sw) == (
+            "Cloud account (RC/artifacts)\u2026 cloud@example.com", title)
+
+    def test_one_row_per_account_with_the_badge_and_the_api_key_note(
+            self, host, tmp_path):
+        sw = _sw(tmp_path)
+        _write_record(sw.backup_dir, "two@example.com", "")
+        accounts = [
+            _acc("1", "one@example.com", alias="work"),
+            _acc("2", "two@example.com", org=None),
+            _acc("3", "key@example.com", kind="api_key"),
+        ]
+        assert pin_proxy.menu_rows(sw, accounts) == [
+            ("1  work (one@example.com)", "pin:1"),
+            ("2  two@example.com  \u25cb cloud", "pin:2"),
+            ("3  key@example.com  \u00b7 api key, cannot pin", ""),
+            ("Clear cloud pin", "pin:clear"),
+        ]
+
+    def test_two_slots_at_one_address_light_one_badge(self, host, tmp_path):
+        sw = _sw(tmp_path)
+        _write_record(sw.backup_dir, "shared@example.com", "org-B")
+        rows = pin_proxy.menu_rows(sw, [
+            _acc("1", "shared@example.com", org="org-A"),
+            _acc("2", "shared@example.com", org="org-B"),
+        ])
+        assert [label for label, _ in rows[:2]] == [
+            "1  shared@example.com", "2  shared@example.com  \u25cb cloud"]
+
+    @pytest.mark.parametrize("wired, recorded", [
+        (False, False), (True, False), (False, True), (True, True)])
+    def test_the_clear_row_follows_the_record_or_the_wiring(
+            self, host, tmp_path, wired, recorded):
+        sw = _sw(tmp_path)
+        host._wiring_present = lambda s: wired
+        if recorded:
+            _write_record(sw.backup_dir, "one@example.com", "")
+        ids = [aid for _, aid in pin_proxy.menu_rows(sw, [_acc("1")])]
+        assert ids == ["pin:1"] + (["pin:clear"] if wired or recorded else [])
+
+
+class TestACloudMenuAction:
+    NOTE = ("  Reconnect open Remote Control sessions to move them "
+            "(/rc \u2192 Disconnect \u2192 /rc).")
+
+    def _wire(self, monkeypatch, *, ok=True, sessions=()):
+        seen = []
+
+        def set_pin(sw, email, org, num=None):
+            seen.append((email, org, num))
+            return ok, "verdict"
+
+        def live():
+            if isinstance(sessions, Exception):
+                raise sessions
+            return list(sessions)
+
+        monkeypatch.setattr(pin_proxy, "set_pin", set_pin)
+        monkeypatch.setattr(pin_proxy, "live_remote_control_sessions", live)
+        return seen
+
+    @pytest.mark.parametrize("ok, sessions, message", [
+        (True, (), "verdict"),
+        (True, ("s",), "verdict" + NOTE),
+        (True, OSError("unreadable"), "verdict"),
+        (False, ("s",), "verdict"),
+    ])
+    def test_a_pin_row_sets_that_slot_and_notes_open_sessions(
+            self, host, tmp_path, monkeypatch, ok, sessions, message):
+        seen = self._wire(monkeypatch, ok=ok, sessions=sessions)
+        accounts = [_acc("1"), _acc("2", "two@example.com", org="org-2")]
+        label, op = pin_proxy.menu_action(_sw(tmp_path), "pin:2", accounts)
+        assert label == "pin cloud \u2192 two@example.com"
+        assert seen == [], "the pin ran before op() was called"
+        assert op() == (ok, message)
+        assert seen == [("two@example.com", "org-2", "2")]
+
+    def test_an_account_that_left_the_list_is_a_notice(
+            self, host, tmp_path, monkeypatch):
+        seen = self._wire(monkeypatch)
+        got = pin_proxy.menu_action(_sw(tmp_path), "pin:7", [_acc("1")])
+        assert got == ("Account 7 is no longer in the list, "
+                       "so nothing was pinned")
+        assert seen == []
+
+    def test_clear_reaches_the_hosts_clear_only_when_run(self, host, tmp_path):
+        sw = _sw(tmp_path)
+        cleared = []
+        host.clear_pin = lambda s: cleared.append(s) or (True, "Unpinned")
+        label, op = pin_proxy.menu_action(sw, "pin:clear", [])
+        assert label == "clear cloud pin"
+        assert cleared == []
+        assert op() == (True, "Unpinned")
+        assert cleared == [sw]
+
+
+class TestTheWatchViewSwitches:
+    def _file(self, sw, raw):
+        (sw.backup_dir / "settings.json").write_text(json.dumps(raw))
+
+    def test_dynamic_has_three_in_key_order(self, host, tmp_path):
+        sw = _sw(tmp_path)
+        self._file(sw, {"autoswitch": {"cacheAware": True}})
+        rows = pin_proxy.view_switches(sw, "dynamic")
+        assert [row[:4] for row in rows] == [
+            ("c", "Cache-aware", "strategy", "cache-aware on"),
+            ("d", "Desktop follows", "end", "desktop follows off"),
+            ("o", "Connectors follow pin", "end", "connectors follow pin off"),
+        ]
+
+    @pytest.mark.parametrize("strategy", ["best", "consume-first"])
+    def test_cache_aware_is_only_offered_under_dynamic(
+            self, host, tmp_path, strategy):
+        rows = pin_proxy.view_switches(_sw(tmp_path), strategy)
+        assert [row[0] for row in rows] == ["d", "o"]
+
+    @pytest.mark.parametrize("index, section, name, on, off", [
+        (0, "autoswitch", "cacheAware",
+         "\u2014 cache-aware on \u2014", "\u2014 cache-aware off \u2014"),
+        (1, "pin", "desktopFollows",
+         "desktop follows on", "desktop follows off"),
+        (2, "pin", "connectorsFollowPin",
+         "connectors follow pin on", "connectors follow pin off"),
+    ])
+    def test_flip_turns_over_what_the_file_holds_now(
+            self, host, tmp_path, index, section, name, on, off):
+        sw = _sw(tmp_path)
+        flip = pin_proxy.view_switches(sw, "dynamic")[index][4]
+        # changed after the list was built
+        self._file(sw, {section: {name: True}})
+        assert flip() == off
+        path = sw.backup_dir / "settings.json"
+        assert json.loads(path.read_text())[section][name] is False
+        assert flip() == on
+        assert json.loads(path.read_text())[section][name] is True
+
+    def test_a_corrupt_file_raises_the_notice_and_keeps_its_bytes(
+            self, host, tmp_path):
+        sw = _sw(tmp_path)
+        path = sw.backup_dir / "settings.json"
+        flips = [row[4] for row in pin_proxy.view_switches(sw, "dynamic")]
+        path.write_text("{not json")
+        for flip, name in zip(flips, ("cache-aware", "desktop follows",
+                                      "connectors follow pin")):
+            with pytest.raises(Exception) as caught:
+                flip()
+            assert str(caught.value) == (
+                f"Could not save {name}: {caught.value.__cause__}")
+            assert "not valid JSON" in str(caught.value)
+        assert path.read_bytes() == b"{not json"
 
 
 class TestSetPinRefusesWhatItCannotPin:

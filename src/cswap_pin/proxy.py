@@ -29,6 +29,7 @@ import hashlib
 import inspect
 import itertools
 import json
+import logging
 import math
 import os
 import warnings
@@ -3595,8 +3596,8 @@ def slow_report_ms(certdir) -> "float | None":
 # after cswap switches the live one, so the switch does not throw away its
 # prompt cache: the request goes out with that slot's STORED token. Armed by
 # cswap's cache-aware strategy (`dynamic` with `autoswitch.cacheAware`), read
-# from settings on a short cache, like `slow_report_ms`. A cswap without the
-# field never arms it.
+# from settings on a short cache, like `slow_report_ms`. A cswap that turns
+# `dynamic` into another strategy never arms it.
 _AFFINITY_RECHECK_S = 5.0
 _AFFINITY_CACHE: dict = {}
 _AFFINITY_MAX = 2048  # entries per table below
@@ -3773,7 +3774,8 @@ def session_affinity_config(certdir) -> "tuple[float, float, str] | None":
         # the pin's rule, inline; a cswap that ships a copy is asked first
         if getattr(require("autoswitch"), "cache_aware_active",
                    lambda s: s.strategy == "dynamic"
-                   and getattr(s, "cache_aware", False) is True)(loaded) is True:
+                   and switch_on(Path(certdir).parent,
+                                 "autoswitch.cacheAware"))(loaded) is True:
             # shortcut: one TTL for every conversation, a 5 min tier is
             # held longer than its cache; upgrade when agents on that tier
             # cost moves
@@ -6495,32 +6497,73 @@ def resolve_pin_token(
     return new_data.get("accessToken"), outcome.credentials
 
 
-def _pin_cleared_path(backup_root: Path) -> Path | None:
-    """This machine's clear marker, or None on a host that cannot name one.
+_BOOL_WORDS = {"true": True, "1": True, "yes": True, "on": True,
+               "false": False, "0": False, "no": False, "off": False}
 
-    ``pin_cleared_path`` is newer than this package's floor on the host and
-    its EXISTENCE is the capability. The marker is written AND read only
-    when it is there: the host's own reader answers from the same file, so a
-    marker only this package honoured would split the two across a skew.
-    """
-    path_of = getattr(require("settings"), "pin_cleared_path", None)
-    return path_of(backup_root) if path_of else None
+
+def switch_on(backup_root: Path, key: str) -> bool:
+    """One of the on/off settings the pin reads: `pin.desktopFollows`,
+    `pin.connectorsFollowPin` or `autoswitch.cacheAware`. Absent is off. A
+    `pin.*` key takes a real boolean only; `autoswitch.cacheAware` is read as
+    cswap's own loader reads it."""
+    section, name = key.split(".")
+    _settings = require("settings")
+    values = _settings._read_raw(
+        _settings.settings_path(backup_root)).get(section)
+    if not isinstance(values, dict):
+        return False
+    value = values.get(name, False)
+    if isinstance(value, bool):
+        return value
+    log = logging.getLogger("claude-swap")
+    if section == "pin":
+        log.warning("settings.json: %s %r is not true or false; using %r",
+                    key, value, False)
+        return False
+    if not isinstance(value, str):
+        return bool(value)
+    word = _BOOL_WORDS.get(value.strip().lower())
+    if word is None:
+        log.warning("settings.json: %s expects a boolean, got %r; using %r",
+                    key, value, False)
+    return bool(word)
+
+
+def set_switch(backup_root: Path, key: str, on: bool) -> None:
+    """Persist one of `switch_on`'s settings: that key and `schemaVersion`,
+    everything else kept. A corrupt file raises cswap's own error, untouched."""
+    section, name = key.split(".")
+    _settings = require("settings")
+    path = _settings.settings_write_path(backup_root)
+    raw = _settings._read_raw_for_write(path)
+    raw["schemaVersion"] = raw.get(
+        "schemaVersion", _settings.SETTINGS_SCHEMA_VERSION)
+    values = raw.get(section)
+    if not isinstance(values, dict):
+        values = {}
+    values[name] = on
+    raw[section] = values
+    _settings.atomic_write_json(path, raw)
+
+
+def _pin_cleared_path(backup_root: Path) -> Path:
+    """This machine's clear marker, beside settings.json: a settings file
+    shared across machines holds one record for all of them, so a one-machine
+    clear is written here."""
+    return backup_root / "pin-cleared"
 
 
 def _cleared_here(backup_root: Path) -> bool:
     """Whether this machine's clear marker stands. An unreadable one reads as
     absent (`os.path.exists`): still pinned, which `heal` repairs."""
-    marker = _pin_cleared_path(backup_root)
-    return marker is not None and os.path.exists(marker)
+    return os.path.exists(_pin_cleared_path(backup_root))
 
 
 def _drop_clear_marker(backup_root: Path) -> None:
     """Remove this machine's clear marker. Loud on a refused unlink, never
     raises: left standing it keeps a re-pinned machine reading as cleared."""
-    marker = _pin_cleared_path(backup_root)
     try:
-        if marker is not None:
-            marker.unlink(missing_ok=True)
+        _pin_cleared_path(backup_root).unlink(missing_ok=True)
     except OSError as exc:
         _log_lifecycle(
             f"could not remove the clear marker ({exc!r}) -- this machine "
@@ -8817,8 +8860,7 @@ def apply_pin(switcher, email: str | None, org_uuid: str | None,
     notice and repair, not this call.
 
     A CLEAR IS LOCAL WHEN `settings.json` IS A SYMLINK (a file shared across
-    machines) holding a pin and the host can name a marker
-    (`pin_cleared_path`): the shared record is left alone and
+    machines) holding a pin: the shared record is left alone and
     `<data>/pin-cleared` is written instead, which `load_pin` reads as
     "nothing pinned here" and the set arm removes. ``everywhere=True`` drops
     the shared record, as a clear always did: a ROLLBACK of a failed pin
@@ -8917,10 +8959,10 @@ def apply_pin(switcher, email: str | None, org_uuid: str | None,
         # LOCAL ONLY WHEN THE FILE IS SHARED. A symlinked settings.json is
         # one record for every machine that links it and the host writes
         # THROUGH the link, so dropping the pair here, committed, unpins
-        # them all. A host with no marker keeps today's behaviour exactly.
+        # them all.
         # AND ONLY OVER A RECORD: with none, a marker keeps nothing and makes
         # this machine ignore the pin another machine records next.
-        local = (marker is not None and prior is not None and not everywhere
+        local = (prior is not None and not everywhere
                  and require("settings").settings_path(
                      switcher.backup_dir).is_symlink())
         if local:
@@ -9555,7 +9597,8 @@ def shell_prefix_main() -> int:
 # functions below, so a call back would recurse without end. What is asked of
 # the host is only what reads ITS account store or its console: the identity
 # lookups, the pin record as its own settings file has it, the address
-# casefold, the credential scrub, and the printer.
+# casefold, the credential scrub, and the printer; for the menu, also the
+# wiring probe, the identity for display and `clear_pin`.
 
 
 def repin_current(switcher) -> bool:
@@ -9747,6 +9790,86 @@ def _config_already_names(identity: dict | None) -> bool:
     if not want[0]:
         return False
     return (address(current), current.get("organizationUuid") or "") == want
+
+
+def menu_root(switcher) -> tuple[str, str]:
+    """The cloud row of the TUI's root menu: ``(label, submenu title)``."""
+    identity = require("pin").pinned_identity(switcher)
+    return (f"Cloud account (RC/artifacts)… {identity[0] if identity else 'none'}",
+            "cloud account (slot order: numbers stay put)")
+
+
+def menu_rows(switcher, accounts) -> list[tuple[str, str]]:
+    """The submenu: ``(label, action id)``, one row per account in the order
+    given. An empty id is a row that only informs."""
+    host = require("pin")
+    pinned = host.pinned_identity(switcher)
+    rows = []
+    for acc in accounts:
+        name = f"{acc.alias} ({acc.email})" if acc.alias else acc.email
+        # by `kind`, the fact `set_pin` refuses on
+        if getattr(acc, "kind", None) == "api_key":
+            rows.append((f"{acc.number}  {name}  · api key, cannot pin", ""))
+            continue
+        # THE COMPOSITE: two slots may share one address across organizations.
+        badge = "  ○ cloud" if (acc.email, acc.org_uuid or "") == pinned else ""
+        rows.append((f"{acc.number}  {name}{badge}", f"pin:{acc.number}"))
+    if pinned or host._wiring_present(switcher):
+        rows.append(("Clear cloud pin", "pin:clear"))
+    return rows
+
+
+def menu_action(switcher, action_id: str,
+                accounts) -> tuple[str, Callable[[], tuple[bool, str]]] | str:
+    """What a `menu_rows` id does: ``(label, op)``, where ``op()`` answers
+    ``(ok, message)``; or, for an account that has left the list, the notice to
+    show. Nothing slow runs before ``op()``."""
+    target = action_id.split(":", 1)[1]
+    if target == "clear":
+        return "clear cloud pin", lambda: require("pin").clear_pin(switcher)
+    acc = next((a for a in accounts if a.number == target), None)
+    if acc is None:
+        return f"Account {target} is no longer in the list, so nothing was pinned"
+
+    def op():
+        ok, msg = set_pin(switcher, acc.email, acc.org_uuid, num=acc.number)
+        if ok:
+            # An open session keeps its old owner until it reconnects.
+            try:
+                if live_remote_control_sessions():
+                    msg += ("  Reconnect open Remote Control sessions to move "
+                            "them (/rc → Disconnect → /rc).")
+            except Exception:  # noqa: BLE001, a note must not fail the action
+                pass
+        return ok, msg
+
+    return f"pin cloud → {acc.email}", op
+
+
+def view_switches(switcher, strategy: str) -> list:
+    """The auto view's pin switches, in key order: ``(key, footer label, group,
+    summary text, flip)``. ``flip()`` turns over what the file holds when it is
+    called and returns the event log line."""
+    root = switcher.backup_dir
+
+    def row(key, group, setting, name, line="{}"):
+        def flip():
+            try:
+                on = not switch_on(root, setting)
+                set_switch(root, setting, on)
+            except Exception as exc:
+                raise RuntimeError(f"Could not save {name}: {exc}") from exc
+            return line.format(f"{name} {'on' if on else 'off'}")
+
+        return (key, name.capitalize(), group,
+                f"{name} {'on' if switch_on(root, setting) else 'off'}", flip)
+
+    cache_aware = ([row("c", "strategy", "autoswitch.cacheAware", "cache-aware",
+                        "— {} —")] if strategy == "dynamic" else [])
+    return cache_aware + [
+        row("d", "end", "pin.desktopFollows", "desktop follows"),
+        row("o", "end", "pin.connectorsFollowPin", "connectors follow pin"),
+    ]
 
 
 def set_pin(
