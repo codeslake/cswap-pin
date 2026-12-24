@@ -4277,6 +4277,7 @@ class TestLiveRemoteControlSessions:
             # Looking after a fixed sleep read a second pass that was on time as
             # early whenever the runner stood still for a few seconds.
             first_pass = d._last_early_pass
+            assert first_pass > float("-inf"), "the early pass was not stamped"
             d._note_rename("PUT", path, b"HTTP/1.1 200 OK")
             for _ in range(800):
                 if len(d.ticks) == 2:
