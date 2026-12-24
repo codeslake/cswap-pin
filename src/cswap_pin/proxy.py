@@ -9637,13 +9637,15 @@ def shell_prefix_main() -> int:
 # NEVER CALL BACK INTO THE HOST'S `pin.set_pin`, `pin.repin_current`,
 # `pin._warn_if_bridges_disagree`, `pin.wire_launch_env` OR
 # `pin.splice_live_tier`, NOR INTO `pin.run` FOR ANY OTHER VERB. cswap's
-# copies are passthroughs to this package, so a call back would recurse without
-# end. What else is asked of the host is only what reads or writes ITS account
-# store, settings or console: the identity lookups, the tier rules over its
-# credential, the pin record as its own settings file has it, its settings file
-# for the switches, the JSON writer, the address casefold, the credential
-# scrub, the wiring readers, and the printer; for the menu, also the identity
-# for display and `clear_pin`.
+# copies of the others are passthroughs to this package, so a call back
+# recurses without end. Its `wire_launch_env` and `splice_live_tier` still hold
+# their own logic; the same holds for them once they delegate to `launch_env`
+# and `splice_live_tier` here. What else is asked of the host is only what
+# reads or writes ITS account store, settings or console: the identity lookups,
+# the tier rules over its credential, the pin record as its own settings file
+# has it, its settings file for the switches, the JSON writer, the address
+# casefold, the credential scrub, the wiring readers, and the printer; for the
+# menu, also the identity for display and `clear_pin`.
 
 
 def repin_current(switcher) -> bool:
@@ -20047,8 +20049,10 @@ def wire_env(
     return out
 
 
-# A launch waits about this long per config lock, which Claude Code holds
-# routinely; a stale wiring it cannot remove now is left for the next launch.
+# A launch's probe waits about this long per config lock, which Claude Code
+# holds routinely; a stale wiring it cannot remove now is left for the next
+# launch. The probe's budget only: the locks `ensure_proxy` takes keep their
+# own waits.
 _LAUNCH_LOCK_BUDGET_S = 0.5
 
 

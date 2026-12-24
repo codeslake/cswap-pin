@@ -1469,6 +1469,21 @@ class TestALaunchIsRoutedThroughThePin:
         assert pin_proxy.launch_env(object(), {"A": "1"}) == {"A": "1"}
         assert unwired == []
 
+    def test_a_held_lock_costs_a_launch_the_half_second_budget(
+            self, host, configs, unwired, tmp_path, monkeypatch):
+        # The budget unpatched, and the module's default above the bar, so a
+        # probe that waits any longer budget fails here.
+        assert pin_proxy._LAUNCH_LOCK_BUDGET_S == 0.5
+        monkeypatch.setattr(
+            pin_proxy.require("claude_locks"), "DEFAULT_TIMEOUT_S", 4.0)
+        monkeypatch.setattr(pin_proxy, "ensure_proxy", lambda sw: None)
+        sw = _sw(tmp_path)
+        with _held(configs[0]):
+            start = time.monotonic()
+            assert pin_proxy.launch_env(sw, {"A": "1"}) == {"A": "1"}
+            assert 0.5 <= time.monotonic() - start < 2.0
+        assert unwired == []
+
 
 class TestTheLaunchLockProbe:
     """The real probe against a real lock."""

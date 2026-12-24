@@ -41519,7 +41519,7 @@ def test_the_host_has_what_command_calls():
 def test_the_host_has_what_the_tier_splice_calls():
     import inspect
 
-    from claude_swap import pin, switcher
+    from claude_swap import pin, subscription, switcher
 
     inspect.signature(pin.pinned_identity).bind(None)
     inspect.signature(pin._slot_for).bind(None, "email", "org")
@@ -41529,6 +41529,7 @@ def test_the_host_has_what_the_tier_splice_calls():
     host = switcher.ClaudeAccountSwitcher
     inspect.signature(host._read_account_credentials).bind(None, "1", "email")
     inspect.signature(host._subscription_store).bind(None)
+    inspect.signature(subscription.PlanStore.load).bind(None)
 
 
 class TestThePinStateVerb:
