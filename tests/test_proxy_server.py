@@ -22,6 +22,7 @@ import pathlib
 import re
 import socket
 import ssl
+import sys
 import tempfile
 import threading
 import time
@@ -28128,6 +28129,50 @@ class TestTheVerifyingContextTrustsTheHop:
 
         monkeypatch.setattr(ssl, "create_default_context", strict_like_3_13)
         assert not proxy._verifying_context().verify_flags & ssl.VERIFY_X509_STRICT
+
+
+class TestTheClientContextVerifiesRealLeaves:
+    """`client_ssl_context` against real certificates: what a client of the pin
+    trusts, and what only the daemon does."""
+
+    def test_all(self, request, tmp_path_factory):
+        run_cases(self, request, tmp_path_factory)
+
+    def case_a_leaf_the_pins_ca_signed_verifies_once_the_pin_has_one(
+        self, tmp_path, monkeypatch
+    ):
+        from cswap_pin import proxy
+
+        monkeypatch.setattr(proxy, "_CLIENT_CTX_SLOT", None)
+        signer = _mkdir(tmp_path / "signer")
+        ensure_ca(signer, "api.anthropic.com")
+        upstream = _FakeUpstream(signer)
+        try:
+            with pytest.raises(ssl.SSLCertVerificationError):
+                _handshake(proxy.client_ssl_context(), upstream.port)
+            (_pin_dir() / "ca.pem").write_bytes((signer / "ca.pem").read_bytes())
+            _handshake(proxy.client_ssl_context(), upstream.port)
+        finally:
+            upstream.stop()
+
+    def case_only_the_daemon_trusts_the_recorded_hop(self, tmp_path,
+                                                     monkeypatch):
+        from cswap_pin import proxy
+
+        monkeypatch.delenv("NODE_EXTRA_CA_CERTS", raising=False)
+        monkeypatch.setattr(proxy, "_CLIENT_CTX_SLOT", None)
+        signer = TestTheVerifyingContextTrustsTheHop._hop_signed_dir(tmp_path)
+        proxy.write_upstream_hint(
+            _pin_dir(), "http://127.0.0.1:1", str(signer / "ca.pem"))
+        upstream = _FakeUpstream(signer)
+        try:
+            with pytest.raises(ssl.SSLCertVerificationError):
+                _handshake(proxy.client_ssl_context(), upstream.port)
+            monkeypatch.setitem(sys.modules, "__main__", types.SimpleNamespace(
+                __spec__=types.SimpleNamespace(name="cswap_pin.proxy")))
+            _handshake(proxy.client_ssl_context(), upstream.port)
+        finally:
+            upstream.stop()
 
 
 class TestTheRefreshPostFollowsTheRecordedHop:

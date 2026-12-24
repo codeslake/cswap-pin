@@ -8121,6 +8121,47 @@ def ca_path_for_trust() -> "Path | None":
         return None
 
 
+#: `client_ssl_context`'s one context, under what it was built for: the CA's
+#: (path, mtime_ns), or None with no CA.
+_CLIENT_CTX_SLOT: "tuple | None" = None
+
+
+def client_ssl_context() -> "ssl.SSLContext":
+    """The default verifying context with the pin's CA, if any, added to it.
+
+    ADD, never replace: every ambient root stays (`ca_path_for_trust`). In the
+    pin daemon it is `_verifying_context()`, uncached: the egress there is a
+    re-signing hop. A token refresh is no user of this: it goes to another
+    host, which the pin tunnels blind.
+    """
+    global _CLIENT_CTX_SLOT
+    try:
+        # By spec name, not a flag: under `python -m` the daemon is `__main__`
+        # and an import of this module is a second copy.
+        if sys.modules["__main__"].__spec__.name in _DAEMON_MODULE_NAMES:
+            return _verifying_context()
+    except Exception:  # noqa: BLE001: a client context is the fallback
+        pass
+    ca = ca_path_for_trust()
+    key = None
+    if ca:
+        try:
+            key = (str(ca), os.stat(ca).st_mtime_ns)
+        except OSError:
+            key = (str(ca), None)
+    slot = _CLIENT_CTX_SLOT
+    if slot is not None and slot[0] == key:
+        return slot[1]
+    ctx = ssl.create_default_context()
+    if key:
+        try:
+            ctx.load_verify_locations(cafile=key[0])
+        except Exception:  # noqa: BLE001: uncached, so the next call retries
+            return ctx
+    _CLIENT_CTX_SLOT = (key, ctx)
+    return ctx
+
+
 #: THE ONLY TWO VALUES THAT SAY A PERSON CHOSE THE NAME. Everything else in
 #: the field's closed domain (`derived`, `collision`, `auto`, `hook`) counts
 #: as invented, and stating it as a COMPLEMENT is the point: a value added in

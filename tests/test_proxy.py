@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import gc
 import hashlib
 import json
 import logging
 import socket
+import ssl
 import sys
 import threading
 import types
@@ -23,6 +25,7 @@ import os
 import pathlib
 import re
 import time
+import weakref
 from pathlib import Path
 
 import pytest
@@ -10898,6 +10901,199 @@ class TestCaPathForTrust:
         certdir.mkdir()
         (certdir / "ca.pem").write_bytes(b"")
         assert ca_path_for_trust() is None, "an empty CA is not a CA"
+
+
+class TestClientSslContext:
+    """`client_ssl_context` is the default context with the pin's CA ADDED,
+    built once per CA; in the pin daemon it is `_verifying_context`'s."""
+
+    def test_all(self, request, tmp_path_factory):
+        run_cases(self, request, tmp_path_factory)
+
+    @staticmethod
+    def _fresh(monkeypatch, ca):
+        """An empty slot, ``ca`` as the pin's CA, and contexts that only record
+        what was loaded into them. Returns the contexts built (weakly)."""
+        from cswap_pin import proxy
+
+        made = []
+
+        class _Ctx:
+            def __init__(self):
+                self.loaded = []
+
+            def load_verify_locations(self, cafile=None):
+                self.loaded.append(cafile)
+
+        def build(*a, **kw):
+            ctx = _Ctx()
+            made.append(weakref.ref(ctx))
+            return ctx
+
+        monkeypatch.setattr(proxy, "_CLIENT_CTX_SLOT", None)
+        monkeypatch.setattr(proxy, "ca_path_for_trust", lambda: ca)
+        monkeypatch.setattr(ssl, "create_default_context", build)
+        return made
+
+    def case_the_ca_is_added_to_the_default_context(self, tmp_path,
+                                                    monkeypatch):
+        from cswap_pin.proxy import client_ssl_context
+
+        ca = tmp_path / "ca.pem"
+        ca.write_text("first")
+        made = self._fresh(monkeypatch, ca)
+        first = client_ssl_context()
+        assert first is made[0](), "not the default context: roots replaced"
+        assert first.loaded == [str(ca)], first.loaded
+        assert client_ssl_context() is first, "rebuilt for an unchanged CA"
+
+        # A CA REGENERATED AT THE SAME PATH rebuilds.
+        os.utime(ca, (0, 0))
+        second = client_ssl_context()
+        assert second is not first, "kept the context built for the old CA"
+        assert second.loaded == [str(ca)], second.loaded
+
+    def case_no_pin_adds_nothing(self, monkeypatch):
+        from cswap_pin.proxy import client_ssl_context
+
+        made = self._fresh(monkeypatch, None)
+        ctx = client_ssl_context()
+        assert ctx is made[0]() and ctx.loaded == []
+        assert client_ssl_context() is ctx
+
+    def case_a_hundred_regenerations_leave_one_context(self, tmp_path,
+                                                       monkeypatch):
+        """A dict keyed on path and mtime held one parsed copy of the system
+        trust store per re-pin."""
+        from cswap_pin.proxy import client_ssl_context
+
+        ca = tmp_path / "ca.pem"
+        ca.write_text("cert")
+        made = self._fresh(monkeypatch, ca)
+        for i in range(100):
+            os.utime(ca, (i, i))
+            client_ssl_context()
+        gc.collect()
+        assert len(made) == 100, len(made)
+        assert sum(r() is not None for r in made) == 1
+        # CONTROL: the one slot still caches.
+        client_ssl_context()
+        assert len(made) == 100, "an unchanged CA built a new context"
+
+    def case_a_failed_load_is_not_cached(self, tmp_path, monkeypatch):
+        """Neither path nor mtime moves because a load failed, so a cached
+        failure would last as long as the process."""
+        from cswap_pin import proxy
+
+        ca = tmp_path / "ca.pem"
+        ca.write_text("cert")
+        self._fresh(monkeypatch, ca)
+        loaded = []
+
+        class _Flaky:
+            def load_verify_locations(self, cafile=None):
+                loaded.append(cafile)
+                if len(loaded) == 1:
+                    raise OSError("CA momentarily unreadable")
+
+        monkeypatch.setattr(ssl, "create_default_context", _Flaky)
+        assert isinstance(proxy.client_ssl_context(), _Flaky)
+        ctx = proxy.client_ssl_context()
+        assert loaded == [str(ca), str(ca)], loaded
+        assert proxy.client_ssl_context() is ctx
+
+    def case_the_ca_path_is_asked_once_per_build(self, tmp_path, monkeypatch):
+        """A second answer could differ from the one the key was made of."""
+        from cswap_pin import proxy
+
+        ca = tmp_path / "ca.pem"
+        ca.write_text("cert")
+        self._fresh(monkeypatch, ca)
+        asked = []
+        monkeypatch.setattr(proxy, "ca_path_for_trust",
+                            lambda: asked.append(1) or ca)
+        proxy.client_ssl_context()
+        assert asked == [1], asked
+
+    def case_a_ca_that_cannot_be_stat_ed_is_not_the_no_pin_slot(
+        self, tmp_path, monkeypatch
+    ):
+        from cswap_pin import proxy
+
+        self._fresh(monkeypatch, None)
+        no_pin = proxy.client_ssl_context()
+        gone = tmp_path / "gone.pem"
+        monkeypatch.setattr(proxy, "ca_path_for_trust", lambda: gone)
+        ctx = proxy.client_ssl_context()
+        assert ctx is not no_pin and ctx.loaded == [str(gone)], ctx.loaded
+
+    @staticmethod
+    def _as_main(monkeypatch, spec_name, verifying):
+        from cswap_pin import proxy
+
+        spec = None if spec_name is None else types.SimpleNamespace(name=spec_name)
+        monkeypatch.setitem(sys.modules, "__main__",
+                            types.SimpleNamespace(__spec__=spec))
+        monkeypatch.setattr(proxy, "_verifying_context", verifying)
+
+    def case_a_non_daemon_main_keeps_the_cached_pin_context(self, monkeypatch):
+        from cswap_pin.proxy import client_ssl_context
+
+        self._fresh(monkeypatch, None)
+        sentinel = object()
+        self._as_main(monkeypatch, "claude_swap.__main__", lambda: sentinel)
+        first = client_ssl_context()
+        assert first is not sentinel
+        assert client_ssl_context() is first
+
+    def case_the_daemon_gets_the_verifying_context_uncached(self, monkeypatch):
+        from cswap_pin import proxy
+
+        made = self._fresh(monkeypatch, None)
+        for name in proxy._DAEMON_MODULE_NAMES:
+            sentinel = object()
+            self._as_main(monkeypatch, name, lambda: sentinel)
+            assert proxy.client_ssl_context() is sentinel, name
+        assert not made and proxy._CLIENT_CTX_SLOT is None, (
+            "the daemon context went into the slot keyed on the pin CA alone")
+
+    def case_no_spec_or_a_raise_falls_back_to_the_cached_context(
+        self, monkeypatch
+    ):
+        from cswap_pin import proxy
+
+        def boom():
+            raise RuntimeError("no switcher")
+
+        for spec_name in (None, "cswap_pin.proxy"):
+            self._fresh(monkeypatch, None)
+            self._as_main(monkeypatch, spec_name, boom)
+            ctx = proxy.client_ssl_context()
+            assert ctx.loaded == [], spec_name
+            assert proxy.client_ssl_context() is ctx, spec_name
+
+    def case_concurrent_daemon_callers_both_get_the_verifying_context(
+        self, monkeypatch
+    ):
+        from cswap_pin.proxy import client_ssl_context
+
+        self._fresh(monkeypatch, None)
+        sentinel = object()
+        meet = threading.Barrier(2, timeout=5)
+
+        def verifying():
+            meet.wait()
+            return sentinel
+
+        self._as_main(monkeypatch, "cswap_pin.proxy", verifying)
+        got = []
+        threads = [threading.Thread(
+            target=lambda: got.append(client_ssl_context())) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        assert [c is sentinel for c in got] == [True, True], got
 
 
 class TestWireGlobalConfig:
