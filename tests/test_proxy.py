@@ -41489,10 +41489,11 @@ def test_the_host_has_the_pin_state_readers():
     inspect.signature(pin._pinned_email_now).bind(None)
 
 
-# The same for `command`: its tests fake the host, so the names are bound here.
+# What `command` calls on the host, with what `switch_on` and `set_switch` read
+# and write its two switches with. Its tests fake `pin`, `printer` and the
+# switcher, so the signatures are bound here.
 @pytest.mark.needs_host_seam
 def test_the_host_has_what_command_calls():
-    import dataclasses
     import inspect
 
     from claude_swap import pin, printer, settings, switcher
@@ -41500,10 +41501,13 @@ def test_the_host_has_what_command_calls():
     inspect.signature(pin.run).bind(
         None, None, clear=False, everywhere=False, heal_only=False,
         get_certdir=False, ensure=False, state=False)
-    inspect.signature(settings.set_setting).bind(None, "key", "on")
-    inspect.signature(settings.load_pin_settings).bind(None)
-    assert {"desktop_follows", "connectors_follow_pin"} <= {
-        f.name for f in dataclasses.fields(settings.PinSettings)}
+    inspect.signature(pin._safe).bind(Exception())
+    inspect.signature(settings._read_raw).bind("path")
+    inspect.signature(settings.settings_path).bind("root")
+    inspect.signature(settings.settings_write_path).bind("root")
+    inspect.signature(settings._read_raw_for_write).bind("path")
+    inspect.signature(settings.atomic_write_json).bind("path", {})
+    assert hasattr(settings, "SETTINGS_SCHEMA_VERSION")
     inspect.signature(printer.error).bind("message")
     inspect.signature(switcher.ClaudeAccountSwitcher._write_json).bind(
         None, "path", {})
