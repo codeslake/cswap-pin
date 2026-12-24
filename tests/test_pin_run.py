@@ -1471,8 +1471,8 @@ class TestALaunchIsRoutedThroughThePin:
 
     def test_a_held_lock_costs_a_launch_the_half_second_budget(
             self, host, configs, unwired, tmp_path, monkeypatch):
-        # The budget unpatched, and the module's default above the bar, so a
-        # probe that waits any longer budget fails here.
+        # The budget unpatched, and the module's default above the bar: the bar
+        # catches a wait past 2 s, the assert below holds the value.
         assert pin_proxy._LAUNCH_LOCK_BUDGET_S == 0.5
         monkeypatch.setattr(
             pin_proxy.require("claude_locks"), "DEFAULT_TIMEOUT_S", 4.0)
