@@ -59,7 +59,21 @@ def _address(oauth):
     return value.casefold() if isinstance(value, str) else ""
 
 
+_held_ports = []  # `_dead_port`'s sockets, closed by `box`
+
+
 def _dead_port():
+    """A port no other xdist worker can be given: bound, never listening, HELD
+    until the case ends (`_dead_port` in tests/test_proxy_server.py). Darwin
+    times a dial to it out, so a case that probes it keeps the timeout short."""
+    sk = socket.socket()
+    sk.bind(("127.0.0.1", 0))
+    _held_ports.append(sk)
+    return sk.getsockname()[1]
+
+
+def _free_port():
+    """A port given back at once, for a case whose `serve` rebinds it."""
     with socket.socket() as sk:
         sk.bind(("127.0.0.1", 0))
         return sk.getsockname()[1]
@@ -158,11 +172,15 @@ def box(tmp_path, monkeypatch):
     # No case may start a daemon: `heal` stands in unless a case replaces it.
     monkeypatch.setattr(pin_proxy, "heal", lambda root, **kw: False)
 
-    write = functools.partial(ClaudeAccountSwitcher._write_json, None)
+    # A stub `self`: a newer host's writer reads `self.sequence_file`.
+    write = functools.partial(ClaudeAccountSwitcher._write_json,
+                              types.SimpleNamespace(sequence_file=backup / "sequence.json"))
     sw = types.SimpleNamespace(backup_dir=backup, _write_json=write)
     yield types.SimpleNamespace(
         sw=sw, host=host, session=session, default=default, backup=backup,
         settings=backup / "settings.json", tmp=tmp_path)
+    while _held_ports:
+        _held_ports.pop().close()
     assert not calls, f"cswap_pin called back into the host: {calls}"
 
 
@@ -384,7 +402,8 @@ class TestTheWiringCanAlwaysBeRemoved:
         holder = _held(box.session) if how == "held" else contextlib.nullcontext()
         try:
             with holder, caplog.at_level(logging.DEBUG, logger="claude-swap"):
-                changed, msg = pin_proxy.heal_pin(box.sw, lock_timeout=0.05)
+                changed, msg = pin_proxy.heal_pin(
+                    box.sw, connect_timeout=0.2, lock_timeout=0.05)
         finally:
             box.session.parent.chmod(0o700)
 
@@ -805,7 +824,7 @@ class TestAClearOnASharedSettingsFileIsLocal:
 class TestHealPin:
     def test_a_restart_that_serves_restores_the_pin(self, box, serve, monkeypatch):
         _pin(box, pinnedOrganizationUuid="org")
-        port = _wire(box.session)
+        port = _wire(box.session, _free_port())
         box.host.identities[("cloud@example.com", "1")] = {"accountUuid": "u"}
         seen = []
 
@@ -860,7 +879,7 @@ class TestHealPin:
 
     def test_a_restart_that_answered_false_is_not_then_unwired(
             self, box, serve, monkeypatch):
-        port = _wire(box.session)
+        port = _wire(box.session, _free_port())
         monkeypatch.setattr(pin_proxy, "heal",
                             lambda root, **kw: serve(port=port) and False)
 
@@ -884,7 +903,8 @@ class TestHealPin:
         _wire(box.default)
 
         with _held(box.session):
-            changed, msg = pin_proxy.heal_pin(box.sw, lock_timeout=0.1)
+            changed, msg = pin_proxy.heal_pin(
+                box.sw, connect_timeout=0.2, lock_timeout=0.1)
 
         assert not changed and "could not be removed" in msg
         assert _wired(box.session) and not _wired(box.default)
@@ -896,7 +916,7 @@ class TestHealPin:
             {"env": {"CSWAP_PIN_PORT": str(_dead_port())}}))
         led.parent.chmod(0o500)
         try:
-            changed, _msg = pin_proxy.heal_pin(box.sw)
+            changed, _msg = pin_proxy.heal_pin(box.sw, connect_timeout=0.2)
         finally:
             led.parent.chmod(0o700)
 
