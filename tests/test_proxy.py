@@ -41513,6 +41513,25 @@ def test_the_host_has_what_command_calls():
         None, "path", {})
 
 
+# What `launch_env` and `splice_live_tier` ask of the host that their tests
+# fake. A rename passes there, and the splice stops at its "skipped" warning.
+@pytest.mark.needs_host_seam
+def test_the_host_has_what_the_tier_splice_calls():
+    import inspect
+
+    from claude_swap import pin, subscription, switcher
+
+    inspect.signature(pin.pinned_identity).bind(None)
+    inspect.signature(pin._slot_for).bind(None, "email", "org")
+    inspect.signature(pin._tier_of).bind("credentials")
+    inspect.signature(pin._with_tier).bind("credentials", {})
+    assert {"team", "enterprise"} <= set(pin._SEAT_TIERS)
+    host = switcher.ClaudeAccountSwitcher
+    inspect.signature(host._read_account_credentials).bind(None, "1", "email")
+    inspect.signature(host._subscription_store).bind(None)
+    inspect.signature(subscription.PlanStore.load).bind(None)
+
+
 class TestThePinStateVerb:
     """`pin_state`, the verdict behind `cswap pin --state`. A caller's
     `grep -c OK` must not see an unreachable host and a broken pin merge into

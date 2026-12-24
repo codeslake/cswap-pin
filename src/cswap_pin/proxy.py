@@ -9634,15 +9634,17 @@ def shell_prefix_main() -> int:
 # `pin.run`: `command` hands exactly those verbs to it, and its arms for them
 # never come back to `command`.
 #
-# NEVER CALL BACK INTO THE HOST'S `pin.set_pin`, `pin.repin_current` OR
-# `pin._warn_if_bridges_disagree`, NOR INTO `pin.run` FOR ANY OTHER VERB.
-# cswap's copies are passthroughs to the functions below, so a call back would
-# recurse without end. What else is asked of the host is only what reads or
-# writes ITS account store, settings or console: the identity lookups, the pin
-# record as its own settings file has it, its settings file for the switches,
-# the JSON writer, the address casefold, the credential scrub, the wiring
-# readers, and the printer; for the menu, also the identity for display and
-# `clear_pin`.
+# NEVER CALL BACK INTO THE HOST'S `pin.set_pin`, `pin.repin_current`,
+# `pin._warn_if_bridges_disagree`, `pin.wire_launch_env` OR
+# `pin.splice_live_tier`, NOR INTO `pin.run` FOR ANY OTHER VERB. cswap's
+# `set_pin` and `run`'s show and set arms delegate here, so a call back recurses
+# without end, and any other of these may delegate at any release. What else is
+# asked of the host is only what
+# reads or writes ITS account store, settings or console: the identity lookups,
+# the tier rules over its credential, the pin record as its own settings file
+# has it, its settings file for the switches, the JSON writer, the address
+# casefold, the credential scrub, the wiring readers, and the printer; for the
+# menu, also the identity for display and `clear_pin`.
 
 
 def repin_current(switcher) -> bool:
@@ -9834,6 +9836,62 @@ def _config_already_names(identity: dict | None) -> bool:
     if not want[0]:
         return False
     return (address(current), current.get("organizationUuid") or "") == want
+
+
+_TYPE_BY_ORG_TYPE = {"claude_max": "max", "claude_pro": "pro",
+                     "claude_team": "team", "claude_enterprise": "enterprise"}
+
+
+def _pinned_tier(switcher) -> dict:
+    """The pinned account's own tier fields, or {} when unknown. No network:
+    its slot's backup, else the plan cache."""
+    host = require("pin")
+    email, org = host.pinned_identity(switcher) or (None, "")
+    if not email:
+        return {}
+    num = host._slot_for(switcher, email, org)
+    tier = host._tier_of(
+        switcher._read_account_credentials(str(num), email)) if num else {}
+    if tier.get("subscriptionType"):
+        return tier
+    record = switcher._subscription_store().load().get(
+        require("subscription").identity_key(email, org)) or {}
+    plan = record.get("plan") or {}
+    kind = _TYPE_BY_ORG_TYPE.get(plan.get("organizationType"))
+    if not kind:
+        logging.getLogger("claude-swap").warning(
+            "Pin tier unknown (not in its backup or the plan cache); "
+            "a team or enterprise tier goes live unchanged")
+        return {}
+    tier = {"subscriptionType": kind}
+    if isinstance(plan.get("tier"), str):
+        tier["rateLimitTier"] = plan["tier"]
+    return tier
+
+
+def splice_live_tier(switcher, credentials: str) -> str:
+    """``credentials`` for the live store, carrying the pinned account's tier
+    in place of a team or enterprise one.
+
+    The splice moves ``oauthAccount`` only, and a live `team` or `enterprise`
+    tier seats a plugin in every session for its lifetime, so the pin's own
+    tier (never a team or enterprise one) goes live instead. Unchanged on no
+    pin, an unknown pin tier, and any failure: a write is never blocked.
+    """
+    try:
+        host = require("pin")
+        if host._tier_of(credentials).get(
+                "subscriptionType") not in host._SEAT_TIERS:
+            return credentials
+        tier = _pinned_tier(switcher)
+        if not tier.get("subscriptionType") \
+                or tier["subscriptionType"] in host._SEAT_TIERS:
+            return credentials
+        return host._with_tier(credentials, tier)
+    except Exception as e:  # noqa: BLE001 -- an optional feature cannot block
+        logging.getLogger("claude-swap").warning(
+            "Pin tier splice skipped: %r", e)
+        return credentials
 
 
 def menu_root(switcher) -> tuple[str, str]:
@@ -19988,6 +20046,62 @@ def wire_env(
         except OSError:
             pass
     return out
+
+
+# A launch's probe waits about this long per config lock, which Claude Code
+# holds routinely; a stale wiring it cannot remove now is left for the next
+# launch. The probe's budget only: the locks `ensure_proxy` takes keep their
+# own waits.
+_LAUNCH_LOCK_BUDGET_S = 0.5
+
+
+def _config_locks_are_free(budget: float) -> bool:
+    """Can the session and the default config's lock each be taken within
+    ``budget`` seconds? A probe, not a hold."""
+    paths = require("paths")
+    proper_lockfile = require("claude_locks").proper_lockfile
+    seen = set()
+    for get in (paths.get_global_config_path,
+                paths.get_default_global_config_path):
+        try:
+            path = get()
+        except Exception as exc:  # noqa: BLE001 -- unresolvable: no opinion
+            logging.getLogger("claude-swap").debug(
+                "%s could not be resolved: %s", get.__name__, exc)
+            continue
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            with proper_lockfile(
+                    path.parent / (path.name + ".lock"), timeout=budget):
+                pass
+        except Exception:  # noqa: BLE001
+            return False
+    return True
+
+
+def launch_env(switcher, env: dict[str, str]) -> dict[str, str]:
+    """``env`` routed through the pin proxy, for a child Claude Code.
+
+    Unpinned when there is no pin or anything here fails: a launch is never
+    blocked, and the caller's dict is never written.
+    """
+    try:
+        pinned = ensure_proxy(switcher)
+        if pinned:
+            port, ca_path = pinned
+            return wire_env(dict(env), port, ca_path)
+    except Exception:  # noqa: BLE001 -- never block the launch
+        pass
+    # The env block applies at boot, so a wiring whose daemon is gone would
+    # send this child at a dead port.
+    try:
+        if _config_locks_are_free(_LAUNCH_LOCK_BUDGET_S):
+            unwire_if_dead(switcher.backup_dir / "pin-proxy")
+    except Exception:  # noqa: BLE001
+        pass
+    return env
 
 
 UPSTREAM_HOST = "api.anthropic.com"
