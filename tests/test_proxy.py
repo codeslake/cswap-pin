@@ -11815,6 +11815,25 @@ class TestWireGlobalConfig:
         assert wire_global_config(9955, ca) is True
         assert not young.exists()
 
+    def case_a_receipt_written_again_after_the_list_was_never_shown(
+        self, tmp_path, monkeypatch
+    ):
+        from cswap_pin.proxy import wire_global_config
+
+        _cfg, ca, folder, _dead, _kept = self._receipts(tmp_path, monkeypatch)
+        again, same = folder / "again.json", folder / "same.json"
+        self._put(again, 30)
+        self._put(same, 30)
+        # A row whose receipt is already gone costs the others nothing.
+        self._yes(folder, "removed-before.json", again.name, same.name)
+        listed = time.time() - 20 * 86400
+        os.utime(folder / ".prune-list", (listed, listed))
+        self._put(again, 8)  # wired again since, and old once more
+
+        assert wire_global_config(9955, ca) is True
+        assert not same.exists()
+        assert again.exists()
+
     def case_without_a_readable_list_only_emptied_and_gone_ones_go(
         self, tmp_path, monkeypatch
     ):

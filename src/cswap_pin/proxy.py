@@ -680,7 +680,7 @@ def _write_ledger(config_path: Path, ledger: dict) -> bool:
 
 
 #: A receipt that names no settings file is dead at this age; one that still
-#: lists wired keys only if `.prune-list` names it too.
+#: lists wired keys only if `.prune-list` names it too and is not older than it.
 _UNNAMED_RECEIPT_S = 7 * 86400
 #: `.pruned` becomes `.pruned.1` once it is past this.
 _PRUNED_CAP_BYTES = 5 * 1024 * 1024
@@ -784,10 +784,12 @@ def _put_back(aside: Path) -> None:
 
 
 def _remove_receipts(
-    folder: Path, names: "list[str]", cutoff: float, seen: "set[str]"
+    folder: Path, names: "list[str]", cutoff: float, seen: "set[str]",
+    shown: float,
 ) -> None:
     """Remove the dead receipts among ``names``, each recorded first. One that
-    names no settings file and lists wired keys also has to be in ``seen``."""
+    names no settings file and lists wired keys also has to be in ``seen``,
+    and not written after ``shown``."""
     record = folder / ".pruned"
     try:
         if record.stat().st_size > _PRUNED_CAP_BYTES:
@@ -798,7 +800,8 @@ def _remove_receipts(
     with os.fdopen(fd, "a", encoding="utf-8") as fh:
         for name in names:
             found = _dead_receipt(folder / name, cutoff)
-            if not found or (found[1] == "-" and found[3] and name not in seen):
+            if not found or (found[1] == "-" and found[3]
+                             and (name not in seen or found[2] > shown)):
                 continue
             fh.write(json.dumps({"name": name, "content": found[0]}) + "\n")
             fh.flush()
@@ -820,8 +823,8 @@ def _prune_receipts(written: Path) -> None:
     The first pass on a host only lists the dead ones in ``.prune-list``:
     nothing is removed until a person creates ``.prune-yes`` beside them.
     A receipt that names no file and lists wired keys is listed at any age,
-    and goes only once it is old and the list names it: no code can find
-    every custom config folder.
+    and goes only once it is old and the list names it as it is (not written
+    since): no code can find every custom config folder.
     From then on a pass runs at most once an hour, one at a time, and each
     receipt it removes is first appended to ``.pruned``, so it can be put back.
     """
@@ -874,15 +877,16 @@ def _prune_receipts(written: Path) -> None:
                         _put_back(aside)  # left by a pass that died
                     known, complete = _receipts_in_use(written)
                     try:
+                        shown = listed.stat().st_mtime
                         seen = {row.split("\t")[0] for row in
                                 listed.read_text(encoding="utf-8").splitlines()}
                     except (OSError, ValueError):
-                        seen = set()
+                        shown, seen = 0.0, set()
                     # With a settings file possibly unknown, a receipt that
                     # names none cannot be called dead.
                     _remove_receipts(folder, candidates(known),
                                      cutoff if complete else float("-inf"),
-                                     seen)
+                                     seen, shown)
                 finally:
                     os.utime(lock)
         except SpawnLockBusy:
