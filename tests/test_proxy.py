@@ -19819,10 +19819,11 @@ print("OK", port)
 
         A session is handed HTTPS_PROXY at exec and cannot retry a different
         hop, so one ECONNREFUSED during cold start strands that session for its
-        whole life. The holder calls ``listen()`` at construction and never
-        calls ``accept()``, so the kernel queues; the daemon inherits the SAME
-        listening fd and drains what accumulated. The queue belongs to the
-        SOCKET, not to a process, which is why nothing has to hand it over.
+        whole life. The holder calls ``listen()`` at construction and does not
+        call ``accept()`` while a daemon can start, so the kernel queues; the
+        daemon inherits the SAME listening fd and drains what accumulated. The
+        queue belongs to the SOCKET, not to a process, which is why nothing has
+        to hand it over.
 
         Measured: connected at t+0.159s with ``proxy.json`` not yet written,
         and that same socket was answered "HTTP/1.1 200 Connection
@@ -19873,7 +19874,7 @@ print("OK", port)
         sock = socket.socket()
         try:
             holder = PortHolder(tmp_path, "1", "a@b.c", port=port)
-            sock.settimeout(25)
+            sock.settimeout(40)
             sock.connect(("127.0.0.1", port))
             sock.sendall(
                 b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n"
@@ -19883,10 +19884,13 @@ print("OK", port)
                 "a daemon published before the holder spawned one"
             )
             holder.start()
-            reply = sock.recv(120)
-            assert b"200" in reply, (
+            with sock.makefile("rb") as replies:
+                reply = replies.readline()
+            # THE DAEMON'S SPELLING: a degraded holder answers the same queued
+            # socket itself, with "Connection established".
+            assert b"200 Connection Established" in reply, (
                 f"a connection queued before the daemon existed was not "
-                f"served once it arrived: {reply[:60]!r}"
+                f"served by the daemon once it arrived: {reply[:60]!r}"
             )
         finally:
             sock.close()
