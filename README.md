@@ -1467,11 +1467,10 @@ Its traffic comes through this proxy when the Code tab's `HTTPS_PROXY` names it
 ([not every Desktop does](#when-the-code-tab-does-not-reach-this-proxy)), and
 its User-Agent names the entrypoint (`claude-cli/<ver> (external,
 claude-desktop)`). So, opt-in, the proxy can re-bill it: turn on cswap's
-`pin.desktopFollows` setting (a bool, default `false`). Any of the three flips
+`pin.desktopFollows` setting (a bool, default `false`). Either of these flips
 it:
 
 ```bash
-cswap config set pin.desktopFollows true      # or false
 cswap pin --desktop on                        # or off
 # or press `d` in the Auto view
 ```
@@ -1571,8 +1570,8 @@ token to swap goes out as it came, never as a 503 of the pin's own.
 It is **off by default**, and while it is off no request changes:
 `mcp-proxy.anthropic.com` stays the blind tunnel it always was. The switch
 puts the pin in the path of a host it has only ever tunnelled, so an upgrade
-does not turn it on for anyone; it ships dark until it is chosen. The
-environment variable works now:
+does not turn it on for anyone; it ships dark until it is chosen. For an
+environment variable:
 
 ```bash
 CSWAP_PIN_CONNECTORS_FOLLOW_PIN=1    # 1/true/on arms it; empty, 0, false, off force it off
@@ -1580,9 +1579,8 @@ CSWAP_PIN_CONNECTORS_FOLLOW_PIN=1    # 1/true/on arms it; empty, 0, false, off f
 
 The variable wins over cswap's `pin.connectorsFollowPin` setting (a bool,
 re-read every 2 seconds like `pin.desktopFollows`, so it reaches a daemon that
-is already serving). Once cswap knows that key, `cswap config set
-pin.connectorsFollowPin on` is how it is set; the `cswap pin` flag and the
-Auto view key live in cswap, not here.
+is already serving). Set it with `cswap pin --connectors on|off`, or press `o`
+in the Auto view.
 
 When Claude Code's own `disableClaudeAiConnectors` setting is true (or
 `ENABLE_CLAUDEAI_MCP_SERVERS` is off) Claude Code never asks for the list or
