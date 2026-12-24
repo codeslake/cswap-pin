@@ -19831,13 +19831,19 @@ print("OK", port)
         A peer component that binds without listening has no backlog and
         refuses in this window — the property is easy to lose by accident,
         and nothing else in this suite pins it.
-        """
-        import socket
-        import subprocess
-        import sys
-        import time
 
-        from cswap_pin.proxy import ensure_ca
+        BY ORDER, NOT BY SPEED: the holder is this process, so the dial is
+        made between construction and ``start()``, before any daemon exists.
+        Polling a ``--hold-port`` subprocess instead let a stalled runner
+        miss the window (macOS CI, run 51509810276). That entry point is
+        asked for a reply by ``TestHolderCrashIsSurvivable``.
+        """
+        import signal
+        import socket
+
+        from conftest import _reap_pin_processes
+        from cswap_pin import proxy as pin_proxy
+        from cswap_pin.proxy import PortHolder, ensure_ca
 
         ensure_ca(tmp_path, "api.anthropic.com")
 
@@ -19861,51 +19867,35 @@ print("OK", port)
         finally:
             control.close()
 
-        log = open(tmp_path / "h.log", "wb")
-        holder = subprocess.Popen(
-            [sys.executable, "-m", "cswap_pin.proxy", "--hold-port", str(port),
-             "1", "a@b.c", str(tmp_path)],
-            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-        )
-        state = tmp_path / "proxy.json"
+        # `start()` installs the replace handler on THIS process.
+        prev_usr1 = signal.getsignal(pin_proxy._REPLACE_ME_SIGNAL)
+        holder = None
+        sock = socket.socket()
         try:
-            sock, before_daemon = None, None
-            deadline = time.time() + 20
-            while time.time() < deadline:
-                s = socket.socket()
-                s.settimeout(0.3)
-                try:
-                    s.connect(("127.0.0.1", port))
-                    sock, before_daemon = s, not state.exists()
-                    break
-                except OSError:
-                    s.close()
-                    time.sleep(0.005)
-            assert sock is not None, "the port never accepted a connection"
-            try:
-                assert before_daemon, (
-                    "the dial only landed after the daemon had published — "
-                    "this case measures the window BEFORE it, and did not "
-                    "reach it"
-                )
-                sock.settimeout(25)
-                sock.sendall(
-                    b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n"
-                    b"Host: api.anthropic.com:443\r\n\r\n"
-                )
-                reply = sock.recv(120)
-                assert b"200" in reply, (
-                    f"a connection queued before the daemon existed was not "
-                    f"served once it arrived: {reply[:60]!r}"
-                )
-            finally:
-                sock.close()
+            holder = PortHolder(tmp_path, "1", "a@b.c", port=port)
+            sock.settimeout(25)
+            sock.connect(("127.0.0.1", port))
+            sock.sendall(
+                b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n"
+                b"Host: api.anthropic.com:443\r\n\r\n"
+            )
+            assert not (tmp_path / "proxy.json").exists(), (
+                "a daemon published before the holder spawned one"
+            )
+            holder.start()
+            reply = sock.recv(120)
+            assert b"200" in reply, (
+                f"a connection queued before the daemon existed was not "
+                f"served once it arrived: {reply[:60]!r}"
+            )
         finally:
-            from conftest import _reap_pin_processes
-
-            if holder.poll() is None:
-                holder.terminate()
+            sock.close()
+            if holder is not None:
+                holder.stop()
             _reap_pin_processes(tmp_path)
+            # LAST: a daemon still ending may signal this process, and
+            # SIGUSR1's default disposition terminates it.
+            signal.signal(pin_proxy._REPLACE_ME_SIGNAL, prev_usr1)
 
     def case_a_cold_start_puts_a_holder_on_the_port(self, tmp_path):
         """The holder has to be REACHED, not merely implemented.
