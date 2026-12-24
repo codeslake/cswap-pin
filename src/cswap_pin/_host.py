@@ -11,8 +11,8 @@ This module IS that shape. Listed once:
     paths.get_global_config_path      where the env block lives
     paths.get_claude_config_home      the config dir root
     paths.get_backup_root             cswap's data dir, which holds pin-proxy/
-    settings                          read/write the pin record and the two
-                                      follow switches
+    settings                          read/write the pin record and the pin's
+                                      switches
     exceptions.AccountNotFoundError   pin resolution failures
     exceptions.ConfigError            ...
     switcher.ClaudeAccountSwitcher    the account store
@@ -44,7 +44,9 @@ This module IS that shape. Listed once:
                                       backup store, for set/show/re-pin, its
                                       wiring and pin-record readers, for
                                       --state, and `run`, for the verbs that
-                                      must work without this package
+                                      must work without this package; and, for
+                                      the TUI menu, the wiring probe, the
+                                      identity for display and clear_pin
     printer                           accent, dimmed, warning, error: the CLI's
                                       styling
 

@@ -15,6 +15,7 @@ import errno
 import gc
 import hashlib
 import json
+import logging
 import socket
 import ssl
 import sys
@@ -36636,26 +36637,19 @@ class TestAClearOnASharedSettingsFileUnpinsOnlyThisMachine:
     that dropped the pin keys from it was, once committed, a clear on every
     host: the next `--ensure` elsewhere found no record and wired nothing.
 
-    The host exports `pin_cleared_path(backup_root)`; its EXISTENCE is the
-    capability, and a marker file there is this machine's clear. TWO hosts
-    below share ONE settings file through real symlinks.
+    `<data>/pin-cleared` is this machine's clear, and the marker is the pin's
+    own: no case here gives the host a `pin_cleared_path`. TWO hosts below
+    share ONE settings file through real symlinks.
     """
 
     _PAIR = ("pin@example.com", "org-1")
 
-    def _hosts(self, tmp_path, monkeypatch, *, capability=True, link=True):
+    def _hosts(self, tmp_path, monkeypatch, *, link=True):
         """(shared file, host A's data dir, host B's data dir)."""
         import cswap_pin.proxy as p
 
-        if capability:
-            monkeypatch.setattr(p.require("settings"), "pin_cleared_path",
-                                lambda root: root / "pin-cleared",
-                                raising=False)
-        else:
-            # A release that HAS the capability is installed in CI one day:
-            # the control must hold the host without it, not the host it ran on.
-            monkeypatch.delattr(p.require("settings"), "pin_cleared_path",
-                                raising=False)
+        monkeypatch.delattr(p.require("settings"), "pin_cleared_path",
+                            raising=False)
         shared = tmp_path / "shared-settings.json"
         shared.write_text(json.dumps({"remoteControl": {
             "pinnedEmail": self._PAIR[0], "pinnedOrganizationUuid":
@@ -36916,9 +36910,8 @@ class TestAClearOnASharedSettingsFileUnpinsOnlyThisMachine:
         shared, a, b = self._hosts(tmp_path, monkeypatch)
         self._wired(monkeypatch)
         (a / "not-a-dir").write_text("")
-        monkeypatch.setattr(p.require("settings"), "pin_cleared_path",
-                            lambda root: root / "not-a-dir" / "pin-cleared",
-                            raising=False)
+        monkeypatch.setattr(p, "_pin_cleared_path",
+                            lambda root: root / "not-a-dir" / "pin-cleared")
         memo = a / "pin-proxy" / p._PIN_IDENTITY_NAME
         memo.write_text(json.dumps({"emailAddress": self._PAIR[0]}))
         lines = []
@@ -36971,32 +36964,16 @@ class TestAClearOnASharedSettingsFileUnpinsOnlyThisMachine:
         assert shared.read_bytes() == before
         assert p.load_pin(a) == self._PAIR
 
-    def test_CONTROL_a_host_without_the_capability_clears_through_the_link(
+    def test_the_marker_needs_nothing_from_the_host(
             self, tmp_path, monkeypatch):
-        """An older claude-swap: byte-for-byte what a clear always did."""
         import cswap_pin.proxy as p
 
-        shared, a, b, cfg, before = self._cleared_on_a(
-            tmp_path, monkeypatch, capability=False)
-
-        assert "pinnedEmail" not in json.loads(shared.read_text())[
-            "remoteControl"], "the gate is not gating: nothing was dropped"
-        assert json.loads(shared.read_text())["remoteControl"] == {
-            "debugSlowMs": 1500}
-        assert (a / "settings.json").is_symlink()
-        assert not (a / "pin-cleared").exists()
-        assert p.load_pin(b) is None
-
-    def test_CONTROL_an_older_host_ignores_a_stray_marker(
-            self, tmp_path, monkeypatch):
-        """The reader is gated like the writer, or this package's `load_pin`
-        and the host's own reader disagree across a version skew."""
-        import cswap_pin.proxy as p
-
-        shared, a, b = self._hosts(tmp_path, monkeypatch, capability=False)
+        shared, a, b = self._hosts(tmp_path, monkeypatch)
+        assert not hasattr(p.require("settings"), "pin_cleared_path")
         (a / "pin-cleared").touch()
 
-        assert p.load_pin(a) == self._PAIR
+        assert p.load_pin(a) is None, "a standing marker was not honoured"
+        assert p.load_pin(b) == self._PAIR
 
     def test_CONTROL_a_regular_settings_file_clears_as_before_with_no_marker(
             self, tmp_path, monkeypatch):
@@ -37011,6 +36988,146 @@ class TestAClearOnASharedSettingsFileUnpinsOnlyThisMachine:
         assert not (a / "pin-cleared").exists(), (
             "a machine-local settings file needs no marker")
         assert p.load_pin(a) is None
+
+
+class TestThePinsOwnSwitches:
+    """`switch_on` and `set_switch`: the three on/off settings the pin reads and
+    writes itself, through the host's generic file access only."""
+
+    KEYS = ("pin.desktopFollows", "pin.connectorsFollowPin",
+            "autoswitch.cacheAware")
+
+    @staticmethod
+    def _put(root, raw, name="settings.json"):
+        (root / name).write_text(
+            raw if isinstance(raw, str) else json.dumps(raw))
+
+    @staticmethod
+    def _read(root, key, caplog):
+        """(the answer, the warnings it left)."""
+        from cswap_pin import proxy as p
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            value = p.switch_on(root, key)
+        return value, [r.getMessage() for r in caplog.records
+                       if r.name == "claude-swap"]
+
+    @pytest.mark.parametrize("key", KEYS)
+    @pytest.mark.parametrize("raw", [
+        None, "", {}, {"pin": [], "autoswitch": "x"}, {"pin": {},
+                                                       "autoswitch": {}}])
+    def test_absent_is_off_without_a_word(self, tmp_path, caplog, key, raw):
+        if raw is not None:
+            self._put(tmp_path, raw)
+        assert self._read(tmp_path, key, caplog) == (False, [])
+
+    @pytest.mark.parametrize("key", KEYS)
+    @pytest.mark.parametrize("raw", ["{not json", "[]"])
+    def test_an_unreadable_file_is_off(self, tmp_path, caplog, key, raw):
+        self._put(tmp_path, raw)
+        value, warnings_ = self._read(tmp_path, key, caplog)
+        assert value is False
+        assert len(warnings_) == 1 and "using defaults" in warnings_[0]
+
+    @pytest.mark.parametrize("name", ["desktopFollows", "connectorsFollowPin"])
+    @pytest.mark.parametrize("value", [None, 0, 1, "true", "no", []])
+    def test_a_pin_key_takes_a_real_boolean_only(
+            self, tmp_path, caplog, name, value):
+        self._put(tmp_path, {"pin": {name: value}})
+        assert self._read(tmp_path, f"pin.{name}", caplog) == (False, [
+            f"settings.json: pin.{name} {value!r} is not true or false; "
+            "using False"])
+
+    @pytest.mark.parametrize("value, on", [
+        (True, True), (False, False), ("true", True), (" ON ", True),
+        ("1", True), ("yes", True), ("off", False), ("no", False),
+        ("0", False), (None, False), (0, False), (1, True), ([], False),
+        (["x"], True)])
+    def test_cache_aware_reads_as_cswaps_loader_does(
+            self, tmp_path, caplog, value, on):
+        self._put(tmp_path, {"autoswitch": {"cacheAware": value}})
+        assert self._read(tmp_path, "autoswitch.cacheAware", caplog) == (on, [])
+
+    def test_an_unknown_word_for_cache_aware_is_off_and_said(
+            self, tmp_path, caplog):
+        self._put(tmp_path, {"autoswitch": {"cacheAware": "maybe"}})
+        assert self._read(tmp_path, "autoswitch.cacheAware", caplog) == (
+            False, ["settings.json: autoswitch.cacheAware expects a boolean, "
+                    "got 'maybe'; using False"])
+
+    def test_one_mistyped_key_leaves_the_other_as_read(self, tmp_path, caplog):
+        self._put(tmp_path, {"pin": {"desktopFollows": "x",
+                                     "connectorsFollowPin": True}})
+        assert self._read(tmp_path, "pin.connectorsFollowPin", caplog) == (
+            True, [])
+
+    def test_the_local_file_is_read_over_the_shared_one(self, tmp_path, caplog):
+        self._put(tmp_path, {"pin": {"desktopFollows": False,
+                                     "connectorsFollowPin": True}})
+        self._put(tmp_path, {"pin": {"desktopFollows": True}},
+                  "settings.local.json")
+        assert self._read(tmp_path, "pin.desktopFollows", caplog) == (True, [])
+        assert self._read(tmp_path, "pin.connectorsFollowPin", caplog) == (
+            True, [])
+
+    @pytest.mark.parametrize("key", KEYS)
+    def test_a_write_touches_that_key_and_keeps_the_rest(self, tmp_path, key):
+        from cswap_pin import proxy as p
+
+        section, name = key.split(".")
+        other = {"remoteControl": {"debugSlowMs": 5}, "mine": [1]}
+        self._put(tmp_path, {**other, section: {"kept": 2}})
+        for on in (True, False):
+            p.set_switch(tmp_path, key, on)
+            assert json.loads((tmp_path / "settings.json").read_text()) == {
+                **other, section: {"kept": 2, name: on}, "schemaVersion": 1}
+            assert p.switch_on(tmp_path, key) is on
+
+    def test_a_write_keeps_the_schema_version_and_replaces_a_non_section(
+            self, tmp_path):
+        from cswap_pin import proxy as p
+
+        self._put(tmp_path, {"schemaVersion": 7, "pin": True})
+        p.set_switch(tmp_path, "pin.desktopFollows", True)
+        assert json.loads((tmp_path / "settings.json").read_text()) == {
+            "schemaVersion": 7, "pin": {"desktopFollows": True}}
+
+    def test_a_write_lands_in_the_local_file_once_there_is_one(self, tmp_path):
+        from cswap_pin import proxy as p
+
+        self._put(tmp_path, {"mine": 1})
+        self._put(tmp_path, {}, "settings.local.json")
+        p.set_switch(tmp_path, "pin.desktopFollows", True)
+        assert json.loads((tmp_path / "settings.json").read_text()) == {
+            "mine": 1}
+        assert json.loads((tmp_path / "settings.local.json").read_text()) == {
+            "schemaVersion": 1, "pin": {"desktopFollows": True}}
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="needs a symlink")
+    def test_a_symlinked_file_is_written_through_and_stays_a_link(
+            self, tmp_path):
+        from cswap_pin import proxy as p
+
+        target = tmp_path / "shared.json"
+        target.write_text("{}")
+        root = tmp_path / "data"
+        root.mkdir()
+        (root / "settings.json").symlink_to(target)
+        p.set_switch(root, "autoswitch.cacheAware", True)
+        assert (root / "settings.json").is_symlink()
+        assert json.loads(target.read_text())["autoswitch"] == {
+            "cacheAware": True}
+
+    @pytest.mark.parametrize("raw", ["{not json", "[]"])
+    def test_a_corrupt_file_raises_the_hosts_error_and_is_left_alone(
+            self, tmp_path, raw):
+        from cswap_pin import proxy as p
+
+        self._put(tmp_path, raw)
+        with pytest.raises(p.require("exceptions").ConfigError):
+            p.set_switch(tmp_path, "pin.desktopFollows", True)
+        assert (tmp_path / "settings.json").read_text() == raw
 
 
 class TestACallerOutsideTheLineageTakesTheSocketOver:
@@ -41372,10 +41489,11 @@ def test_the_host_has_the_pin_state_readers():
     inspect.signature(pin._pinned_email_now).bind(None)
 
 
-# The same for `command`: its tests fake the host, so the names are bound here.
+# What `command` calls on the host, with what `switch_on` and `set_switch` read
+# and write its two switches with. Its tests fake `pin`, `printer` and the
+# switcher, so the signatures are bound here.
 @pytest.mark.needs_host_seam
 def test_the_host_has_what_command_calls():
-    import dataclasses
     import inspect
 
     from claude_swap import pin, printer, settings, switcher
@@ -41383,10 +41501,13 @@ def test_the_host_has_what_command_calls():
     inspect.signature(pin.run).bind(
         None, None, clear=False, everywhere=False, heal_only=False,
         get_certdir=False, ensure=False, state=False)
-    inspect.signature(settings.set_setting).bind(None, "key", "on")
-    inspect.signature(settings.load_pin_settings).bind(None)
-    assert {"desktop_follows", "connectors_follow_pin"} <= {
-        f.name for f in dataclasses.fields(settings.PinSettings)}
+    inspect.signature(pin._safe).bind(Exception())
+    inspect.signature(settings._read_raw).bind("path")
+    inspect.signature(settings.settings_path).bind("root")
+    inspect.signature(settings.settings_write_path).bind("root")
+    inspect.signature(settings._read_raw_for_write).bind("path")
+    inspect.signature(settings.atomic_write_json).bind("path", {})
+    assert hasattr(settings, "SETTINGS_SCHEMA_VERSION")
     inspect.signature(printer.error).bind("message")
     inspect.signature(switcher.ClaudeAccountSwitcher._write_json).bind(
         None, "path", {})

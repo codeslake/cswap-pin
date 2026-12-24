@@ -64,9 +64,10 @@ machine again. With no pin recorded there is nothing to keep, so `--clear`
 writes no `pin-cleared` and a pin recorded later from another machine reaches
 this one. `cswap pin --clear --everywhere` drops the shared record, for
 every machine that links it. A `cswap pin <account>` that fails puts the shared
-record, and this machine's `pin-cleared`, back as they were. This needs a claude-swap that has the matching
-support; with an older one `--clear` drops the record from the shared file as
-before.
+record, and this machine's `pin-cleared`, back as they were. A claude-swap too
+old to know `pin-cleared` drops the shared record in its own `--clear`, as
+before. The `pin-cleared` written there stays behind, and hides a pin recorded
+later from another machine until `cswap pin <account>` runs on this one.
 
 What it does not undo:
 
@@ -733,7 +734,7 @@ start](#before-you-start-and-if-it-breaks)); `cswap pin --get_certdir` prints
 | `~/.claude.json` `oauthAccount` | the pinned account's identity, re-asserted by every `--ensure` | the account you are logged in as |
 | `<data>/pin-wiring/<key>.json` | the receipt: `_cswapPinWiredKeys` (what was set), `_cswapPinWiredKeysSaved` (what that replaced), `writtenBy`, and `config` and `port` (a wired receipt names its config file and port) | emptied |
 | `<data>/settings.json`, `remoteControl` | `pinnedEmail`, `pinnedOrganizationUuid` (a `debugSlowMs` you add there is yours and is left alone) | the two pin keys dropped; when the file is a symlink (shared across machines) they are left alone unless you add `--everywhere` |
-| `<data>/pin-cleared` | written only by a `--clear` on a symlinked `settings.json` that records a pin: this machine reads the shared record as "nothing pinned" while it exists. Needs the matching claude-swap | removed by `cswap pin <account>` and by `--clear --everywhere` |
+| `<data>/pin-cleared` | written only by a `--clear` on a symlinked `settings.json` that records a pin: this machine reads the shared record as "nothing pinned" while it exists | removed by `cswap pin <account>` and by `--clear --everywhere` |
 | `<data>/pin-proxy/` | the CA and its keys, `ca-bundle.pem`, `upstream.json`, `shell-prefix.proxy` (the proxy the opt-in shell prefix hands the programs Claude Code starts), `proxy.json` (port and pid), `port.hint`, `settings.json` (from `--set_port`), `daemon.log`, locks and a FIFO, and `shell-prefix` only if you ran the command that writes it | left in place |
 | `~/.claude/ca-trust.d/cswap-pin.pem` (under `$CLAUDE_CONFIG_DIR` when that is set) | a copy of the pin's CA, for a launcher that builds one trust bundle from that directory. That is a launcher convention, not Claude Code's: with no such launcher nothing reads it | left in place |
 | `~/.claude/jobs/<id>/state.json`, and a transcript's `bridge-session` record | the account in the bridge pointer of a session that is not running, restamped (see [Keeping a session's bridge when the account rotates](#keeping-a-sessions-bridge-when-the-account-rotates)) | not touched |
@@ -1127,7 +1128,7 @@ its slot reaches that bar. A switch for an `expiring-window`, one away from an
 It is armed by cswap, not by a file here: `autoswitch.strategy` is `dynamic`
 and `autoswitch.cacheAware` is true (the `c` key of the auto-switch screen in
 `cswap tui`), re-read within seconds, so turning it off takes effect without a
-restart. A cswap without the `cacheAware` setting never arms it. The old
+restart. A cswap without the `dynamic` strategy never arms it. The old
 switches, `remoteControl.sessionAffinity` in `settings.json` and the
 `session-affinity` file in `<data>/pin-proxy/`, no longer arm anything. The
 state is in memory and bounded. A daemon handover carries the bindings
