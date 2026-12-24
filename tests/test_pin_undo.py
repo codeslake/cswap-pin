@@ -633,6 +633,209 @@ class TestClearPin:
         assert not _wired(box.session)
 
 
+class _Killed(BaseException):
+    """A process that dies: no `except Exception` on the way out sees it."""
+
+
+class TestAClearStoppedBetweenItsTwoWritesIsFinishedByTheNext:
+    """An unwire writes `.claude.json` and its receipt. Whatever stops it in
+    between, the next clear leaves what one unbroken clear leaves."""
+
+    def _files(self, box):
+        return [p.read_text() for p in (
+            box.session, pin_proxy._ledger_path(box.session), box.settings)]
+
+    @pytest.fixture
+    def unbroken(self, box):
+        """The three files after one clear; the start state is put back."""
+        port = _dead_port()
+
+        def start():
+            _pin(box)
+            _wire(box.session, port, saved={"HTTPS_PROXY": MINE},
+                  receipt="sidecar")
+
+        start()
+        assert pin_proxy.clear_pin(box.sw)[0]
+        done = self._files(box)
+        start()
+        return done
+
+    def test_killed_between_the_two_writes(self, box, unbroken, monkeypatch):
+        pair = {str(box.session), str(pin_proxy._ledger_path(box.session))}
+        replace = os.replace
+
+        def killed_after(src, dst):
+            replace(src, dst)
+            if str(dst) in pair:
+                raise _Killed
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", killed_after)
+            with pytest.raises(_Killed):
+                pin_proxy.clear_pin(box.sw)
+
+        assert pin_proxy.clear_pin(box.sw)[0]
+        assert self._files(box) == unbroken
+
+    def _clear_refusing(self, box, monkeypatch, target):
+        replace = os.replace
+
+        def refusing(src, dst):
+            if str(dst) == str(target):
+                raise OSError("read-only")
+            replace(src, dst)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", refusing)
+            return pin_proxy.clear_pin(box.sw)
+
+    def test_a_config_that_cannot_be_written(self, box, unbroken, monkeypatch):
+        start = self._files(box)
+
+        ok, msg = self._clear_refusing(box, monkeypatch, box.session)
+
+        assert not ok, msg
+        assert self._files(box) == start
+        assert pin_proxy.clear_pin(box.sw)[0]
+        assert self._files(box) == unbroken
+
+    def test_a_receipt_that_cannot_be_emptied(self, box, unbroken, monkeypatch):
+        said = []
+        monkeypatch.setattr(pin_proxy, "_log_lifecycle", said.append)
+        (box.backup / "pin-proxy").mkdir()  # where daemon.log goes
+
+        _ok, msg = self._clear_refusing(
+            box, monkeypatch, pin_proxy._ledger_path(box.session))
+
+        assert _read(box.session)["env"] == {
+            "HTTPS_PROXY": MINE, "UNRELATED": "keep me"}
+        assert [line for line in said if "could not empty" in line]
+        said += [msg, (box.backup / "pin-proxy" / "daemon.log").read_text()]
+        for claim in ("left as they were", "untouched", "config still carries"):
+            assert not [line for line in said if claim in line]
+        assert pin_proxy.clear_pin(box.sw)[0]
+        assert self._files(box) == unbroken
+
+
+class TestAnUnwireStoppedBeforeItEmptiedTheReceiptIsNotAWiring:
+    """It leaves the user's displaced proxy under keys the receipt still names.
+    With the record gone and the identity memo present, that is not a pin."""
+
+    MEMO = {"accountUuid": "u2", "organizationUuid": "org",
+            "emailAddress": "two@example.com"}
+
+    @pytest.fixture
+    def certdir(self, box):
+        certdir = box.backup / "pin-proxy"
+        certdir.mkdir()
+        pin_proxy.remember_pin_identity(certdir, self.MEMO)
+        return certdir
+
+    def _stopped(self, box, monkeypatch):
+        _wire(box.session, saved={"HTTPS_PROXY": MINE}, receipt="sidecar")
+        replace = os.replace
+
+        def killed_after(src, dst):
+            replace(src, dst)
+            if str(dst) == str(box.session):
+                raise _Killed
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", killed_after)
+            with pytest.raises(_Killed):
+                pin_proxy.wire_global_config(None, None)
+        assert _read(box.session)["env"] == {
+            "HTTPS_PROXY": MINE, "UNRELATED": "keep me"}
+        assert pin_proxy._read_ledger(box.session, {})[MARK] == KEYS
+
+    def _target(self, box):
+        return pin_proxy.make_pin_token_provider(
+            box.sw, "1", "one@example.com").current_target()
+
+    def test_heal_does_not_restore_the_record(self, box, certdir, monkeypatch):
+        self._stopped(box, monkeypatch)
+
+        assert pin_proxy._restore_record_from_wiring(box.backup, certdir) is None
+        assert _record(box.backup) is None
+
+    def test_the_daemon_pins_nobody(self, box, certdir, monkeypatch):
+        self._stopped(box, monkeypatch)
+
+        assert self._target(box) is None
+
+    def test_heal_names_the_receipt_as_a_leftover(self, box, certdir,
+                                                  monkeypatch):
+        self._stopped(box, monkeypatch)
+
+        assert pin_proxy._nothing_to_heal(box.sw)[1].startswith(
+            "A leftover cloud pin receipt names ")
+
+    def test_a_wiring_over_a_users_proxy_still_is_one(self, box, certdir):
+        _wire(box.session, saved={"HTTPS_PROXY": MINE}, receipt="sidecar")
+
+        assert self._target(box) is not None
+        assert pin_proxy._restore_record_from_wiring(box.backup, certdir) == (
+            "two@example.com", "org")
+
+    def test_a_wiring_that_displaced_its_own_values_still_is_one(
+            self, box, certdir):
+        """A lost receipt, then a re-wire of the same port over a block that
+        also holds an older pin's CA variable: every displaced value equals the
+        one written."""
+        port, ca = _dead_port(), certdir / "ca.pem"
+        box.session.write_text("{}")
+        assert pin_proxy.wire_global_config(port, ca)
+        pin_proxy._ledger_path(box.session).unlink()
+        raw = _read(box.session)
+        raw["env"]["SSL_CERT_FILE"] = str(certdir / "bundle.pem")
+        box.session.write_text(json.dumps(raw))
+        assert pin_proxy.wire_global_config(port, ca)
+        env = _read(box.session)["env"]
+        receipt = pin_proxy._read_ledger(box.session, {})
+        assert all(receipt[f"{MARK}Saved"][k] == env[k] for k in receipt[MARK])
+
+        assert self._target(box) is not None
+        assert pin_proxy._restore_record_from_wiring(box.backup, certdir) == (
+            "two@example.com", "org")
+
+
+class TestAnUnwireWithNothingToChangeInTheConfig:
+    """Only the receipt is left to do, so the config is not rewritten."""
+
+    def _start(self, box):
+        box.session.write_text(json.dumps({"env": {"HTTPS_PROXY": MINE}}))
+        led = _sidecar(box.session,
+                       {MARK: KEYS, f"{MARK}Saved": {"HTTPS_PROXY": MINE}})
+        return led, self._seen(box)
+
+    def _seen(self, box):
+        st = box.session.stat()
+        return st.st_ino, st.st_mtime_ns, box.session.read_text()
+
+    def test_the_receipt_is_emptied(self, box):
+        led, before = self._start(box)
+
+        assert pin_proxy.wire_global_config(None, None) is True
+        assert self._seen(box) == before
+        assert _read(led)[MARK] == []
+
+    def test_a_receipt_that_cannot_be_emptied(self, box, monkeypatch):
+        led, before = self._start(box)
+        replace = os.replace
+
+        def refusing(src, dst):
+            if str(dst) == str(led):
+                raise OSError("read-only")
+            replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", refusing)
+
+        assert pin_proxy.wire_global_config(None, None) is False
+        assert self._seen(box) == before
+        assert _read(led)[MARK] == KEYS
+
+
 class TestClearPinAndTheLiveAccount:
     PIN = {"emailAddress": "cloud@example.com", "accountUuid": "uuid-cloud"}
     LIVE = {"emailAddress": "live@example.com", "accountUuid": "uuid-1"}
