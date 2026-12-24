@@ -686,7 +686,9 @@ class TestClearPinAndTheLiveAccount:
 
         assert pin_proxy.clear_pin(box.sw) == (True, "Unpinned the cloud account")
 
-    @pytest.mark.parametrize("config", ["absent", "not-json", "absent-then-named"])
+    @pytest.mark.parametrize("config", [
+        "absent", "not-json", "absent-then-named",
+        pytest.param("no-permission", marks=needs_modes)])
     def test_an_unreadable_config_counts_as_naming_and_an_absent_one_does_not(
             self, box, monkeypatch, config):
         _pin(box)
@@ -696,6 +698,9 @@ class TestClearPinAndTheLiveAccount:
             box.session.write_text("{torn")
         elif config == "absent-then-named":
             box.default.write_text(json.dumps({"oauthAccount": self.PIN}))
+        elif config == "no-permission":
+            box.session.write_text("{}")
+            box.session.chmod(0o000)
 
         ok, msg = pin_proxy.clear_pin(box.sw)
 
