@@ -1716,10 +1716,9 @@ S="$(mktemp -d)" && HOME="$S" XDG_DATA_HOME="$S/.local/share" \
          python -m pytest tests -q
 ```
 
-Measured, both: 114 passed / 6 skipped for the first, 115 / 6 for the second.
-The extra one is `TestAutoViewPinBadge` — it reads a seam that only exists in a
-host new enough to have it, so it is `@pytest.mark.needs_host_seam` and CI
-excludes it by marker rather than skipping it silently.
+The seam tests ask the host for what a released claude-swap does not have, so
+they are marked `needs_host_seam` and CI excludes them by marker rather than
+skipping them silently.
 
 **`--with claude-swap` (or `--with-editable`) is not optional.** Five test
 files import the HOST, and `claude-swap` is deliberately absent from
