@@ -517,6 +517,10 @@ _WIRE_MARK = "_cswapPinWiredKeys"
 # roots, so it can never narrow trust, and the pin does need it.
 _REPLACE_CLASS_CA_VARS = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
 
+# The proxy variables a wiring writes. One the user has since pointed elsewhere
+# is theirs again, and so is NODE_EXTRA_CA_CERTS (`_pin_share`).
+_PROXY_KEYS = ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
+
 # -- where the receipt lives -------------------------------------------------
 #
 # The `env` block stays in `.claude.json` — Claude Code reads it there at boot,
@@ -649,10 +653,9 @@ def _write_ledger(config_path: Path, ledger: dict) -> bool:
     NEVER RAISES, but the answer is load-bearing. The config write POPS the
     old config-key copies, so a wiring whose receipt did not land has it in
     NEITHER location and needs a hand edit; a receipt with no wiring is
-    finished by the next clear (until then, a value set by hand under one of
-    its keys is replaced by the saved one). So a wire writes this FIRST and
-    abandons the config write when it fails, and an unwire writes it AFTER
-    the config.
+    finished by the next clear, which leaves a proxy set by hand since
+    (`_pin_share`). So a wire writes this FIRST and abandons the config write
+    when it fails, and an unwire writes it AFTER the config.
     """
     tmp = None
     try:
@@ -675,22 +678,55 @@ def _write_ledger(config_path: Path, ledger: dict) -> bool:
         return False
 
 
-def _wiring_is_live(receipt: dict, env: object) -> bool:
-    """Whether ``env`` still holds something the pin wrote, not only a key the
-    receipt names: an unwire stopped before it emptied the receipt leaves the
-    user's displaced values under those keys.
+def _leads_to(value: object, ports: list) -> bool:
+    """Whether a proxy value leads to one of ``ports`` on this machine; to any
+    loopback port when ``ports`` is empty, so a broken port value cannot keep a
+    wiring from being removed."""
+    want = "|".join(ports) or r"\d+"
+    return bool(re.search(rf"127\.0\.0\.1:(?:{want})(?!\d)", f"{value}"))
 
-    `env_keys_survive`'s test, by `wired_env_keys`' rule that a displaced block
-    naming a pin port is a pin wiring, not the user's. So no wiring of ours
-    fails it: each writes CSWAP_PIN_PORT, hence displaced values equal to all
-    it wrote name one.
+
+def _pins_ca(value: object) -> bool:
+    """Whether a ``NODE_EXTRA_CA_CERTS`` value is one a wiring writes: each
+    names ``ca.pem`` or ``ca-bundle.pem`` in its ``pin-proxy`` cert dir."""
+    return Path(f"{value}").parent.name == "pin-proxy"
+
+
+def _pin_share(mark, saved: dict, env: dict, port: object) -> "tuple[list, dict]":
+    """``(keys to remove, values to put back)``: the one judge of a receipt
+    (``mark`` its keys, ``saved`` what it displaced, ``port`` its own) against
+    the config's ``env``, for every undo and reader.
+
+    A receipt can outlive its wiring, so without ``CSWAP_PIN_PORT`` nothing is
+    the pin's. A proxy key is the pin's only while it leads to the pin's port,
+    ``NODE_EXTRA_CA_CERTS`` only while it names a pin's CA (`_pins_ca`): one
+    pointed elsewhere since is neither removed nor overwritten.
     """
-    mark = receipt.get(_WIRE_MARK)
-    if not mark or not isinstance(env, dict):
-        return False
-    saved = _saved_from(receipt)
-    return any(k in env and ("CSWAP_PIN_PORT" in saved or env[k] != saved.get(k))
-               for k in mark)
+    if not mark or "CSWAP_PIN_PORT" not in env:
+        return [], {}
+    ports = [p for p in (str(env["CSWAP_PIN_PORT"]), str(port)) if p.isdecimal()]
+    theirs = {k for k in _PROXY_KEYS if not _leads_to(env.get(k, ""), ports)}
+    if not _pins_ca(env.get("NODE_EXTRA_CA_CERTS", "")):
+        theirs.add("NODE_EXTRA_CA_CERTS")
+    if "CSWAP_PIN_PORT" in saved:
+        # An older pin wiring was displaced: of it, only the replace-class CA
+        # variables, a CA and a proxy that were not its own are the user's.
+        old = str(saved["CSWAP_PIN_PORT"])
+        old = [old] if old.isdecimal() else []
+        saved = {k: v for k, v in saved.items()
+                 if k in _REPLACE_CLASS_CA_VARS
+                 or (k == "NODE_EXTRA_CA_CERTS" and not _pins_ca(v))
+                 or (k in _PROXY_KEYS and not _leads_to(v, old))}
+    return ([k for k in mark if k not in theirs],
+            {k: v for k, v in saved.items() if k not in theirs})
+
+
+def _wiring_is_live(receipt: dict, env: object) -> bool:
+    """Whether ``env`` still holds a wiring the receipt names. A receipt alone
+    is no proof: an unwire stopped before it emptied it leaves one over a
+    config that names no ``CSWAP_PIN_PORT``."""
+    return bool(receipt.get(_WIRE_MARK)
+                and isinstance(env, dict) and "CSWAP_PIN_PORT" in env)
 
 
 #: A receipt that names no settings file is dead at this age; one that still
@@ -968,17 +1004,17 @@ def _merged_ca(ca_path: Path, existing: str | None) -> Path:
     except OSError:
         return ca_path
     other_path = Path(other)
-    # Rebuild only when an input is newer than the output — the inputs are
-    # immutable per launch, so the steady state is two stats instead of
-    # rewriting the bundle on every launch (the same trade a sibling proxy's
-    # ensure makes).
+    # Write only when an input is newer than the output or missing from it, so
+    # the steady state writes nothing (the same trade a sibling proxy's ensure
+    # makes).
     #
     # AND ON CONTENT, for the same reason the un-merge branch above needed it.
     # mtime answers "did an input change since we built this", which is not
     # "does this still carry our CA". A regenerated CA leaves a bundle that is
     # NEWER than both inputs — the salvage arm writes the same filename in the
     # same launch — so the freshness test passes while the file carries the
-    # retired CA.
+    # retired CA: rebuild. `other` can be an older file the bundle lacks: ADD
+    # it, as other configs and `_trust_file` share the bundle and keep theirs.
     try:
         if (
             not bundle.exists()
@@ -986,12 +1022,17 @@ def _merged_ca(ca_path: Path, existing: str | None) -> Path:
             or ca_path.stat().st_mtime_ns > bundle.stat().st_mtime_ns
             or other_path.stat().st_mtime_ns > bundle.stat().st_mtime_ns
         ):
-            _write_bundle_atomically(
-                bundle,
-                _drop_unreadable_blocks(
-                    _join_pem(ca_path.read_bytes(), other_path.read_bytes())
-                ),
-            )
+            base = ca_path
+        elif _certs(_read_or_empty(other_path)) - _certs(_read_or_empty(bundle)):
+            base = bundle
+        else:
+            return bundle
+        _write_bundle_atomically(
+            bundle,
+            _drop_unreadable_blocks(
+                _join_pem(base.read_bytes(), other_path.read_bytes())
+            ),
+        )
     except OSError:
         return ca_path
     return bundle
@@ -1007,6 +1048,15 @@ def _read_or_empty(path: Path) -> bytes:
         return path.read_bytes()
     except OSError:
         return b""
+
+
+def _certs(body: bytes) -> set[bytes]:
+    """The DER of every certificate a loader reads in ``body``, past any
+    damage. A block none reads is left out, so it is never "missing" from a
+    bundle."""
+    return {cert.public_bytes(serialization.Encoding.DER)
+            for cert in map(_load_cert, _parseable_blocks(body))
+            if cert is not None}
 
 
 def _carries(body: bytes, ca_path: Path) -> bool:
@@ -2870,12 +2920,14 @@ def wire_global_config(port: int | None, ca_path: Path | None,
 
     Only the keys THIS function writes are ever modified, tracked by name in
     ``_WIRE_MARK``. A value already under one of those names (a proxy the user
-    or their launcher set, or an unmarked ``CSWAP_PIN_PORT`` block) is
-    REPLACED, not left as found: it is displaced into ``_WIRE_MARK``Saved, and
-    clearing the pin restores it rather than deleting it — the ordering
-    matters, because the env block is applied on
+    or their launcher set) is REPLACED, not left as found: it is displaced into
+    ``_WIRE_MARK``Saved, and clearing the pin restores it rather than deleting
+    it — the ordering matters, because the env block is applied on
     top of the process environment and would otherwise silently displace a
-    wrapper's own proxy.
+    wrapper's own proxy. A proxy or ``NODE_EXTRA_CA_CERTS`` the user sets AFTER
+    the wiring is theirs: an unwire leaves it, and a re-wire records it as the
+    one displaced. Of an unmarked ``CSWAP_PIN_PORT`` block, an older pin's
+    wiring, a clear puts back only what was not that pin's own (`_pin_share`).
 
     Passing ``port=None`` unwires. Returns True when the config changed, or
     when an unwire emptied a leftover receipt.
@@ -2951,33 +3003,32 @@ def _wire_global_config_locked(
         ours += [k for k in config_mark if k not in ours]
 
     # Drop what we wrote last time, restoring anything we displaced.
-    saved = prev.get(f"{_WIRE_MARK}Saved")
-    saved = dict(saved) if isinstance(saved, dict) else {}
-    for key in ours:
+    remove, put_back = _pin_share(
+        ours, _saved_from(prev), env, prev.get("port"))
+    for key in remove:
         env.pop(key, None)
     # HEAL A MACHINE THAT ALREADY CARRIES A BANNED KEY, whoever wrote it.
-    # `ours` only covers what THIS install recorded, so a config written by an
+    # `remove` only covers what THIS install recorded, so a config written by an
     # older cswap-pin — or by a peer with the same behaviour — keeps its
     # SSL_CERT_FILE forever and no amount of re-wiring removes it. Every one of
     # these REPLACES a trust store rather than adding to it, so leaving one
     # behind leaves a machine one MDM change away from trusting nothing.
     #
     # THE RECEIPT'S OWN COPIES COME BACK (T1612). A wiring removes the user's
-    # values too, so it records them in `saved` (below), and the restore
+    # values too, so it records them in the receipt (below), and the restore
     # just after this puts them back: an unwire hands them over, a re-wire
     # removes and records them again. What an unwire drops is only a value
     # the receipt never recorded, and only inside a wiring of ours: a config
     # we never wired is not ours to heal.
     strays = {k: env.pop(k) for k in _REPLACE_CLASS_CA_VARS if k in env}
-    for key, value in saved.items():
-        env[key] = value
+    env.update(put_back)
 
     ledger = {_WIRE_MARK: [], f"{_WIRE_MARK}Saved": {},
               "writtenBy": _own_version()}
     if port is None or ca_path is None:
         # `ledger` above already records "not wired". Not one naming a file
         # in our own cert dir, by the same rule as the wiring below.
-        if not ours:
+        if not remove:
             own = Path(require("paths").get_backup_root()) / "pin-proxy"
             env.update({k: v for k, v in strays.items()
                         if Path(v).parent != own})
@@ -3101,8 +3152,7 @@ def _wire_global_config_locked(
         os.replace(tmp, path)
     except OSError:
         # A receipt that now overstates (a wire's) or was never emptied (an
-        # unwire's) is finished by the next clear; until then a value set by
-        # hand under one of its keys is replaced by the saved one.
+        # unwire's) is finished by the next clear.
         return False
     # AN UNWIRE WRITES THE RECEIPT LAST, over a config already clean. One that
     # overstates is finished by the next clear; a wired config with an empty
@@ -9931,7 +9981,7 @@ def _rollback_tail(rolled: bool, before, email: str) -> str:
 
 
 def _restore_pin(switcher, before: tuple[str, str] | None,
-                 was_cleared: bool = False) -> bool:
+                 was_cleared: bool = False, named: object = None) -> bool:
     """Put the record back the way ``before`` had it. True when it IS back.
 
     ``before`` is the MARKER-BLIND record and ``was_cleared`` whether this
@@ -9939,6 +9989,9 @@ def _restore_pin(switcher, before: tuple[str, str] | None,
     the shared record, so it restores that record exactly and then this
     machine's marker, and never goes through a local clear (which would leave
     the failed account in the file every other machine reads).
+
+    ``named`` is the config's ``oauthAccount`` from before the failed pin: what
+    goes back where there is no pin and no live login to name.
 
     The verdict is MEASURED, never inferred from the restore call: when
     ``apply_pin`` itself is what raised, the record may never have been
@@ -9965,6 +10018,8 @@ def _restore_pin(switcher, before: tuple[str, str] | None,
             _back = host._live_login_for_config(switcher)
         except Exception:  # noqa: BLE001 -- a name must not cost the rollback
             _back = None
+        if not _back and isinstance(named, dict) and named:
+            _back = named
     try:
         try:
             apply_pin(switcher, *(before or (None, None)), everywhere=True)
@@ -10006,14 +10061,25 @@ def _restore_pin(switcher, before: tuple[str, str] | None,
         # -- the success case. Reading the bool alone graded a clean
         # rollback as a failure and sent the user to check a state the code
         # could already disprove, which is the defect one frame up.
+        # NOTHING TO NAME is a clean rollback only over an untouched field:
+        # the failed pin may have spliced its own account into it.
         unspliced = (
-            unspliced or _back is None or bool(result)
-            or _config_already_names(_back)
+            unspliced or bool(result) or _config_already_names(_back)
+            or (_back is None and _config_account() == named)
         )
     except Exception:  # noqa: BLE001 -- the re-read below is the verdict
         pass
     return (unspliced and _load_pin_record(switcher.backup_dir) == before
             and _cleared_here(switcher.backup_dir) == recleared)
+
+
+def _config_account() -> object:
+    """The global config's ``oauthAccount``, None when there is none to read."""
+    try:
+        cfg = require("paths").get_global_config_path()
+    except Exception:  # noqa: BLE001
+        return None
+    return (_read_json(cfg) or {}).get("oauthAccount")
 
 
 def _config_already_names(identity: dict | None) -> bool:
@@ -10033,12 +10099,7 @@ def _config_already_names(identity: dict | None) -> bool:
     """
     if not identity:
         return False
-    try:
-        raw = json.loads(
-            require("paths").get_global_config_path().read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001 -- an unreadable config decides nothing
-        return False
-    current = raw.get("oauthAccount") if isinstance(raw, dict) else None
+    current = _config_account()
     if not isinstance(current, dict):
         return False
     # THE STRONG KEY FIRST, as the host's `_config_names_the_pin` decides the
@@ -10180,14 +10241,14 @@ def _saved_from(raw: object) -> dict:
     return dict(saved) if isinstance(saved, dict) else {}
 
 
-def _saved_of(raw: object, config_path: Path) -> dict:
-    """What the wiring displaced, from the receipt `_wire_mark_of` answers
-    from: else one wiring's values go back over another's keys."""
+def _receipt_of(raw: object, config_path: Path) -> dict:
+    """The receipt `_wire_mark_of` answers from, for its displaced values and
+    port: else one wiring's values go back over another's keys."""
     side = _read_receipt(config_path)
     if _WIRE_MARK in side and not (
             _nonempty_mark(side) is None and _nonempty_mark(raw) is not None):
-        return _saved_from(side)
-    return _saved_from(raw)
+        return side
+    return raw if isinstance(raw, dict) else {}
 
 
 def _wire_mark_of(raw: object, config_path: Path) -> list | None:
@@ -10235,12 +10296,12 @@ def wired_env_keys(_switcher=None) -> dict:
             continue
         mark = _wire_mark_of(raw, path)
         if mark:
-            saved = _saved_of(raw, path)
-            # A displaced block naming a pin port is a pin wiring, not the
-            # user's: none of it counts as put back.
-            if "CSWAP_PIN_PORT" in saved:
-                saved = {}
-            keys[path] = {key: saved.get(key) for key in mark}
+            env = raw.get("env") if isinstance(raw, dict) else None
+            receipt = _receipt_of(raw, path)
+            remove, put_back = _pin_share(
+                mark, _saved_from(receipt),
+                env if isinstance(env, dict) else {}, receipt.get("port"))
+            keys[path] = {key: put_back.get(key) for key in remove}
     return keys
 
 
@@ -10331,10 +10392,12 @@ def _clear_wiring_locked(switcher, path: Path, unsplice=None) -> bool:
 
     env = raw.get("env")
     env = dict(env) if isinstance(env, dict) else {}
-    saved = _saved_of(raw, path)
-    for key in ours:
+    receipt = _receipt_of(raw, path)
+    remove, put_back = _pin_share(
+        ours, _saved_from(receipt), env, receipt.get("port"))
+    for key in remove:
         env.pop(key, None)
-    env.update(saved)
+    env.update(put_back)
     # Both receipt locations go, or the one left claims a wiring that is gone.
     raw.pop(_WIRE_MARK, None)
     raw.pop(f"{_WIRE_MARK}Saved", None)
@@ -10560,8 +10623,8 @@ def _nothing_to_heal(switcher) -> tuple[bool, str]:
     if not unreadable:
         return False, "Nothing to heal"
     receipts = wired_env_keys(switcher)
-    # A receipt naming keys the env no longer has, or holds at the displaced
-    # value, is a leftover, not a broken port value. An unreadable env block is
+    # A receipt over a config with no wiring, or with nothing of the pin's left
+    # in it, is a leftover, not a broken port value. An unreadable env block is
     # not a clean one, and `env_keys_survive` counts it.
     stale = [p for p in unreadable
              if not env_keys_survive({p: receipts.get(p, {})})]
@@ -10753,6 +10816,7 @@ def set_pin(
     # under this machine's clear marker, which is not what the file holds.
     before = _load_pin_record(switcher.backup_dir)
     was_cleared = _cleared_here(switcher.backup_dir)
+    named = _config_account()
     try:
         # Hand over the identity, do not apply it here. Once a pin is set the
         # live config must name it (`oauthAccount` is what Claude Code reads
@@ -10765,7 +10829,7 @@ def set_pin(
             switcher, email, org_uuid,
             identity=host.identity_for_config(switcher, email=email, num=num))
     except Exception as exc:  # noqa: BLE001 -- a traceback tells a user nothing
-        rolled = _restore_pin(switcher, before, was_cleared)
+        rolled = _restore_pin(switcher, before, was_cleared, named)
         return False, (
             f"Could not pin the cloud account: {host._safe(exc)}. "
             + _rollback_tail(rolled, before, email)
@@ -10777,7 +10841,7 @@ def set_pin(
         # pinned yet" and exited 1 while `cswap pin` then printed the address
         # and exited 0, with the ○ cloud badge lit. Roll back to whatever was
         # pinned before, exactly as a raise does.
-        rolled = _restore_pin(switcher, before, was_cleared)
+        rolled = _restore_pin(switcher, before, was_cleared, named)
         return False, (
             f"Could not pin the cloud account to {email}: no proxy is running, "
             "so nothing is pinned yet. " + _rollback_tail(rolled, before, email)
@@ -14506,8 +14570,9 @@ def ensure_wired_to(port: int, certdir: Path) -> bool:
     the live pin four times in one day. A wiring naming a port that REFUSES
     (or nothing) is still corrected, exactly as before, and that includes a
     ``CSWAP_PIN_PORT`` block the pin never marked: its values are displaced
-    into the receipt's ``Saved`` and an unwire hands them back. A timeout or
-    EMFILE is no answer yet, not a refusal, so it is left alone (T2554).
+    into the receipt's ``Saved``, and an unwire hands back those that were not
+    a pin's own (`_pin_share`). A timeout or EMFILE is no answer yet, not a
+    refusal, so it is left alone (T2554).
 
     ONLY WHILE A PIN RECORD EXISTS. `cswap pin --clear` drops the record and
     the wiring and leaves this daemon serving the sessions it holds; a
@@ -24523,6 +24588,11 @@ class PinProxy:
             return False
         if note_verdict:
             note_verdict(provider_token, "ok")
+        # READ AGAIN: the request took long enough for a clear or a re-pin to
+        # land, and this write must not undo it.
+        ident = remembered_pin_identity(certdir)
+        if not ident or ident.get("accountUuid") != fresh.get("accountUuid"):
+            return False
         remember_pin_identity(certdir, {**ident, **fresh})
         _log_lifecycle("refreshed the pin's profile from the server, so the "
                        "live config stays inside Claude Code's fetch window")

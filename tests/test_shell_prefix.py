@@ -980,7 +980,8 @@ def test_the_wiring_writes_the_same_six_keys_and_never_the_prefix(tmp_path, monk
     users = "/home/me/their-own-prefix"
     cfg.write_text(json.dumps({"env": {"CLAUDE_CODE_SHELL_PREFIX": users}}))
     monkeypatch.setattr("claude_swap.paths.get_global_config_path", lambda: cfg)
-    ca = tmp_path / "ca.pem"
+    ca = tmp_path / "pin-proxy" / "ca.pem"
+    ca.parent.mkdir()
     ca.write_bytes(pin_proxy._make_ca()[0].public_bytes(serialization.Encoding.PEM))
 
     pin_proxy.write_shell_prefix(state)  # the opt-in file existing changes nothing below
