@@ -1271,7 +1271,9 @@ class TestAProxyTheUserSetAfterTheWiringStays:
         wire(a)
         wire(b)
 
-        assert bundle.stat().st_ino == before.st_ino
+        # The second of two rewrites can get back the inode the first one freed.
+        after = bundle.stat()
+        assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
 
     @pytest.mark.parametrize("tail", [
         b"", b"-----BEGIN CERTIFICATE-----\nQUFB\n", None,
