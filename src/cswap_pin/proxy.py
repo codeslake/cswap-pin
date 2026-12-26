@@ -1004,9 +1004,8 @@ def _merged_ca(ca_path: Path, existing: str | None) -> Path:
     except OSError:
         return ca_path
     other_path = Path(other)
-    # Rebuild only when an input is newer than the output — the inputs are
-    # immutable per launch, so the steady state is two stats instead of
-    # rewriting the bundle on every launch (the same trade a sibling proxy's
+    # Rebuild only when an input is newer than the output or missing from it,
+    # so the steady state writes nothing (the same trade a sibling proxy's
     # ensure makes).
     #
     # AND ON CONTENT, for the same reason the un-merge branch above needed it.
@@ -1014,13 +1013,16 @@ def _merged_ca(ca_path: Path, existing: str | None) -> Path:
     # "does this still carry our CA". A regenerated CA leaves a bundle that is
     # NEWER than both inputs — the salvage arm writes the same filename in the
     # same launch — so the freshness test passes while the file carries the
-    # retired CA.
+    # retired CA. The same holds for `other`: the config can be repointed to a
+    # CA file older than the bundle.
     try:
         if (
             not bundle.exists()
             or not _carries(_read_or_empty(bundle), ca_path)
             or ca_path.stat().st_mtime_ns > bundle.stat().st_mtime_ns
             or other_path.stat().st_mtime_ns > bundle.stat().st_mtime_ns
+            or not _certs(_read_or_empty(other_path))
+            <= _certs(_read_or_empty(bundle))
         ):
             _write_bundle_atomically(
                 bundle,
@@ -1043,6 +1045,15 @@ def _read_or_empty(path: Path) -> bytes:
         return path.read_bytes()
     except OSError:
         return b""
+
+
+def _certs(body: bytes) -> set[bytes]:
+    """The DER of every certificate a loader reads in ``body``, past any
+    damage. A block none reads is left out, so it is never "missing" from a
+    bundle."""
+    return {cert.public_bytes(serialization.Encoding.DER)
+            for cert in map(_load_cert, _parseable_blocks(body))
+            if cert is not None}
 
 
 def _carries(body: bytes, ca_path: Path) -> bool:

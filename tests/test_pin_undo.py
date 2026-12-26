@@ -1221,6 +1221,55 @@ class TestAProxyTheUserSetAfterTheWiringStays:
 
         assert _read(box.session)["env"] == self._kept(box)
 
+    @pytest.mark.parametrize("also_a", [False, True], ids=["one-cert", "two-certs"])
+    def test_a_re_wire_adds_a_ca_older_than_the_bundle(self, box, also_a):
+        """A CA installed long ago: its age says nothing changed, only the
+        bundle's content says it is missing."""
+        certdir = box.backup / "pin-proxy"
+        ca = pin_proxy.ensure_ca(certdir, "api.anthropic.com").ca_path
+        # "corp": conftest's `_shared_ca` hands other dirs one and the same CA.
+        a, b = (pin_proxy.ensure_ca(box.tmp / n, "api.anthropic.com").ca_path
+                for n in ("corp-a", "corp-b"))
+        theirs = box.tmp / "theirs.pem"
+        theirs.write_bytes((a.read_bytes() if also_a else b"") + b.read_bytes())
+        os.utime(theirs, (0, 0))
+        box.session.write_text(json.dumps({"env": {
+            "HTTPS_PROXY": MINE, "NODE_EXTRA_CA_CERTS": str(a)}}))
+        assert pin_proxy.wire_global_config(_dead_port(), ca)
+        bundle = certdir / "ca-bundle.pem"
+        assert pin_proxy._carries(bundle.read_bytes(), a)
+        assert not pin_proxy._carries(bundle.read_bytes(), b)
+        raw = _read(box.session)
+        raw["env"].update(HTTPS_PROXY=THEIRS, NODE_EXTRA_CA_CERTS=str(theirs))
+        box.session.write_text(json.dumps(raw))
+
+        assert pin_proxy.wire_global_config(_dead_port(), ca)
+
+        assert pin_proxy._carries(bundle.read_bytes(), ca)
+        assert pin_proxy._carries(bundle.read_bytes(), b)
+
+    @pytest.mark.parametrize("tail", [
+        b"", b"-----BEGIN CERTIFICATE-----\nQUFB\n", None,
+    ], ids=["whole", "a-torn-block", "no-certificate"])
+    def test_a_re_wire_with_nothing_changed_keeps_the_bundle(self, box, tail):
+        certdir = box.backup / "pin-proxy"
+        ca = pin_proxy.ensure_ca(certdir, "api.anthropic.com").ca_path
+        theirs = box.tmp / "theirs.pem"
+        theirs.write_bytes(b"not a certificate\n" if tail is None else
+                           pin_proxy.ensure_ca(box.tmp / "corp", "api.anthropic.com")
+                           .ca_path.read_bytes() + tail)
+        box.session.write_text(json.dumps(
+            {"env": {"NODE_EXTRA_CA_CERTS": str(theirs)}}))
+        assert pin_proxy.wire_global_config(_dead_port(), ca)
+        bundle = certdir / "ca-bundle.pem"
+        before = bundle.stat()
+
+        assert pin_proxy.wire_global_config(_dead_port(), ca)
+
+        assert _read(box.session)["env"]["NODE_EXTRA_CA_CERTS"] == str(bundle)
+        # A rewrite renames a new file over it.
+        assert bundle.stat().st_ino == before.st_ino
+
     @pytest.mark.parametrize("undo", ["clear_pin", "wire_global_config"])
     def test_a_stale_receipt_leaves_it(self, box, undo):
         """No CSWAP_PIN_PORT, so no wiring: only the receipt is left to drop."""
