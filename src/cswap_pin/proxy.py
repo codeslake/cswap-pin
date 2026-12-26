@@ -518,7 +518,7 @@ _WIRE_MARK = "_cswapPinWiredKeys"
 _REPLACE_CLASS_CA_VARS = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
 
 # The proxy variables a wiring writes. One the user has since pointed elsewhere
-# is theirs again (`_pin_share`).
+# is theirs again, and so is NODE_EXTRA_CA_CERTS (`_pin_share`).
 _PROXY_KEYS = ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
 
 # -- where the receipt lives -------------------------------------------------
@@ -686,26 +686,36 @@ def _leads_to(value: object, ports: list) -> bool:
     return bool(re.search(rf"127\.0\.0\.1:(?:{want})(?!\d)", f"{value}"))
 
 
+def _pins_ca(value: object) -> bool:
+    """Whether a ``NODE_EXTRA_CA_CERTS`` value is one a wiring writes: each
+    names ``ca.pem`` or ``ca-bundle.pem`` in its ``pin-proxy`` cert dir."""
+    return Path(f"{value}").parent.name == "pin-proxy"
+
+
 def _pin_share(mark, saved: dict, env: dict, port: object) -> "tuple[list, dict]":
     """``(keys to remove, values to put back)``: the one judge of a receipt
     (``mark`` its keys, ``saved`` what it displaced, ``port`` its own) against
     the config's ``env``, for every undo and reader.
 
     A receipt can outlive its wiring, so without ``CSWAP_PIN_PORT`` nothing is
-    the pin's. A proxy key is the pin's only while it leads to the pin's port:
-    one pointed elsewhere since is neither removed nor overwritten.
+    the pin's. A proxy key is the pin's only while it leads to the pin's port,
+    ``NODE_EXTRA_CA_CERTS`` only while it names a pin's CA (`_pins_ca`): one
+    pointed elsewhere since is neither removed nor overwritten.
     """
     if not mark or "CSWAP_PIN_PORT" not in env:
         return [], {}
     ports = [p for p in (str(env["CSWAP_PIN_PORT"]), str(port)) if p.isdecimal()]
     theirs = {k for k in _PROXY_KEYS if not _leads_to(env.get(k, ""), ports)}
+    if not _pins_ca(env.get("NODE_EXTRA_CA_CERTS", "")):
+        theirs.add("NODE_EXTRA_CA_CERTS")
     if "CSWAP_PIN_PORT" in saved:
-        # An older pin wiring was displaced: of it, only the CA variables and a
-        # proxy that did not lead to it are the user's.
+        # An older pin wiring was displaced: of it, only the replace-class CA
+        # variables, a CA and a proxy that were not its own are the user's.
         old = str(saved["CSWAP_PIN_PORT"])
         old = [old] if old.isdecimal() else []
         saved = {k: v for k, v in saved.items()
                  if k in _REPLACE_CLASS_CA_VARS
+                 or (k == "NODE_EXTRA_CA_CERTS" and not _pins_ca(v))
                  or (k in _PROXY_KEYS and not _leads_to(v, old))}
     return ([k for k in mark if k not in theirs],
             {k: v for k, v in saved.items() if k not in theirs})
@@ -2896,14 +2906,14 @@ def wire_global_config(port: int | None, ca_path: Path | None,
 
     Only the keys THIS function writes are ever modified, tracked by name in
     ``_WIRE_MARK``. A value already under one of those names (a proxy the user
-    or their launcher set, or an unmarked ``CSWAP_PIN_PORT`` block) is
-    REPLACED, not left as found: it is displaced into ``_WIRE_MARK``Saved, and
-    clearing the pin restores it rather than deleting it — the ordering
-    matters, because the env block is applied on
+    or their launcher set) is REPLACED, not left as found: it is displaced into
+    ``_WIRE_MARK``Saved, and clearing the pin restores it rather than deleting
+    it — the ordering matters, because the env block is applied on
     top of the process environment and would otherwise silently displace a
-    wrapper's own proxy. A proxy the user sets AFTER the wiring is theirs: an
-    unwire leaves it, and a re-wire records it as the one displaced
-    (`_pin_share`).
+    wrapper's own proxy. A proxy or ``NODE_EXTRA_CA_CERTS`` the user sets AFTER
+    the wiring is theirs: an unwire leaves it, and a re-wire records it as the
+    one displaced. Of an unmarked ``CSWAP_PIN_PORT`` block, an older pin's
+    wiring, a clear puts back only what was not that pin's own (`_pin_share`).
 
     Passing ``port=None`` unwires. Returns True when the config changed, or
     when an unwire emptied a leftover receipt.
@@ -14546,8 +14556,9 @@ def ensure_wired_to(port: int, certdir: Path) -> bool:
     the live pin four times in one day. A wiring naming a port that REFUSES
     (or nothing) is still corrected, exactly as before, and that includes a
     ``CSWAP_PIN_PORT`` block the pin never marked: its values are displaced
-    into the receipt's ``Saved`` and an unwire hands them back. A timeout or
-    EMFILE is no answer yet, not a refusal, so it is left alone (T2554).
+    into the receipt's ``Saved``, and an unwire hands back those that were not
+    a pin's own (`_pin_share`). A timeout or EMFILE is no answer yet, not a
+    refusal, so it is left alone (T2554).
 
     ONLY WHILE A PIN RECORD EXISTS. `cswap pin --clear` drops the record and
     the wiring and leaves this daemon serving the sessions it holds; a

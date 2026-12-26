@@ -1163,19 +1163,25 @@ class TestHealPin:
 THEIRS = "http://proxy.corp.example:3128"
 
 
-def _wire_then_change(box, port=None):
-    """Wired over `MINE`, then the user points HTTPS_PROXY somewhere else."""
-    port = _wire(box.session, port, saved={"HTTPS_PROXY": MINE}, receipt="sidecar")
-    raw = _read(box.session)
-    raw["env"]["HTTPS_PROXY"] = THEIRS
-    box.session.write_text(json.dumps(raw))
-    return port
+def _wire_then_change(box):
+    """Wired over `MINE` and its CA, then the user points both somewhere else."""
+    port = _dead_port()
+    box.session.write_text(json.dumps({"env": {
+        "HTTPS_PROXY": THEIRS, "NODE_EXTRA_CA_CERTS": str(box.tmp / "theirs.pem"),
+        "CSWAP_PIN_PORT": str(port), "UNRELATED": "keep me"}}))
+    _sidecar(box.session, {
+        MARK: ["HTTPS_PROXY", "NODE_EXTRA_CA_CERTS", "CSWAP_PIN_PORT"],
+        f"{MARK}Saved": {"HTTPS_PROXY": MINE,
+                         "NODE_EXTRA_CA_CERTS": "/etc/before.pem"}})
 
 
 class TestAProxyTheUserSetAfterTheWiringStays:
     """The pin takes back only what it wrote."""
 
-    KEPT = {"HTTPS_PROXY": THEIRS, "UNRELATED": "keep me"}
+    @staticmethod
+    def _kept(box):
+        return {"HTTPS_PROXY": THEIRS, "UNRELATED": "keep me",
+                "NODE_EXTRA_CA_CERTS": str(box.tmp / "theirs.pem")}
 
     @pytest.mark.parametrize("apply", ["real", "raising"])
     def test_through_a_clear(self, box, monkeypatch, apply):
@@ -1187,26 +1193,33 @@ class TestAProxyTheUserSetAfterTheWiringStays:
         assert pin_proxy.clear_pin(box.sw) == (True, "Unpinned the cloud account")
 
         assert _record(box.backup) is None
-        assert _read(box.session)["env"] == self.KEPT
+        assert _read(box.session)["env"] == self._kept(box)
 
     def test_through_a_heal_of_a_dead_port(self, box):
         _wire_then_change(box)
 
         assert pin_proxy.heal_pin(box.sw, connect_timeout=0.2)[0]
 
-        assert _read(box.session)["env"] == self.KEPT
+        assert _read(box.session)["env"] == self._kept(box)
 
     def test_through_a_re_wire_and_the_clear_after_it(self, box):
         _wire_then_change(box)
         certdir = box.backup / "pin-proxy"
-        certdir.mkdir()
+        ca = pin_proxy.ensure_ca(certdir, "api.anthropic.com").ca_path
+        theirs = box.tmp / "theirs.pem"
+        theirs.write_bytes(pin_proxy.ensure_ca(
+            box.tmp / "corp", "api.anthropic.com").ca_path.read_bytes())
 
-        assert pin_proxy.wire_global_config(_dead_port(), certdir / "ca.pem")
+        assert pin_proxy.wire_global_config(_dead_port(), ca)
         saved = pin_proxy._read_ledger(box.session, {})[f"{MARK}Saved"]
         assert saved["HTTPS_PROXY"] == THEIRS
+        assert saved["NODE_EXTRA_CA_CERTS"] == str(theirs)
+        bundle = certdir / "ca-bundle.pem"
+        assert _read(box.session)["env"]["NODE_EXTRA_CA_CERTS"] == str(bundle)
+        assert pin_proxy._carries(bundle.read_bytes(), theirs)
         pin_proxy.wire_global_config(None, None)
 
-        assert _read(box.session)["env"] == self.KEPT
+        assert _read(box.session)["env"] == self._kept(box)
 
     @pytest.mark.parametrize("undo", ["clear_pin", "wire_global_config"])
     def test_a_stale_receipt_leaves_it(self, box, undo):
@@ -1224,18 +1237,23 @@ class TestAProxyTheUserSetAfterTheWiringStays:
         assert _read(box.session)["env"] == env
         assert _read(led)[MARK] == []
 
+    @pytest.mark.parametrize("ca, theirs", [
+        ("/old/pin-proxy/ca.pem", {}),
+        ("/etc/corp-ca.pem", {"NODE_EXTRA_CA_CERTS": "/etc/corp-ca.pem"}),
+    ], ids=["the-pins-ca", "the-users-ca"])
     @pytest.mark.parametrize("undo", ["clear_wiring", "wire_global_config"])
-    def test_a_displaced_pin_block_is_not_put_back(self, box, undo):
+    def test_a_displaced_pin_block_is_not_put_back(self, box, undo, ca, theirs):
         """An older pin's wiring: of it, only the CA variables and a proxy that
-        did not lead to it are the user's."""
+        were not its own are the user's."""
         saved = {"HTTPS_PROXY": "http://127.0.0.1:1", "https_proxy": THEIRS,
-                 "CSWAP_PIN_PORT": "1", "NODE_EXTRA_CA_CERTS": "/old/ca.pem",
+                 "CSWAP_PIN_PORT": "1", "NODE_EXTRA_CA_CERTS": ca,
                  "SSL_CERT_FILE": "/etc/corp.pem"}
         port = _dead_port()
         mine = f"http://127.0.0.1:{port}"
         box.session.write_text(json.dumps({"env": {
             "HTTPS_PROXY": mine, "https_proxy": mine,
-            "NODE_EXTRA_CA_CERTS": "/pin/ca.pem", "CSWAP_PIN_PORT": str(port)}}))
+            "NODE_EXTRA_CA_CERTS": "/new/pin-proxy/ca.pem",
+            "CSWAP_PIN_PORT": str(port)}}))
         _sidecar(box.session, {
             MARK: ["HTTPS_PROXY", "https_proxy", "NODE_EXTRA_CA_CERTS",
                    "CSWAP_PIN_PORT"],
@@ -1248,7 +1266,7 @@ class TestAProxyTheUserSetAfterTheWiringStays:
             assert pin_proxy.wire_global_config(None, None)
 
         assert _read(box.session)["env"] == {
-            "https_proxy": THEIRS, "SSL_CERT_FILE": "/etc/corp.pem"}
+            "https_proxy": THEIRS, "SSL_CERT_FILE": "/etc/corp.pem", **theirs}
         assert pin_proxy.env_keys_survive(before) == {}
 
     def test_a_broken_port_value_still_loses_its_loopback_proxy(self, box):

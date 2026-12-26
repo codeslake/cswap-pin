@@ -11145,7 +11145,8 @@ class TestWireGlobalConfig:
 
         ours, _ = _make_ca()
         root, _ = _make_ca()
-        ca = Path(tmp_path) / "ca.pem"
+        ca = Path(tmp_path) / "pin-proxy" / "ca.pem"
+        ca.parent.mkdir()
         _write(ca, [ours])
         ambient = Path(tmp_path) / "ambient.pem"
         _write(ambient, [root])
@@ -11217,9 +11218,10 @@ class TestWireGlobalConfig:
                                      rewire_if_version_changed,
                                      wire_global_config)
 
-        ca = Path(tmp_path) / "ca.pem"
+        certdir = Path(tmp_path) / "pin-proxy"
+        certdir.mkdir()
+        ca = certdir / "ca.pem"
         ca.write_text("PIN-CA\n")
-        certdir = Path(tmp_path)
         # `read_daemon_state` requires port AND pid -- a record with only a
         # port reads as "no daemon", which is how the first version of this
         # test passed its own precondition and then measured nothing.
@@ -11298,7 +11300,8 @@ class TestWireGlobalConfig:
         from cswap_pin.proxy import (_ledger_path, _own_version,
                                      wire_global_config)
 
-        ca = Path(tmp_path) / "ca.pem"
+        ca = Path(tmp_path) / "pin-proxy" / "ca.pem"
+        ca.parent.mkdir()
         ca.write_text("PIN-CA\n")
         mine = {"env": {"HTTPS_PROXY": "http://user:1"}, "theme": "dark"}
         cfg = self._config(tmp_path, monkeypatch, mine)
@@ -11345,7 +11348,8 @@ class TestWireGlobalConfig:
         """
         from cswap_pin.proxy import _ledger_path
 
-        ca = tmp_path / "ca.pem"
+        ca = tmp_path / "pin-proxy" / "ca.pem"
+        ca.parent.mkdir()
         ca.write_text("PIN-CA\n")
         cfg = self._config(tmp_path, monkeypatch, {})
         try:  # the account's own home is real unless it is patched too
@@ -12206,7 +12210,7 @@ class TestWireGlobalConfig:
                      "all_proxy": "http://127.0.0.1:9901"}},
         )
 
-        wire_global_config(9955, Path("/tmp/ca.pem"))
+        wire_global_config(9955, Path(tmp_path) / "pin-proxy" / "ca.pem")
         env = json.loads(path.read_text())["env"]
         for key in ("ALL_PROXY", "all_proxy"):
             assert env[key] == "http://127.0.0.1:9955"
@@ -12229,7 +12233,7 @@ class TestWireGlobalConfig:
         from cswap_pin.proxy import wire_global_config
         path = self._config(tmp_path, monkeypatch, {"env": {"FOO": "bar"}})
 
-        wire_global_config(9955, Path("/tmp/ca.pem"))
+        wire_global_config(9955, Path(tmp_path) / "pin-proxy" / "ca.pem")
         env = json.loads(path.read_text())["env"]
         assert env["ALL_PROXY"].endswith(":9955")
         assert env["all_proxy"].endswith(":9955")
@@ -12250,7 +12254,7 @@ class TestWireGlobalConfig:
             {"env": {"HTTPS_PROXY": "http://127.0.0.1:9901", "FOO": "bar"}},
         )
 
-        wire_global_config(9955, Path("/tmp/ca.pem"))
+        wire_global_config(9955, Path(tmp_path) / "pin-proxy" / "ca.pem")
         assert json.loads(path.read_text())["env"]["HTTPS_PROXY"].endswith(":9955")
 
         wire_global_config(None, None)
@@ -12309,7 +12313,7 @@ class TestWireGlobalConfig:
         from cswap_pin import proxy
 
         path = self._config(tmp_path, monkeypatch, {})
-        proxy.wire_global_config(47000, Path("/tmp/ca.pem"))
+        proxy.wire_global_config(47000, Path(tmp_path) / "pin-proxy" / "ca.pem")
         proxy.wire_global_config(None, None)
 
         raw = json.loads(path.read_text())
@@ -12327,7 +12331,7 @@ class TestWireGlobalConfig:
         from cswap_pin.proxy import wire_global_config
         path = self._config(tmp_path, monkeypatch, {"projects": {}})
 
-        wire_global_config(9955, Path("/tmp/ca.pem"))
+        wire_global_config(9955, Path(tmp_path) / "pin-proxy" / "ca.pem")
         wire_global_config(None, None)
         raw = json.loads(path.read_text())
         assert "env" not in raw
@@ -12401,7 +12405,7 @@ class TestWireGlobalConfig:
                     "organizationUuid": "org-1"}
         monkeypatch.setattr(pin_proxy, "ensure_proxy", lambda sw: (9955, Path("/x/ca.pem")))
         pin_proxy.apply_pin(_Sw(), "pin@example.com", "org-1", identity=identity)
-        pin_proxy.wire_global_config(9955, Path(tmp_path) / "ca.pem")
+        pin_proxy.wire_global_config(9955, Path(tmp_path) / "pin-proxy" / "ca.pem")
         assert "env" in json.loads(path.read_text())
         ident_path = backup / "pin-proxy" / pin_proxy._PIN_IDENTITY_NAME
         assert ident_path.exists()
@@ -23314,10 +23318,10 @@ class TestTheDaemonWatchesItsOwnCode:
         loses nothing doing so (e0d4e44).
 
         `wire_global_config` treats a value under one of its own key names as
-        displaced whoever put it there: it lands in the receipt's `Saved` and
-        an unwire hands it back. So the repair is NOT scoped to a block the
-        pin marked, and this case pins the contract that replaced the old
-        "left alone" one.
+        displaced whoever put it there: it lands in the receipt's `Saved`, and
+        an unwire hands back what was not a pin's own (`_pin_share`). So the
+        repair is NOT scoped to a block the pin marked, and this case pins the
+        contract that replaced the old "left alone" one.
 
         THE DEAD PORT IS HELD, NOT PICKED. This case used to seed a fixed
         41111 and was green only while the daemon could reclaim it
@@ -37261,10 +37265,10 @@ class TestAClearOnASharedSettingsFileUnpinsOnlyThisMachine:
         import cswap_pin.proxy as p
 
         cfg = p.require("paths").get_global_config_path()
-        p.wire_global_config(9955, cfg.parent / "ca.pem")
+        p.wire_global_config(9955, cfg.parent / "pin-proxy" / "ca.pem")
         assert "env" in json.loads(cfg.read_text()), "premise: not wired"
         monkeypatch.setattr(p, "ensure_proxy",
-                            lambda sw: (9955, cfg.parent / "ca.pem"))
+                            lambda sw: (9955, cfg.parent / "pin-proxy" / "ca.pem"))
         return cfg
 
     def _cleared_on_a(self, tmp_path, monkeypatch, **kw):
@@ -37376,7 +37380,7 @@ class TestAClearOnASharedSettingsFileUnpinsOnlyThisMachine:
         cfg = real("paths").get_global_config_path()
 
         def ensure(sw):
-            p.wire_global_config(9955, cfg.parent / "ca.pem")
+            p.wire_global_config(9955, cfg.parent / "pin-proxy" / "ca.pem")
             if how == "raises":
                 raise RuntimeError("the proxy could not start")
             return None
