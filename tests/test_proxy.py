@@ -4639,8 +4639,10 @@ class TestRepinIsLive:
         # already makes for `heal`.
         cfg = tmp_path / "global.claude.json"
         cfg.write_text(json.dumps({
-            "env": {"HTTPS_PROXY": "http://127.0.0.1:9999"},
-            _WIRE_MARK: ["HTTPS_PROXY"]}), encoding="utf-8")
+            "env": {"HTTPS_PROXY": "http://127.0.0.1:9999",
+                    "CSWAP_PIN_PORT": "9999"},
+            _WIRE_MARK: ["HTTPS_PROXY", "CSWAP_PIN_PORT"]}),
+            encoding="utf-8")
         monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
         provider = make_pin_token_provider(sw, "1", "one@example.com")
 
@@ -4725,8 +4727,10 @@ class TestRepinIsLive:
         (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
         cfg = tmp_path / "global.claude.json"
         cfg.write_text(json.dumps({
-            "env": {"HTTPS_PROXY": "http://127.0.0.1:9999"},
-            _WIRE_MARK: ["HTTPS_PROXY"]}), encoding="utf-8")
+            "env": {"HTTPS_PROXY": "http://127.0.0.1:9999",
+                    "CSWAP_PIN_PORT": "9999"},
+            _WIRE_MARK: ["HTTPS_PROXY", "CSWAP_PIN_PORT"]}),
+            encoding="utf-8")
         monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
         provider = make_pin_token_provider(sw, "1", "one@example.com")
 
@@ -4757,8 +4761,10 @@ class TestRepinIsLive:
         # A live wiring receipt, or the LOST-record gate never fires.
         cfg = tmp_path / "global.claude.json"
         cfg.write_text(json.dumps({
-            "env": {"HTTPS_PROXY": "http://127.0.0.1:9999"},
-            _WIRE_MARK: ["HTTPS_PROXY"]}), encoding="utf-8")
+            "env": {"HTTPS_PROXY": "http://127.0.0.1:9999",
+                    "CSWAP_PIN_PORT": "9999"},
+            _WIRE_MARK: ["HTTPS_PROXY", "CSWAP_PIN_PORT"]}),
+            encoding="utf-8")
         monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
         provider = make_pin_token_provider(sw, "1", "one@example.com")
 
@@ -21879,8 +21885,9 @@ class TestUnwireWhenDead:
 
     def case_dead_pid_strips_the_wiring(self, tmp_path, monkeypatch):
         from cswap_pin.proxy import unwire_if_dead
-        cfg, certdir = self._cfg(tmp_path, monkeypatch,
-                                 {"HTTPS_PROXY": "http://127.0.0.1:59999"})
+        cfg, certdir = self._cfg(tmp_path, monkeypatch, {
+            "HTTPS_PROXY": "http://127.0.0.1:59999",
+            "CSWAP_PIN_PORT": "59999"})
         (certdir / "proxy.json").write_text(
             json.dumps({"pid": DEAD_PID, "port": 59999, "fingerprint": "x"}))
         assert unwire_if_dead(certdir) is True
@@ -21938,7 +21945,8 @@ class TestUnwireWhenDead:
         try:
             cfg, certdir = self._cfg(
                 tmp_path, monkeypatch,
-                {"HTTPS_PROXY": f"http://127.0.0.1:{port}"})
+                {"HTTPS_PROXY": f"http://127.0.0.1:{port}",
+                 "CSWAP_PIN_PORT": str(port)})
             (certdir / "proxy.json").write_text(json.dumps(
                 {"pid": os.getpid(), "port": port, "fingerprint": "x"}))
             assert unwire_if_dead(certdir) is False
@@ -23350,7 +23358,9 @@ class TestTheDaemonWatchesItsOwnCode:
                     "the displaced values were not recorded for the unwire",
                     saved)
                 assert pin_proxy.wire_global_config(None, None)
-                assert json.loads(cfg.read_text())["env"] == seed, (
+                # Not the port: a block naming one is an older pin wiring.
+                theirs = {"HTTPS_PROXY": seed["HTTPS_PROXY"]}
+                assert json.loads(cfg.read_text())["env"] == theirs, (
                     "unwire did not hand the unmarked values back",
                     cfg.read_text())
             finally:
@@ -23453,7 +23463,7 @@ class TestTheTeardownSaysWhetherTheUnwireTook:
 
     @pytest.mark.parametrize("case", [
         "write-refused", "lock-held", "unreadable", "normal", "never-wired",
-        "another-port", "older-port-put-back", "no-config"])
+        "another-port", "over-an-older-port", "no-config"])
     def test_the_log_line(self, tmp_path, monkeypatch, case):
         import claude_swap.claude_locks as claude_locks
         import claude_swap.paths as paths
@@ -23463,7 +23473,7 @@ class TestTheTeardownSaysWhetherTheUnwireTook:
         try:
             port = pin_proxy.read_daemon_state(certdir)["port"]
             other = {"env": {"CSWAP_PIN_PORT": str(port + 1)}}
-            if case == "older-port-put-back":
+            if case == "over-an-older-port":
                 cfg.write_text(json.dumps(other))  # the wire displaces it
             if case != "never-wired":
                 assert pin_proxy.wire_global_config(port, certdir / "ca.pem")
@@ -23501,10 +23511,10 @@ class TestTheTeardownSaysWhetherTheUnwireTook:
             assert alarm and not unwired, said
         else:
             assert not alarm, said
-        if case == "normal":
+        if case in ("normal", "over-an-older-port"):
             assert unwired, said
             assert pin_proxy._wired_port() is None
-        if case in ("never-wired", "another-port", "older-port-put-back"):
+        if case in ("never-wired", "another-port"):
             assert not unwired, said
             assert "the config does not name this daemon's port" in said
 
@@ -23715,8 +23725,9 @@ class TestHealRestoresWithoutRestart:
         from cswap_pin import proxy as pin_proxy
         root, cfg = self._root(tmp_path, monkeypatch)
         cfg.write_text(json.dumps({
-            "env": {"HTTPS_PROXY": "http://127.0.0.1:59999"},
-            "_cswapPinWiredKeys": ["HTTPS_PROXY"]}))
+            "env": {"HTTPS_PROXY": "http://127.0.0.1:59999",
+                    "CSWAP_PIN_PORT": "59999"},
+            "_cswapPinWiredKeys": ["HTTPS_PROXY", "CSWAP_PIN_PORT"]}))
         monkeypatch.setattr(pin_proxy, "_spawn_daemon", lambda *a, **k: None)
         assert pin_proxy.heal(root) is False
         assert json.loads(cfg.read_text()).get("env", {}) == {}
@@ -33674,6 +33685,37 @@ class TestTheSpliceHoldsTheConfigLock:
         with contextlib.redirect_stderr(err):
             assert pin_proxy.PinProxy._freshen_pin_identity(me) is False
         assert "no bearer to ask with" in err.getvalue(), err.getvalue()
+
+    def case_a_pin_changed_during_the_profile_request_stays_changed(
+            self, tmp_path, monkeypatch):
+        """A clear or a re-pin that lands while the server is being asked is
+        not undone by the write that follows."""
+        import time as _time
+        import types as _t
+
+        from cswap_pin import proxy as pin_proxy
+
+        certdir = tmp_path / "pin-proxy"
+        certdir.mkdir()
+        old_ms = int((_time.time() - 13 * 3600) * 1000)
+        me = _t.SimpleNamespace(_certdir=certdir,
+                                _pin_token_provider=lambda: "PINTOKEN")
+        for other in (None, {**self.PIN, "accountUuid": "OTHER",
+                             "profileFetchedAt": old_ms}):
+            (certdir / "pin-identity.json").write_text(json.dumps(
+                {**self.PIN, "profileFetchedAt": old_ms}))
+
+            def answer_after_the_change(token):
+                pin_proxy.remember_pin_identity(certdir, None)
+                if other:
+                    pin_proxy.remember_pin_identity(certdir, other)
+                return {**self.PIN, "profileFetchedAt": int(_time.time() * 1000)}
+
+            monkeypatch.setattr(
+                pin_proxy, "pin_profile_for", answer_after_the_change)
+
+            assert pin_proxy.PinProxy._freshen_pin_identity(me) is False
+            assert pin_proxy.remembered_pin_identity(certdir) == other
 
     def case_a_failed_profile_request_says_what_failed(self, monkeypatch):
         """`pin_profile_for` still answers dict-or-None; WHY it answered None

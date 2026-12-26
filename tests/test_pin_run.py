@@ -761,6 +761,46 @@ class TestARollbackWithNothingToRestoreStillClearsTheName:
         assert spliced == [None]
 
 
+class TestAFailedFirstPinGivesTheConfigItsNameBack:
+    """With no live login to name, the rollback restores what the config said
+    before the pin spliced over it. Real `set_pin`, `apply_pin` and splice."""
+
+    CLOUD = {"accountUuid": "uuid-cloud", "emailAddress": "user2@example.com"}
+    ME = {"accountUuid": "uuid-me", "emailAddress": "me@example.com"}
+
+    def _set(self, host, tmp_path, monkeypatch, cfg, was):
+        cfg.write_text(json.dumps({"oauthAccount": was} if was else {}))
+        sw = _sw(tmp_path)
+        host.identity_for_config = lambda s, email=None, num=None: self.CLOUD
+        monkeypatch.setattr(pin_proxy, "ensure_proxy", lambda s: None)
+        ok, msg = pin_proxy.set_pin(sw, "user2@example.com", None, num="2")
+        assert not ok and _record(sw.backup_dir) is None, msg
+        return json.loads(cfg.read_text()).get("oauthAccount"), msg
+
+    def test_the_prior_name_comes_back(self, host, configs, tmp_path,
+                                       monkeypatch):
+        named, msg = self._set(host, tmp_path, monkeypatch, configs[0], self.ME)
+
+        assert named == self.ME
+        assert "check with" not in msg.lower(), msg
+
+    def test_the_live_login_comes_first(self, host, configs, tmp_path,
+                                        monkeypatch):
+        live = {"accountUuid": "uuid-live", "emailAddress": "live@example.com"}
+        host._live_login_for_config = lambda s: live
+
+        named, _msg = self._set(host, tmp_path, monkeypatch, configs[0], self.ME)
+
+        assert named == live
+
+    def test_with_neither_a_left_name_is_not_a_clean_rollback(
+            self, host, configs, tmp_path, monkeypatch):
+        named, msg = self._set(host, tmp_path, monkeypatch, configs[0], None)
+
+        assert named == self.CLOUD
+        assert "check with" in msg.lower(), msg
+
+
 class TestTheUnspliceDecidesOnTheAccount:
     """`_restore_pin` grades the un-splice on the ACCOUNT in the file, not the bool.
 
