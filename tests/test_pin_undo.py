@@ -1247,6 +1247,31 @@ class TestAProxyTheUserSetAfterTheWiringStays:
 
         assert pin_proxy._carries(bundle.read_bytes(), ca)
         assert pin_proxy._carries(bundle.read_bytes(), b)
+        # Another config, or `_trust_file`, put it there: not ours to drop.
+        assert pin_proxy._carries(bundle.read_bytes(), a)
+
+    def test_two_cas_used_in_turn_settle_on_one_bundle(self, box):
+        certdir = box.backup / "pin-proxy"
+        ca = pin_proxy.ensure_ca(certdir, "api.anthropic.com").ca_path
+        a, b = (pin_proxy.ensure_ca(box.tmp / n, "api.anthropic.com").ca_path
+                for n in ("corp-a", "corp-b"))
+        for theirs in (a, b):
+            os.utime(theirs, (0, 0))
+
+        def wire(theirs):
+            box.session.write_text(json.dumps(
+                {"env": {"NODE_EXTRA_CA_CERTS": str(theirs)}}))
+            assert pin_proxy.wire_global_config(_dead_port(), ca)
+
+        wire(a)
+        wire(b)
+        bundle = certdir / "ca-bundle.pem"
+        before = bundle.stat()
+
+        wire(a)
+        wire(b)
+
+        assert bundle.stat().st_ino == before.st_ino
 
     @pytest.mark.parametrize("tail", [
         b"", b"-----BEGIN CERTIFICATE-----\nQUFB\n", None,

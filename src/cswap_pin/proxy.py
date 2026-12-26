@@ -1004,32 +1004,35 @@ def _merged_ca(ca_path: Path, existing: str | None) -> Path:
     except OSError:
         return ca_path
     other_path = Path(other)
-    # Rebuild only when an input is newer than the output or missing from it,
-    # so the steady state writes nothing (the same trade a sibling proxy's
-    # ensure makes).
+    # Write only when an input is newer than the output or missing from it, so
+    # the steady state writes nothing (the same trade a sibling proxy's ensure
+    # makes).
     #
     # AND ON CONTENT, for the same reason the un-merge branch above needed it.
     # mtime answers "did an input change since we built this", which is not
     # "does this still carry our CA". A regenerated CA leaves a bundle that is
     # NEWER than both inputs — the salvage arm writes the same filename in the
     # same launch — so the freshness test passes while the file carries the
-    # retired CA. The same holds for `other`: the config can be repointed to a
-    # CA file older than the bundle.
+    # retired CA: rebuild. `other` can be an older file the bundle lacks: ADD
+    # it, as other configs and `_trust_file` share the bundle and keep theirs.
     try:
         if (
             not bundle.exists()
             or not _carries(_read_or_empty(bundle), ca_path)
             or ca_path.stat().st_mtime_ns > bundle.stat().st_mtime_ns
             or other_path.stat().st_mtime_ns > bundle.stat().st_mtime_ns
-            or not _certs(_read_or_empty(other_path))
-            <= _certs(_read_or_empty(bundle))
         ):
-            _write_bundle_atomically(
-                bundle,
-                _drop_unreadable_blocks(
-                    _join_pem(ca_path.read_bytes(), other_path.read_bytes())
-                ),
-            )
+            base = ca_path
+        elif _certs(_read_or_empty(other_path)) - _certs(_read_or_empty(bundle)):
+            base = bundle
+        else:
+            return bundle
+        _write_bundle_atomically(
+            bundle,
+            _drop_unreadable_blocks(
+                _join_pem(base.read_bytes(), other_path.read_bytes())
+            ),
+        )
     except OSError:
         return ca_path
     return bundle
