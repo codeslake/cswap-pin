@@ -2096,20 +2096,28 @@ def _watchdog_had_its_turn(certdir: Path, pid: int, fingerprint) -> bool:
     return False
 
 
-def _names_a_run_profile(backup_root: Path) -> bool:
-    """True when ``CLAUDE_CONFIG_DIR`` is a profile `cswap run` made. A process
-    wrapper inherits it, and the pin's account and wiring do not belong there."""
-    folder = os.environ.get("CLAUDE_CONFIG_DIR")
+def _names_a_run_profile(backup_root: Path,
+                         name: str = "CLAUDE_CONFIG_DIR") -> bool:
+    """True when the variable ``name`` names a profile `cswap run` made. A
+    process wrapper inherits it, and the pin's account and wiring do not belong
+    there."""
+    folder = os.environ.get(name)
     return bool(folder) and os.path.realpath(folder).startswith(
         os.path.join(os.path.realpath(os.path.join(backup_root, "sessions")), ""))
 
 
-def _drop_run_profile_env() -> dict[str, str]:
+def _drop_run_profile_env(backup_root: Path) -> dict[str, str]:
     """Unset a run profile's config folder and the credential store Claude Code
-    exports to its shells, so the two name one login. Returns what was set."""
-    return {name: os.environ.pop(name)
-            for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR")
-            if name in os.environ}
+    exports to its shells, so the two name one login. A store naming a run
+    profile goes on its own too. Returns what was set."""
+    store = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+    if _names_a_run_profile(backup_root):
+        names = ("CLAUDE_CONFIG_DIR", store)
+    elif _names_a_run_profile(backup_root, store):
+        names = (store,)
+    else:
+        return {}
+    return {name: os.environ.pop(name) for name in names if name in os.environ}
 
 
 def heal(backup_root: Path, identity: dict | None = None,
@@ -2178,7 +2186,7 @@ def heal(backup_root: Path, identity: dict | None = None,
     if _names_a_run_profile(backup_root):
         # Unset for the whole repair, so every reader, writer and spawn below
         # agrees on the default login's config and credential store.
-        dropped = _drop_run_profile_env()
+        dropped = _drop_run_profile_env(backup_root)
         try:
             return heal(backup_root, identity, lock_timeout)
         finally:
@@ -10854,6 +10862,14 @@ def set_pin(
             f"{email} is an API-key account, which the cloud pin cannot "
             "use: Remote Control and Artifacts need an OAuth bearer"
         )
+    # Refused, not dropped as `pin_run` does: the TUI calls this from a worker
+    # thread, and its other threads find their login by these variables.
+    if _names_a_run_profile(switcher.backup_dir):
+        return False, (
+            "This shell belongs to a `cswap run` profile, and the pin does not "
+            "go into that profile's config, so nothing was pinned. Run "
+            f"`cswap pin {num}` instead"
+        )
     # THE RECORD AND THE MARKER, NOT THE HOST'S ANSWER: its reader reads None
     # under this machine's clear marker, which is not what the file holds.
     before = _load_pin_record(switcher.backup_dir)
@@ -10982,6 +10998,8 @@ def pin_run(switcher, account: str | None) -> int:
             print(dimmed("No cloud account pinned"))
         return 0
 
+    # No restore: the process ends with the command.
+    _drop_run_profile_env(switcher.backup_dir)
     account_num, email, org_uuid = switcher.resolve_account(account)
     # THE SAME set_pin THE TUI CALLS. This branch carried its own copy of the
     # refusal, the rollback and the no-proxy verdict -- and the API-key refusal
@@ -20555,8 +20573,7 @@ def daemon_main(account_num: str, email: str, certdir: Path) -> None:
     certdir = Path(certdir)
     # A daemon an older `--ensure` started from a run profile, and every
     # successor of it, inherits the variables.
-    if _names_a_run_profile(certdir.parent):
-        _drop_run_profile_env()
+    _drop_run_profile_env(certdir.parent)
     switcher = ClaudeAccountSwitcher()
     proxy = PinProxy(
         certdir=certdir,
