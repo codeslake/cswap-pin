@@ -53,9 +53,8 @@ This module IS that shape. Listed once:
                                       heal and the TUI menu), its pin-record
                                       readers, and `run`, for the verbs that
                                       must work without this package; and, for
-                                      the live login's tier, `_tier_of`,
-                                      `_with_tier`, `_SEAT_TIERS`, `_slot_for`
-                                      and `pinned_identity`
+                                      the live login's tier, `_slot_for` and
+                                      `pinned_identity`
     printer                           accent, dimmed, warning, error: the CLI's
                                       styling
 

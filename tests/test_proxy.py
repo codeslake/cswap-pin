@@ -42125,9 +42125,6 @@ def test_the_host_has_what_the_tier_splice_calls():
 
     inspect.signature(pin.pinned_identity).bind(None)
     inspect.signature(pin._slot_for).bind(None, "email", "org")
-    inspect.signature(pin._tier_of).bind("credentials")
-    inspect.signature(pin._with_tier).bind("credentials", {})
-    assert {"team", "enterprise"} <= set(pin._SEAT_TIERS)
     host = switcher.ClaudeAccountSwitcher
     inspect.signature(host._read_account_credentials).bind(None, "1", "email")
     inspect.signature(host._subscription_store).bind(None)

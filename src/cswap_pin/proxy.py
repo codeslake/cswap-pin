@@ -9918,9 +9918,9 @@ def shell_prefix_main() -> int:
 # a call back recurses without end, and any other of these may delegate at any
 # release. What else is asked of the host is only what reads or writes ITS
 # account store, settings or console: the identity lookups and the display
-# identity, the tier rules over its credential, the pin record as its own
-# settings file has it, its settings file for the switches, the JSON writer, the
-# address casefold, the credential scrub, and the printer.
+# identity, the pin record as its own settings file has it, its settings file
+# for the switches, the JSON writer, the address casefold, the credential scrub,
+# and the printer.
 
 
 def repin_current(switcher) -> bool:
@@ -10127,6 +10127,26 @@ def _config_already_names(identity: dict | None) -> bool:
 
 _TYPE_BY_ORG_TYPE = {"claude_max": "max", "claude_pro": "pro",
                      "claude_team": "team", "claude_enterprise": "enterprise"}
+# Claude Code seats a built-in plugin for a process's lifetime when the live
+# credential's tier reads one of these, and it reads the four tier keys together.
+_SEAT_TIERS = ("team", "enterprise")
+_TIER_KEYS = ("subscriptionType", "rateLimitTier", "subscriptionTypeSource",
+              "subscriptionTypeVerifiedAt")
+
+
+def _tier_of(credentials: str) -> dict:
+    login = oauth.extract_oauth_data(credentials) or {}
+    return {k: login[k] for k in _TIER_KEYS if k in login}
+
+
+def _with_tier(credentials: str, tier: dict) -> str:
+    """``credentials`` with its tier fields replaced by ``tier``; a key ``tier``
+    lacks is removed, not left from the old tier."""
+    data = json.loads(credentials)
+    login = data["claudeAiOauth"]
+    data["claudeAiOauth"] = {
+        **{k: v for k, v in login.items() if k not in _TIER_KEYS}, **tier}
+    return json.dumps(data)
 
 
 def _pinned_tier(switcher) -> dict:
@@ -10137,7 +10157,7 @@ def _pinned_tier(switcher) -> dict:
     if not email:
         return {}
     num = host._slot_for(switcher, email, org)
-    tier = host._tier_of(
+    tier = _tier_of(
         switcher._read_account_credentials(str(num), email)) if num else {}
     if tier.get("subscriptionType"):
         return tier
@@ -10166,15 +10186,13 @@ def splice_live_tier(switcher, credentials: str) -> str:
     pin, an unknown pin tier, and any failure: a write is never blocked.
     """
     try:
-        host = require("pin")
-        if host._tier_of(credentials).get(
-                "subscriptionType") not in host._SEAT_TIERS:
+        if _tier_of(credentials).get("subscriptionType") not in _SEAT_TIERS:
             return credentials
         tier = _pinned_tier(switcher)
         if not tier.get("subscriptionType") \
-                or tier["subscriptionType"] in host._SEAT_TIERS:
+                or tier["subscriptionType"] in _SEAT_TIERS:
             return credentials
-        return host._with_tier(credentials, tier)
+        return _with_tier(credentials, tier)
     except Exception as e:  # noqa: BLE001 -- an optional feature cannot block
         logging.getLogger("claude-swap").warning(
             "Pin tier splice skipped: %r", e)

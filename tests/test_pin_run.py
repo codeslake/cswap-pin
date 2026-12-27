@@ -25,7 +25,8 @@ routed with, and the dead wiring it removes only under free config locks, the
 probe driven against real locks) and `splice_live_tier` (the pin account's
 tier in place of a team or enterprise one). `paths`, `claude_locks`,
 `subscription` and `oauth` are the installed claude-swap's; both config getters
-point at scratch files; the host's tier helpers are stand-ins like the rest.
+point at scratch files. The tier rules are this package's own: the fake host
+`pin` has none.
 
 THE FAKE HOST `pin` CARRIES THE ENTRY POINTS THAT MUST NEVER BE CALLED BACK
 (`FORBIDDEN`): once cswap's copies delegate to this package, a call from here
@@ -52,8 +53,6 @@ import cswap_pin.proxy as pin_proxy
 
 FORBIDDEN = ("set_pin", "run", "repin_current", "_warn_if_bridges_disagree",
              "wire_launch_env", "splice_live_tier")
-TIER_KEYS = ("subscriptionType", "rateLimitTier", "subscriptionTypeSource",
-             "subscriptionTypeVerifiedAt")
 
 
 def _record(backup):
@@ -87,22 +86,8 @@ def host(monkeypatch):
 
     real = pin_proxy.require
 
-    def _tier_of(credentials):
-        login = real("oauth").extract_oauth_data(credentials) or {}
-        return {k: login[k] for k in TIER_KEYS if k in login}
-
-    def _with_tier(credentials, tier):
-        data = json.loads(credentials)
-        login = data["claudeAiOauth"]
-        data["claudeAiOauth"] = {
-            **{k: v for k, v in login.items() if k not in TIER_KEYS}, **tier}
-        return json.dumps(data)
-
     pin = types.SimpleNamespace(
         calls=calls,
-        _SEAT_TIERS=("team", "enterprise"),
-        _tier_of=_tier_of,
-        _with_tier=_with_tier,
         _pinned_email_now=lambda sw: _record(sw.backup_dir),
         _safe=lambda exc: re.sub(r"(?<=://)[^/\s@]+@", "***@", str(exc)),
         _config_address=lambda oauth: (
