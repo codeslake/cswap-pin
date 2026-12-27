@@ -42291,8 +42291,7 @@ class TestThePinStateVerb:
     and OK is a served can_pin=true daemon, or nothing served with no pin
     recorded now. A pin recorded with nothing served is NOT-OK.
 
-    The host's `pin` is faked: CI installs the released claude-swap, which has
-    no `claude_swap.pin`.
+    The host's `pin` is faked.
     """
 
     def _sw(self, tmp_path):

@@ -11,8 +11,7 @@ written against cswap's own copies and are ported with them: the behaviours
 they defend (the rollback verdict is re-read, the pin names its account in the
 live config, a note never fails the action) moved with the code.
 
-THE HOST'S `pin` IS FAKED. CI installs the released claude-swap, which has no
-`claude_swap.pin`, so the identity readers this code asks the host for
+THE HOST'S `pin` IS FAKED. The identity readers this code asks the host for
 (`identity_for_config`, `_slot_for`, `_live_login_for_config`,
 `_pinned_email_now`, `_config_address`, `_safe`) are stand-ins here, each a few
 lines of what the host does, and so is the TUI menu's `pinned_identity`.
