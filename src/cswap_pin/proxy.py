@@ -11262,14 +11262,12 @@ def _warn_if_bridges_disagree(switcher) -> None:
     # now signed in so CC's own comparison agrees and it REATTACHES instead of
     # minting. This sentence asks the reattach question, and CC answers it by
     # comparing the stored pointer to `.claude.json`'s `oauthAccount` -- never
-    # to the pin. `_get_current_account` over `_live_login_identity` for the
-    # same reason: the latter UN-SPLICES the pin, and CC has no such notion.
-    try:
-        live = switcher._get_current_account()
-    except Exception:  # noqa: BLE001 -- a note must not fail the action
-        return
-    live_org = (live[1] if live and len(live) > 1 else "") or ""
-    if not live_org:
+    # to the pin. The file is read here, not asked of cswap, whose
+    # `_get_current_account` answers whose LOGIN is live: under a pin that is
+    # another account than the one the field names.
+    named = _config_account()
+    live_org = named.get("organizationUuid") if isinstance(named, dict) else None
+    if not isinstance(live_org, str) or not live_org:
         return
     # `oauthAccount` oscillates between the pin and the active login, so this
     # sentence would otherwise be decided by WHEN the command ran. The roster's
