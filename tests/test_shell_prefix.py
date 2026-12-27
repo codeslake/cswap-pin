@@ -996,21 +996,12 @@ def test_the_wiring_writes_the_same_six_keys_and_never_the_prefix(tmp_path, monk
     assert json.loads(cfg.read_text())["env"] == {"CLAUDE_CODE_SHELL_PREFIX": users}
 
 
-def test_the_readme_states_the_version_pair_once_and_not_ahead_of_the_package():
-    """ONE PLACE. The README named the pair twice and let it age 27 releases.
-
-    Not ahead of the package: a pair naming a release that does not exist is a
-    typo. NOT EQUAL to it, deliberately: the release tool bumps `pyproject.toml`
-    alone, so an equality check would turn the publish gate red on every bump.
-    """
-    import re
-
+def test_the_readme_installs_from_pypi_and_names_no_version():
+    """A version or a commit named in the README ages with every release."""
     root = Path(__file__).resolve().parent.parent
     readme = (root / "README.md").read_text(encoding="utf-8")
-    version = re.search(r'^version = "([^"]+)"', (root / "pyproject.toml").read_text(), re.M).group(1)
-    named = re.findall(r"cswap-pin==([0-9][^\s`\"']*)", readme)
-    as_tuple = lambda v: tuple(int(n) for n in v.split("."))  # noqa: E731
-    assert len(named) == 1 and as_tuple(named[0]) <= as_tuple(version), (named, version)
+    assert readme.count("uv tool install --force --python 3.12 'claude-swap[pin]'") == 1
+    assert "cswap-pin==" not in readme and "git+https://" not in readme
 
 
 def test_the_readme_carries_the_script_it_ships():
