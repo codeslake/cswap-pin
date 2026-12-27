@@ -412,8 +412,9 @@ and no `CLAUDE_CONFIG_DIR`: it repairs the pin itself before it execs. It leaves
 the variable out when your shell exports none, and drops an exported one when it
 knows the account (`cswap run N`, or a mapped directory). With a profile of its
 own, or with the variable passed on, it neither repairs nor adds the pin. A
-profile whose config is already wired still uses it, so for that one run
-`cswap pin --ensure` with its `CLAUDE_CONFIG_DIR` set.
+profile `cswap run` made whose config is already wired still uses the pin: run
+`cswap pin --ensure` before that launch, without `CLAUDE_CONFIG_DIR`, because
+with it the command writes the pinned account into the profile.
 
 ### Interactive shells
 
