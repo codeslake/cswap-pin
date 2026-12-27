@@ -23712,6 +23712,90 @@ class TestARunProfileIsNeverWired:
         root, _, own, _ = self._box(tmp_path, monkeypatch, "mine")
         assert self._daemon_sees(monkeypatch, root) == [(str(own), str(own))] * 2
 
+    def case_a_daemon_drops_a_run_profiles_store_alone(
+        self, tmp_path, monkeypatch
+    ):
+        root, _, _, _ = self._box(
+            tmp_path, monkeypatch, "sessions", "1-a-example-com")
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+        assert self._daemon_sees(monkeypatch, root) == [(None, None)] * 2
+
+    def case_a_daemon_keeps_a_users_config_dir_beside_a_run_profiles_store(
+        self, tmp_path, monkeypatch
+    ):
+        root, _, _, _ = self._box(
+            tmp_path, monkeypatch, "sessions", "1-a-example-com")
+        own = str(tmp_path / "mine")
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", own)
+        assert self._daemon_sees(monkeypatch, root) == [(own, None)] * 2
+
+    def case_CONTROL_a_daemon_keeps_a_store_that_names_no_run_profile(
+        self, tmp_path, monkeypatch
+    ):
+        root, _, _, _ = self._box(tmp_path, monkeypatch, "mine")
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+        for store in (str(tmp_path / "vault"), ""):
+            monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", store)
+            assert self._daemon_sees(monkeypatch, root) == [(None, store)] * 2
+
+    def _switcher(self, monkeypatch, root):
+        """What the set arm asks of cswap, for slot 2."""
+        import claude_swap.pin
+
+        monkeypatch.setattr(claude_swap.pin, "identity_for_config",
+                            lambda sw, email=None, num=None: self.PIN)
+        return types.SimpleNamespace(
+            backup_dir=root,
+            resolve_account=lambda a: ("2", "a@example.com", "org-1"),
+            _account_kind=lambda n: "oauth")
+
+    def case_pin_typed_in_a_run_profile_pins_the_default_login(
+        self, tmp_path, monkeypatch
+    ):
+        from cswap_pin import proxy as pin_proxy
+
+        root, default, profile, seen = self._box(
+            tmp_path, monkeypatch, "sessions", "1-a-example-com")
+        before = (profile / ".claude.json").read_bytes()
+        assert pin_proxy.pin_run(self._switcher(monkeypatch, root), "2") == 0
+        assert (profile / ".claude.json").read_bytes() == before, (
+            "the pin was written into a `cswap run` profile")
+        wrote = json.loads(default.read_text())
+        assert wrote["oauthAccount"] == self.PIN
+        assert wrote["env"]["CSWAP_PIN_PORT"] == "1"
+        assert seen == [(None, None)], "the daemon would inherit the profile"
+
+    def case_set_pin_refuses_in_a_run_profile_and_writes_nothing(
+        self, tmp_path, monkeypatch
+    ):
+        from cswap_pin import proxy as pin_proxy
+
+        root, default, profile, seen = self._box(
+            tmp_path, monkeypatch, "sessions", "1-a-example-com")
+        files = (profile / ".claude.json", default, root / "settings.json")
+        before = [f.read_bytes() for f in files]
+        ok, msg = pin_proxy.set_pin(
+            self._switcher(monkeypatch, root), "b@example.com", "org-2",
+            num="2")
+        assert not ok and "`cswap pin 2`" in msg, msg
+        assert [f.read_bytes() for f in files] == before
+        assert not pin_proxy._cleared_here(root)
+        assert seen == []
+        assert self._env() == (str(profile), str(profile))
+
+    def case_CONTROL_pin_run_pins_a_users_own_config_dir(
+        self, tmp_path, monkeypatch
+    ):
+        from cswap_pin import proxy as pin_proxy
+
+        root, default, own, seen = self._box(tmp_path, monkeypatch, "mine")
+        assert pin_proxy.pin_run(self._switcher(monkeypatch, root), "2") == 0
+        wrote = json.loads((own / ".claude.json").read_text())
+        assert wrote["oauthAccount"] == self.PIN
+        assert wrote["env"]["CSWAP_PIN_PORT"] == "1"
+        assert default.read_text() == "{}"
+        assert seen == [(str(own), str(own))]
+
 
 class TestHealRestoresWithoutRestart:
     """A repaired pin must come back on the SAME port, with no session restart.

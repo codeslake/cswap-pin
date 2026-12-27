@@ -419,6 +419,8 @@ on `~/.claude.json`, not on a `CLAUDE_CONFIG_DIR` your shell exported before
 `cswap run` replaced it. With `CLAUDE_CONFIG_DIR` naming the profile, it removes
 a wiring there whose port no longer answers, and that launch then runs without
 the pin. Without the variable, such a profile stays wired to the dead port.
+`cswap pin <account>` typed in such a profile pins `~/.claude.json` too. cswap's
+TUI opened there refuses to pin and names that command.
 
 ### Interactive shells
 
@@ -444,11 +446,12 @@ exec "$@"        # or: exec claude ...
 ```
 
 A daemon that `--ensure` starts inherits this launcher's environment, except a
-`CLAUDE_CONFIG_DIR` that names a `cswap run` profile and any
-`CLAUDE_SECURESTORAGE_CONFIG_DIR` beside it. That daemon needs `cswap` on the
-launcher's `PATH` (`uv tool dir --bin` prints where uv put it) and, if your chain
-needs them, the same `NODE_EXTRA_CA_CERTS` and `CSWAP_PIN_ALLOW_DIRECT` you pin
-with.
+`CLAUDE_CONFIG_DIR` that names a `cswap run` profile, any
+`CLAUDE_SECURESTORAGE_CONFIG_DIR` beside it, and a
+`CLAUDE_SECURESTORAGE_CONFIG_DIR` that itself names such a profile. That daemon
+needs `cswap` on the launcher's `PATH` (`uv tool dir --bin` prints where uv put
+it) and, if your chain needs them, the same `NODE_EXTRA_CA_CERTS` and
+`CSWAP_PIN_ALLOW_DIRECT` you pin with.
 
 **Not from a systemd service's `ExecStart`.** A daemon that `--ensure` starts
 there joins that unit's cgroup, and with the default `KillMode=control-group`
