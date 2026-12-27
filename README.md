@@ -419,8 +419,9 @@ on `~/.claude.json`, not on a `CLAUDE_CONFIG_DIR` your shell exported before
 `cswap run` replaced it. With `CLAUDE_CONFIG_DIR` naming the profile, it removes
 a wiring there whose port no longer answers, and that launch then runs without
 the pin. Without the variable, such a profile stays wired to the dead port.
-`cswap pin <account>` typed in such a profile pins `~/.claude.json` too. cswap's
-TUI opened there refuses to pin and names that command.
+`cswap pin <account>` typed in a shell whose `CLAUDE_CONFIG_DIR` names such a
+profile pins `~/.claude.json` too. cswap's TUI opened there refuses to pin and
+names that command.
 
 ### Interactive shells
 
