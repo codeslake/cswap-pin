@@ -414,7 +414,8 @@ knows the account (`cswap run N`, or a mapped directory). With a profile of its
 own, or with the variable passed on, it neither repairs nor adds the pin. A
 profile `cswap run` made whose config is already wired still uses the pin: run
 `cswap pin --ensure` before that launch, without `CLAUDE_CONFIG_DIR`, because
-with it the command writes the pinned account into the profile.
+with it the command writes the pinned account into the profile. If the daemon
+cannot come back, that profile stays wired to the dead port.
 
 ### Interactive shells
 
