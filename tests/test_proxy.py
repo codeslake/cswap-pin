@@ -41562,7 +41562,8 @@ class TestAParkedHolderReplacesAWedgedSuccessorThroughRealProcesses:
                          else None)(t.serving()), 40)
             assert int(late["port"]) == t.port, "the port moved"
             assert t.daemon in pp._pin_daemon_pids(t.certdir), (
-                "the port was served only after the predecessor exited")
+                "the port was served only after the predecessor exited\n"
+                + t.log())
             rest = t.finish()
             assert rest.endswith(b"second\r\n0\r\n\r\n"), (
                 f"the held reply was cut: {rest!r}\n{t.log()}")
@@ -42613,6 +42614,42 @@ def test_daemon_main_caps_the_arenas_before_anything_else(monkeypatch, tmp_path)
     with pytest.raises(RuntimeError):
         pp.daemon_main("1", "a@b.c", tmp_path)
     assert calls == ["cap", "nofile"]
+
+
+@pytest.mark.parametrize("wiring", ["returns", "raises"])
+def test_a_term_between_the_publish_and_the_teardown_is_not_lost(
+        tmp_path, wiring):
+    """The record is published before `_teardown` exists, so a holder that
+    retires a daemon can TERM it in between. By default action that ended it
+    with no drain, cutting its held replies. The TERM must reach the teardown;
+    and when `daemon_main` raises instead, the process must still end."""
+    import subprocess
+    import sys
+
+    from cswap_pin import proxy as pp
+
+    code = (
+        "import os, signal, sys, time\n"
+        "from pathlib import Path\n"
+        "from cswap_pin import proxy as p\n"
+        "def wire(port, certdir):\n"
+        "    os.kill(os.getpid(), signal.SIGTERM)\n"
+        "    time.sleep(0.2)\n"
+        "    assert sys.argv[2] == 'returns', 'wiring failed'\n"
+        "p.ensure_wired_to = wire\n"
+        "p.daemon_main('1', 'a@b.c', Path(sys.argv[1]))\n")
+    env = dict(os.environ, HOME=str(tmp_path / "home"),
+               PYTHONPATH=str(Path(pp.__file__).parents[1]))
+    out = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path / "pin-proxy"), wiring],
+        env=env, capture_output=True, text=True, timeout=60)
+    if wiring == "raises":
+        assert out.returncode == 1 and "wiring failed" in out.stderr, (
+            out.returncode, out.stderr)
+        return
+    assert out.returncode == 0, (out.returncode, out.stderr)
+    assert "stopping (signal SIGTERM)" in out.stderr, out.stderr
+    assert "drained, " in out.stderr, out.stderr
 
 
 def _a_kept_body():

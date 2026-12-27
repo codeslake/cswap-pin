@@ -20584,6 +20584,22 @@ def daemon_main(account_num: str, email: str, certdir: Path) -> None:
             "socket: leaving without binding, the daemon above replaces us")
         return
     proxy.start()
+    # ABLE TO TAKE A TERM BEFORE WE PUBLISH. A holder retires a daemon as soon
+    # as the record below names its successor, so a TERM can arrive before
+    # `_teardown` exists, and its default action ends us with no drain, cutting
+    # held replies. Note it, and raise it again once the teardown is installed.
+    # Not a signal mask: the server threads already run, and children inherit it.
+    noted: list[int] = []
+
+    def _note(signum, frame):
+        noted.append(signum)
+
+    previous = {}
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            previous[sig] = signal.signal(sig, _note)
+        except (ValueError, OSError):
+            pass  # not on the main thread (tests), as in the install below
     # `_OWN_FINGERPRINT`, NOT a fresh read. This record is an IDENTITY — it is
     # what `runtime_health`, a deploy check or a human answers "is the running
     # daemon on this code" from. `daemon_fingerprint()` samples the DISK, so
@@ -20756,7 +20772,16 @@ def daemon_main(account_num: str, email: str, certdir: Path) -> None:
             done.set()
 
     # A recycle/cc-update TERM runs the same cleanup as an idle teardown.
-    _install_signal_teardown(_teardown)
+    try:
+        _install_signal_teardown(_teardown)
+    finally:
+        # A test's stubbed install replaces nothing: leave no `_note` behind.
+        # An earlier raise needs none of this, it ends the process.
+        for sig, was in previous.items():
+            if signal.getsignal(sig) is _note:
+                signal.signal(sig, was)
+    if noted:
+        signal.raise_signal(noted[0])
 
     # ONCE, off the serving path: two reads a second apart when denied.
     _start_noting_keychain_denial(proxy)
