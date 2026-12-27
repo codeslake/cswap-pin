@@ -7,8 +7,8 @@ behaviours they defend: the wiring can always be removed, a serving pin is
 never torn down, the record is dropped only once the wiring is gone, and no
 failure is reported as a success.
 
-THE HOST'S `pin` IS FAKED (CI's claude-swap has none): the readers of cswap's
-account store and settings this code borrows are a few lines each here. Its
+THE HOST'S `pin` IS FAKED: the readers of cswap's account store and settings
+this code borrows are a few lines each here. Its
 `clear_pin`, `heal`, `run`, `_dead_wired_configs`, `_wiring_present` and
 `clear_wiring` record the call and raise, and the fixture fails the case on any
 record: cswap's copies become calls into this package. Everything else is real:

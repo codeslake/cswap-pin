@@ -413,9 +413,10 @@ the variable out when your shell exports none, and drops an exported one when it
 knows the account (`cswap run N`, or a mapped directory). With a profile of its
 own, or with the variable passed on, it neither repairs nor adds the pin. A
 profile `cswap run` made whose config is already wired still uses the pin: run
-`cswap pin --ensure` before that launch, without `CLAUDE_CONFIG_DIR`, because
-with it the command writes the pinned account into the profile. If the daemon
-cannot come back, that profile stays wired to the dead port.
+`cswap pin --ensure` before that launch. With or without `CLAUDE_CONFIG_DIR`, it
+repairs the pin and leaves the profile's account name and wiring alone. If the
+daemon cannot come back, the variable decides: set, the dead wiring is removed
+from the profile; unset, the profile stays wired to the dead port.
 
 ### Interactive shells
 
@@ -703,7 +704,7 @@ start](#before-you-start-and-if-it-breaks)); `cswap pin --get_certdir` prints
 
 | where | what | after `cswap pin --clear` |
 | :-- | :-- | :-- |
-| `~/.claude.json` `env` (`$CLAUDE_CONFIG_DIR/.claude.json` when that is set) | sets `HTTPS_PROXY`, `https_proxy`, `ALL_PROXY` and `all_proxy` to the pin's loopback address, `NODE_EXTRA_CA_CERTS` to the pin's CA (or to `ca-bundle.pem` when a hop's CA is merged in) and `CSWAP_PIN_PORT` to its port; deletes `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` | the six removed and whatever they replaced restored (a proxy or `NODE_EXTRA_CA_CERTS` you have pointed elsewhere since stays as you set it); the three deleted put back |
+| `~/.claude.json` `env` (`$CLAUDE_CONFIG_DIR/.claude.json` when that is set, except that `--ensure` and the daemon never write into a profile `cswap run` made) | sets `HTTPS_PROXY`, `https_proxy`, `ALL_PROXY` and `all_proxy` to the pin's loopback address, `NODE_EXTRA_CA_CERTS` to the pin's CA (or to `ca-bundle.pem` when a hop's CA is merged in) and `CSWAP_PIN_PORT` to its port; deletes `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` | the six removed and whatever they replaced restored (a proxy or `NODE_EXTRA_CA_CERTS` you have pointed elsewhere since stays as you set it); the three deleted put back |
 | `~/.claude.json` `oauthAccount` | the pinned account's identity, re-asserted by every `--ensure` | the account you are logged in as |
 | `<data>/pin-wiring/<key>.json` | the receipt: `_cswapPinWiredKeys` (what was set), `_cswapPinWiredKeysSaved` (what that replaced), `writtenBy`, and `config` and `port` (a wired receipt names its config file and port) | emptied |
 | `<data>/pin-wiring/.prune-list` | the receipts of settings files that are gone, those that name none and still list wired keys (at any age), and the emptied ones over 7 days old that name none: file name, config (`-` for none), date and number of wired keys. Written once; on its own it removes nothing | left in place; can be deleted with the pin |
@@ -1688,7 +1689,7 @@ S="$(mktemp -d)" && HOME="$S" XDG_DATA_HOME="$S/.local/share" \
          python -m pytest tests -q
 ```
 
-The seam tests ask the host for what not every released claude-swap has, so
+The seam tests ask the host for what the released claude-swap does not have, so
 they are marked `needs_host_seam` and CI excludes them by marker rather than
 skipping them silently.
 

@@ -2096,6 +2096,14 @@ def _watchdog_had_its_turn(certdir: Path, pid: int, fingerprint) -> bool:
     return False
 
 
+def _names_a_run_profile(backup_root: Path) -> bool:
+    """True when ``CLAUDE_CONFIG_DIR`` is a profile `cswap run` made. A process
+    wrapper inherits it, and the pin's account and wiring do not belong there."""
+    folder = os.environ.get("CLAUDE_CONFIG_DIR")
+    return bool(folder) and os.path.realpath(folder).startswith(
+        os.path.join(os.path.realpath(os.path.join(backup_root, "sessions")), ""))
+
+
 def heal(backup_root: Path, identity: dict | None = None,
          lock_timeout: float = _SPLICE_LOCK_S) -> bool:
     """Bring the pin back if it is pinned but not serving. True when it did.
@@ -2159,6 +2167,14 @@ def heal(backup_root: Path, identity: dict | None = None,
     Serialized by the same spawn lock ``ensure_proxy`` takes, so N status lines
     across N sessions elect ONE spawner instead of racing.
     """
+    if _names_a_run_profile(backup_root):
+        # Unset for the whole repair, so every reader, writer and spawn below
+        # agrees on the default login's config.
+        folder = os.environ.pop("CLAUDE_CONFIG_DIR")
+        try:
+            return heal(backup_root, identity, lock_timeout)
+        finally:
+            os.environ["CLAUDE_CONFIG_DIR"] = folder
     backup_root = Path(backup_root)
     certdir = backup_root / "pin-proxy"
     try:
@@ -20529,6 +20545,10 @@ def daemon_main(account_num: str, email: str, certdir: Path) -> None:
     ClaudeAccountSwitcher = require("switcher").ClaudeAccountSwitcher
 
     certdir = Path(certdir)
+    # A daemon an older `--ensure` started from a run profile, and every
+    # successor of it, inherits the variable.
+    if _names_a_run_profile(certdir.parent):
+        del os.environ["CLAUDE_CONFIG_DIR"]
     switcher = ClaudeAccountSwitcher()
     proxy = PinProxy(
         certdir=certdir,
