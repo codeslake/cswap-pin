@@ -6,16 +6,17 @@ account swap.
 
 ## Quick start
 
-1. Install (the commit is on the fork's `feat/pin-package-seam` branch,
-   [realiti4/claude-swap#210](https://github.com/realiti4/claude-swap/pull/210)).
-   This command is the one place the verified pair of versions is stated: the
-   host commit and the `cswap-pin` release it was checked with.
+1. Install claude-swap with its `pin` extra. Until claude-swap 1.9.0 is
+   released that is its `main` at a fixed commit, with the `cswap-pin` release
+   it was checked with. This command is the one place the pair is stated:
 
    ```bash
    uv tool install --force --python 3.12 \
-     "claude-swap[pin] @ git+https://github.com/codeslake/claude-swap@4574691d2491ebdb930cd0009161582501879e0b" \
-     --with cswap-pin==0.1.428
+     "claude-swap[pin] @ git+https://github.com/realiti4/claude-swap@bd4c2217a5a4d44192964e1be6669e7f09c30e67" \
+     --with cswap-pin==0.1.448
    ```
+
+   From 1.9.0 on: `uv tool install --force 'claude-swap[pin]'`.
 
 2. Log in with `claude`, then add that account to cswap with `cswap add`.
    `cswap list` shows the number N it was given.
@@ -51,8 +52,8 @@ package is broken or gone. It:
   shared across machines (below).
 
 It prints `Unpinned the cloud account` (or `No cloud account pinned`) and exits
-0. When Claude Code is holding the config lock it says `re-run once it frees
-up` and exits 1; run it again.
+0. When something is left it says `The pin was not cleared`, names what is left
+and what to do about it, and exits 1.
 
 **A settings file shared across machines.** When `<data>/settings.json` is a
 symlink (for example into a dotfiles repo that several machines link), the pin
@@ -137,23 +138,15 @@ you and the pin added around it:
    is a full CA (`CA:TRUE`, no name constraints) and its private key stays in
    `pin-proxy/ca.key` until you delete it.
 
-**Back to upstream claude-swap.** Run `cswap pin --clear` first, while this
-build is still installed: upstream has no `cswap pin` and nothing that removes
-a wiring. Then reinstall from PyPI, naming the release you want:
-
-```bash
-uv tool install --force --python 3.12 claude-swap==<version>    # e.g. 0.26.0
-```
-
 ## Prerequisites
 
 - **macOS or Linux.** The pin needs POSIX file locks and FIFOs; on Windows
   `cswap pin` refuses.
 - **Not root, unless inside a container.** As root outside one, `cswap pin`
   refuses to run, and `cswap pin --ensure` exits 0 having done nothing.
-- **[uv](https://docs.astral.sh/uv/)**, and **git** for uv to fetch the host
-  from GitHub. `pipx` should take the same arguments, but this was verified
-  with `uv` only.
+- **[uv](https://docs.astral.sh/uv/)**, and, until claude-swap 1.9.0 is
+  released, **git** for uv to fetch it from GitHub. `pipx` should take the same
+  arguments, but this was verified with `uv` only.
 - **Python 3.12 or newer** for the tool. That is claude-swap's floor;
   `cswap-pin` on its own accepts 3.10, but it never runs on its own. uv can
   supply one (see [Install](#install)).
@@ -174,28 +167,22 @@ cswap's account store, rewrites the config cswap already manages, and the
 `cswap pin` command itself lives in the host. Installing `cswap-pin` on its own
 does nothing useful.
 
-**The extra is not on PyPI.** `claude-swap` 0.26.0 publishes only the
-`menubar` extra, so `uv tool install 'claude-swap[pin]'` installs a host with
-no pin in it and exits 0 with a warning. Install the host from the fork that
-carries the extra, at a fixed commit, with this package beside it: the
-command in [Quick start](#quick-start) step 1, which is the one place the
-verified versions are stated.
+The command is in [Quick start](#quick-start) step 1.
 
 ```console
 $ cswap --version
-cswap 1.8.0b1
+cswap 1.9.0b1
 $ cswap pin
 No cloud account pinned
+Desktop follows: off
+Connectors follow pin: off
 ```
 
-- **A commit, not a branch.** The fork's `integration` branch is force-pushed,
-  so a branch name installs whatever it points at that day. The commit above
-  is on the fork's `feat/pin-package-seam` branch, the branch of upstream PR
-  realiti4/claude-swap#210, so it stays fetchable after `integration` is
-  force-pushed; the URL keeps the full SHA because that branch moves when the
-  PR is updated. When you upgrade, change the commit and the `cswap-pin`
-  version together; the pair in Quick start is the one this README was checked
-  against, and the next verified pair is announced there.
+- **Before 1.9.0 the short line gives no pin.** PyPI's claude-swap 1.8.0 has
+  no `pin` extra: uv warns about that and installs it all the same. It also has
+  nothing that removes a pin, so run `cswap pin --clear` before you go back to
+  it. `cswap upgrade` stays on the fixed commit; once 1.9.0 is out, run the
+  short line instead.
 - **`--python 3.12`**, because claude-swap needs 3.12 or newer and without the
   flag uv takes whichever interpreter it finds first. Under a narrowed `PATH`
   that was a 3.11, and the install failed. With the flag uv uses a 3.12 it
@@ -216,23 +203,18 @@ No cloud account pinned
 - **`--force`** replaces an existing `claude-swap` tool, whatever it was
   installed from.
 
-**Do not run a plain `uv tool install 'claude-swap[pin]'` over this**,
-including the one `cswap pin` prints when it cannot import `cswap-pin`. With
-`--force` it replaces the fork with PyPI's 0.26.0, which has no pin (measured:
-`cswap 0.26.0`, and a warning that there is no extra named `pin`). Without
-`--force` it keeps the installed fork but rewrites the tool's record of where
-it came from to PyPI, so a later upgrade comes from there. `cswap upgrade` on
-its own is safe: it runs `uv tool upgrade claude-swap`, which keeps the pinned
-commit (measured: `Nothing to upgrade`).
+**Coming from the fork's build** (`cswap --version` says 1.8.0b1 or older,
+from `codeslake/claude-swap`): run the install line. No `cswap pin --clear` is
+needed first. The pin stays set, the running proxy replaces itself on the same
+port, and a later `cswap pin --clear` gives back the proxy you had (checked
+from 1.8.0b1 with `cswap-pin` 0.1.428).
 
-**Do not run a plain `uv tool install claude-swap` over it either**, the line
-a bootstrap script usually carries. Measured with uv 0.12.18 over an earlier
-install line from Quick start (host `0.27.0b1`): it exits 0, keeps the fork's
-code, rewrites the tool's record to PyPI's `claude-swap`, and uninstalls
-`cswap-pin` and `cryptography` from the tool. The pin can then no longer
-respawn its daemon, and the first `cswap pin --ensure` that finds the daemon
-dead removes the wiring. Re-install only with the `git+...@<sha>` line, and
-make a bootstrap script install claude-swap only when it is missing:
+**Do not run a plain `uv tool install claude-swap` over it**, the line a
+bootstrap script usually carries: it takes `cswap-pin` and `cryptography` out
+of the tool (measured with uv 0.14.0). The pin can then no longer respawn its
+daemon, and the first `cswap pin --ensure` that finds the daemon dead removes
+the wiring. Make a bootstrap script install claude-swap only when it is
+missing:
 
 ```sh
 [ -d "$(uv --color never tool dir)/claude-swap" ] || uv tool install -q claude-swap
@@ -255,9 +237,8 @@ uv tool install --force --python 3.12 --editable '.[pin]'     # from the checkou
 
 ### Upgrading a machine that is already serving
 
-Nothing to do beyond the Quick start install line with the new commit and
-version; the running daemon notices its own code changed and replaces itself,
-on the same port, without dropping anything.
+Nothing to do beyond the install line; the running daemon notices its own code
+changed and replaces itself, on the same port, without dropping anything.
 Measured across a real code change on a live daemon: **68,168 requests, 0
 refused, 0 reset, 0 unanswered**, same port, new pid.
 
@@ -1131,10 +1112,9 @@ its slot reaches that bar. A switch for an `expiring-window`, one away from an
 `overloaded` account or one made by hand moves it to the target.
 
 It is armed by cswap, not by a file here: `autoswitch.strategy` is `dynamic`
-and `autoswitch.cacheAware` is true (the `c` key of the auto-switch screen in
-`cswap tui`), re-read within seconds, so turning it off takes effect without a
-restart. A cswap without the `dynamic` strategy never arms it. The old
-switches, `remoteControl.sessionAffinity` in `settings.json` and the
+and `autoswitch.cacheAware` is true, re-read within seconds, so turning it off
+takes effect without a restart. A cswap without the `dynamic` strategy never
+arms it. The old switches, `remoteControl.sessionAffinity` in `settings.json` and the
 `session-affinity` file in `<data>/pin-proxy/`, no longer arm anything. The
 state is in memory and bounded. A daemon handover carries the bindings
 (conversation id, slot, email, time of its last request: never a token, never a
@@ -1472,12 +1452,10 @@ Its traffic comes through this proxy when the Code tab's `HTTPS_PROXY` names it
 ([not every Desktop does](#when-the-code-tab-does-not-reach-this-proxy)), and
 its User-Agent names the entrypoint (`claude-cli/<ver> (external,
 claude-desktop)`). So, opt-in, the proxy can re-bill it: turn on cswap's
-`pin.desktopFollows` setting (a bool, default `false`). Either of these flips
-it:
+`pin.desktopFollows` setting (a bool, default `false`). This flips it:
 
 ```bash
 cswap pin --desktop on                        # or off
-# or press `d` in the Auto view
 ```
 
 The setting is re-read every 2 seconds, so it reaches a daemon that is already
@@ -1584,8 +1562,7 @@ CSWAP_PIN_CONNECTORS_FOLLOW_PIN=1    # 1/true/on arms it; empty, 0, false, off f
 
 The variable wins over cswap's `pin.connectorsFollowPin` setting (a bool,
 re-read every 2 seconds like `pin.desktopFollows`, so it reaches a daemon that
-is already serving). Set it with `cswap pin --connectors on|off`, or press `o`
-in the Auto view.
+is already serving). Set it with `cswap pin --connectors on|off`.
 
 When Claude Code's own `disableClaudeAiConnectors` setting is true (or
 `ENABLE_CLAUDEAI_MCP_SERVERS` is off) Claude Code never asks for the list or
