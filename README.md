@@ -52,8 +52,8 @@ package is broken or gone. It:
   shared across machines (below).
 
 It prints `Unpinned the cloud account` (or `No cloud account pinned`) and exits
-0. When something is left it says `The pin was not cleared`, names what is left
-and what to do about it, and exits 1.
+0. Any other message comes with exit 1 and says what is left and what to do.
+When Claude Code is holding the config lock, run it again.
 
 **A settings file shared across machines.** When `<data>/settings.json` is a
 symlink (for example into a dotfiles repo that several machines link), the pin
@@ -72,10 +72,6 @@ later from another machine until `cswap pin <account>` runs on this one.
 
 What it does not undo:
 
-- `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` are deleted from
-  that `env` block whenever the pin wires it, and no copy is kept, because each
-  of them replaces a trust store instead of adding to it. Set them again
-  yourself if you had them.
 - The proxy keeps running. A session that is already open had the pin's port
   fixed in its environment when it started, so it keeps going through the
   proxy, now unpinned, and stopping the proxy would cut it. So stop the proxy
@@ -179,16 +175,18 @@ Connectors follow pin: off
 ```
 
 - **Before 1.9.0 the short line gives no pin.** PyPI's claude-swap 1.8.0 has
-  no `pin` extra: uv warns about that and installs it all the same. It also has
-  nothing that removes a pin, so run `cswap pin --clear` before you go back to
-  it. `cswap upgrade` stays on the fixed commit; once 1.9.0 is out, run the
-  short line instead.
+  no `pin` extra: uv warns about that and installs it all the same. So does the
+  line `cswap pin` prints when it cannot import `cswap-pin`
+  (`uv tool install --force --reinstall 'claude-swap[pin]'`): run the Quick
+  start line instead. 1.8.0 also has nothing that removes a pin, so run
+  `cswap pin --clear` before you go back to it. `cswap upgrade` stays on the
+  fixed commit; once 1.9.0 is out, run the short line instead.
 - **`--python 3.12`**, because claude-swap needs 3.12 or newer and without the
   flag uv takes whichever interpreter it finds first. Under a narrowed `PATH`
   that was a 3.11, and the install failed. With the flag uv uses a 3.12 it
-  finds, or downloads one (under `env -i` it downloaded 3.12.14 and the line
-  above installed cleanly). Any 3.12+ works: `--python 3.13`, or a path to an
-  interpreter.
+  finds, or downloads one (under `env -i` it downloaded 3.12.14 and the Quick
+  start line installed cleanly). Any 3.12+ works: `--python 3.13`, or a path to
+  an interpreter.
 - **Already have claude-swap as a uv tool?** If its interpreter is 3.12 or
   newer, reuse it, so whatever already runs `cswap` keeps the same runtime:
 
@@ -207,14 +205,14 @@ Connectors follow pin: off
 from `codeslake/claude-swap`): run the install line. No `cswap pin --clear` is
 needed first. The pin stays set, the running proxy replaces itself on the same
 port, and a later `cswap pin --clear` gives back the proxy you had (checked
-from 1.8.0b1 with `cswap-pin` 0.1.428).
+from 1.8.0b1).
 
-**Do not run a plain `uv tool install claude-swap` over it**, the line a
-bootstrap script usually carries: it takes `cswap-pin` and `cryptography` out
-of the tool (measured with uv 0.14.0). The pin can then no longer respawn its
-daemon, and the first `cswap pin --ensure` that finds the daemon dead removes
-the wiring. Make a bootstrap script install claude-swap only when it is
-missing:
+**Do not run a plain `uv tool install claude-swap` over the pin's install**,
+the line a bootstrap script usually carries: it takes `cswap-pin` and
+`cryptography` out of the tool (measured with uv 0.14.0). The pin can then no
+longer respawn its daemon, and the first `cswap pin --ensure` that finds the
+daemon dead removes the wiring. Make a bootstrap script install claude-swap only
+when it is missing:
 
 ```sh
 [ -d "$(uv --color never tool dir)/claude-swap" ] || uv tool install -q claude-swap
@@ -711,7 +709,7 @@ start](#before-you-start-and-if-it-breaks)); `cswap pin --get_certdir` prints
 
 | where | what | after `cswap pin --clear` |
 | :-- | :-- | :-- |
-| `~/.claude.json` `env` (`$CLAUDE_CONFIG_DIR/.claude.json` when that is set) | sets `HTTPS_PROXY`, `https_proxy`, `ALL_PROXY` and `all_proxy` to the pin's loopback address, `NODE_EXTRA_CA_CERTS` to the pin's CA (or to `ca-bundle.pem` when a hop's CA is merged in) and `CSWAP_PIN_PORT` to its port; deletes `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` | the six removed and whatever they replaced restored (a proxy or `NODE_EXTRA_CA_CERTS` you have pointed elsewhere since stays as you set it); the three deleted stay deleted |
+| `~/.claude.json` `env` (`$CLAUDE_CONFIG_DIR/.claude.json` when that is set) | sets `HTTPS_PROXY`, `https_proxy`, `ALL_PROXY` and `all_proxy` to the pin's loopback address, `NODE_EXTRA_CA_CERTS` to the pin's CA (or to `ca-bundle.pem` when a hop's CA is merged in) and `CSWAP_PIN_PORT` to its port; deletes `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` | the six removed and whatever they replaced restored (a proxy or `NODE_EXTRA_CA_CERTS` you have pointed elsewhere since stays as you set it); the three deleted put back |
 | `~/.claude.json` `oauthAccount` | the pinned account's identity, re-asserted by every `--ensure` | the account you are logged in as |
 | `<data>/pin-wiring/<key>.json` | the receipt: `_cswapPinWiredKeys` (what was set), `_cswapPinWiredKeysSaved` (what that replaced), `writtenBy`, and `config` and `port` (a wired receipt names its config file and port) | emptied |
 | `<data>/pin-wiring/.prune-list` | the receipts of settings files that are gone, those that name none and still list wired keys (at any age), and the emptied ones over 7 days old that name none: file name, config (`-` for none), date and number of wired keys. Written once; on its own it removes nothing | left in place; can be deleted with the pin |
@@ -1352,8 +1350,8 @@ tunnels, so the **socket** moves instead.
   refused, and off macOS.
 - Exactly these commands trigger it: `cswap pin --ensure` (what the rc hook
   runs on every launch) and `cswap pin --heal`, through `heal`'s
-  serving arm (`--ensure` reaches `heal`, never `ensure_proxy`), and `cswap
-  run`, a hand-typed `cswap pin <n>` and the TUI's repair, through
+  serving arm (`--ensure` reaches `heal`, never `ensure_proxy`), `cswap
+  run` and a hand-typed `cswap pin <n>`, through
   `ensure_proxy`. Each finds such a daemon, and when the caller is **not**
   itself refused and sees the daemon's pid (host and container share `$HOME`,
   not pids), starts a **detached helper** (`python -m cswap_pin.proxy
