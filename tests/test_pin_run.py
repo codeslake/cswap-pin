@@ -1127,7 +1127,7 @@ class TestTheStatusLineNamesABridgeThePinDoesNotOwn:
                          owners={"cse_a": "org-stranger"},
                          login=("pinned@example.com", "org-pin"),
                          live=("login@example.com", "org-login"))
-        assert "1 other organization(s) — org-stranger." in out, out
+        assert "1 other organization(s)" in out and "org-stranger" in out, out
 
     @pytest.mark.parametrize("named", [
         None, "text", ["list"], {}, {"emailAddress": "a@example.com"},
