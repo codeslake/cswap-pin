@@ -1351,7 +1351,7 @@ tunnels, so the **socket** moves instead.
 - Exactly these commands trigger it: `cswap pin --ensure` (what the rc hook
   runs on every launch) and `cswap pin --heal`, through `heal`'s
   serving arm (`--ensure` reaches `heal`, never `ensure_proxy`), `cswap
-  run` and a hand-typed `cswap pin <n>`, through
+  run` with the default login and a hand-typed `cswap pin <n>`, through
   `ensure_proxy`. Each finds such a daemon, and when the caller is **not**
   itself refused and sees the daemon's pid (host and container share `$HOME`,
   not pids), starts a **detached helper** (`python -m cswap_pin.proxy
