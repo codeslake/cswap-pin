@@ -253,10 +253,10 @@ claude ──► pin (127.0.0.1:<port>) ──► first hop ──► next hop �
 ```
 
 It learns the chain from the environment of the command that pins, `cswap pin
-N` (and `cswap run`). Run that command from a plain shell, never from inside a
-pinned Claude Code session: the shell there already carries the pin as its
-`HTTPS_PROXY`, and the pin would record itself as its own upstream. Export these
-in that plain shell:
+N` (and `cswap run` with the default login). Run that command from a plain
+shell, never from inside a pinned Claude Code session: the shell there already
+carries the pin as its `HTTPS_PROXY`, and the pin would record itself as its own
+upstream. Export these in that plain shell:
 
 - `HTTPS_PROXY` (or `https_proxy`): the **first** hop, as a URL. `http://`,
   `https://` and `http://user:password@host:port` all work.
@@ -319,17 +319,19 @@ from a shell exporting the outer egress proxy, `upstream.json` holds it as
 N` from the shell that exports the inner cache proxy: when that hop reports
 its own upstream as `https_proxy` on `GET /health`, and the recorded hop
 answers that request with a 4xx, the pin re-records the chain inner first.
-Only a re-pin, or a `cswap run`, from that shell does this; `--ensure` and
-`heal` never re-stamp a non-empty record, and fill an empty one (T2753).
+Only a re-pin, or a `cswap run` with the default login, from that shell does
+this; `--ensure` and `heal` never re-stamp a non-empty record, and fill an empty
+one (T2753).
 
 **Which certificates the pin itself checks.** Through a loopback hop the pin
 does not verify `api.anthropic.com`'s certificate: it trusts the local hop, the
 same way Claude Code trusts that hop's CA. Through a remote hop, or direct, it
 verifies against the system trust store plus the `NODE_EXTRA_CA_CERTS` in its
 own environment, which it inherits from whatever started it: `cswap pin N`,
-`cswap run`, or `cswap pin --ensure`. So for a remote intercepting hop whose CA
-is not in the system store, export `NODE_EXTRA_CA_CERTS` in all three places,
-the launch hooks in [Launching `claude`](#launching-claude) included.
+`cswap run` with the default login, or `cswap pin --ensure`. So for a remote
+intercepting hop whose CA is not in the system store, export
+`NODE_EXTRA_CA_CERTS` in all three places, the launch hooks in [Launching
+`claude`](#launching-claude) included.
 
 ### Using cswap-pin and cache-fix together
 
@@ -405,9 +407,13 @@ port before it unwires. A launch that starts before it finishes uses whatever
 wiring was there; a daemon that comes back comes back on the same port, so
 that session picks it up.
 
-`cswap run` with the default login needs none of this: it repairs the pin itself
-before it execs Claude Code. With a profile of its own it does not go through
-the pin.
+`cswap run` needs none of this when it starts Claude Code with the default login
+and no `CLAUDE_CONFIG_DIR`: it repairs the pin itself before it execs. It leaves
+the variable out when your shell exports none, and drops an exported one when it
+knows the account (`cswap run N`, or a mapped directory). With a profile of its
+own, or with the variable passed on, it neither repairs nor adds the pin. A
+profile whose config is already wired still uses it, so for that one run
+`cswap pin --ensure` with its `CLAUDE_CONFIG_DIR` set.
 
 ### Interactive shells
 
@@ -868,7 +874,7 @@ sessions:
 | hook | reached by | timing |
 | --- | --- | --- |
 | `heal` | `cswap pin --ensure`, the rc hook before every hand-launched `claude` | backgrounded by the rc file, so it can lose the race against the launch it precedes |
-| `ensure_proxy` | `cswap run` with the default login, and a hand-typed `cswap pin <n>` | synchronous, before `execvpe`; a `cswap run` with a profile of its own never reaches it, so that profile is not swept |
+| `ensure_proxy` | a `cswap run` that starts Claude Code without `CLAUDE_CONFIG_DIR`, and a hand-typed `cswap pin <n>` | synchronous, before `execvpe`; a `cswap run` with a profile of its own never reaches it, so that profile is not swept |
 
 Losing that race costs the current launch and nothing else: the pointer a pass
 misses is restamped by the next launch on the machine, and a session that gets
@@ -1680,7 +1686,7 @@ S="$(mktemp -d)" && HOME="$S" XDG_DATA_HOME="$S/.local/share" \
          python -m pytest tests -q
 ```
 
-The seam tests ask the host for what a released claude-swap does not have, so
+The seam tests ask the host for what not every released claude-swap has, so
 they are marked `needs_host_seam` and CI excludes them by marker rather than
 skipping them silently.
 
