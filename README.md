@@ -6,17 +6,11 @@ account swap.
 
 ## Quick start
 
-1. Install claude-swap with its `pin` extra. Until claude-swap 1.9.0 is
-   released that is its `main` at a fixed commit, with the `cswap-pin` release
-   it was checked with. This command is the one place the pair is stated:
+1. Install claude-swap with its `pin` extra:
 
    ```bash
-   uv tool install --force --python 3.12 \
-     "claude-swap[pin] @ git+https://github.com/realiti4/claude-swap@bd4c2217a5a4d44192964e1be6669e7f09c30e67" \
-     --with cswap-pin==0.1.448
+   uv tool install --force --python 3.12 'claude-swap[pin]'
    ```
-
-   From 1.9.0 on: `uv tool install --force 'claude-swap[pin]'`.
 
 2. Log in with `claude`, then add that account to cswap with `cswap add`.
    `cswap list` shows the number N it was given.
@@ -140,9 +134,8 @@ you and the pin added around it:
   `cswap pin` refuses.
 - **Not root, unless inside a container.** As root outside one, `cswap pin`
   refuses to run, and `cswap pin --ensure` exits 0 having done nothing.
-- **[uv](https://docs.astral.sh/uv/)**, and, until claude-swap 1.9.0 is
-  released, **git** for uv to fetch it from GitHub. `pipx` should take the same
-  arguments, but this was verified with `uv` only.
+- **[uv](https://docs.astral.sh/uv/)**. `pipx` should take the same arguments,
+  but this was verified with `uv` only.
 - **Python 3.12 or newer** for the tool. That is claude-swap's floor;
   `cswap-pin` on its own accepts 3.10, but it never runs on its own. uv can
   supply one (see [Install](#install)).
@@ -167,20 +160,13 @@ The command is in [Quick start](#quick-start) step 1.
 
 ```console
 $ cswap --version
-cswap 1.9.0b1
+cswap 1.9.0
 $ cswap pin
 No cloud account pinned
 Desktop follows: off
 Connectors follow pin: off
 ```
 
-- **Before 1.9.0 the short line gives no pin.** PyPI's claude-swap 1.8.0 has
-  no `pin` extra: uv warns about that and installs it all the same. So does the
-  line `cswap pin` prints when it cannot import `cswap-pin`
-  (`uv tool install --force --reinstall 'claude-swap[pin]'`): run the Quick
-  start line instead. 1.8.0 also has nothing that removes a pin, so run
-  `cswap pin --clear` before you go back to it. `cswap upgrade` stays on the
-  fixed commit; once 1.9.0 is out, run the short line instead.
 - **`--python 3.12`**, because claude-swap needs 3.12 or newer and without the
   flag uv takes whichever interpreter it finds first. Under a narrowed `PATH`
   that was a 3.11, and the install failed. With the flag uv uses a 3.12 it
@@ -419,8 +405,9 @@ port before it unwires. A launch that starts before it finishes uses whatever
 wiring was there; a daemon that comes back comes back on the same port, so
 that session picks it up.
 
-`cswap run N` needs none of this: it repairs the pin itself before it execs
-Claude Code.
+`cswap run` with the default login needs none of this: it repairs the pin itself
+before it execs Claude Code. With a profile of its own it does not go through
+the pin.
 
 ### Interactive shells
 
@@ -688,8 +675,7 @@ that is missing or not executable (a wrong path, a deleted `<data>/pin-proxy/`):
 
 `No module named cswap_pin.__main__` from the write command means the installed
 cswap-pin predates it (0.1.339 and earlier have no such command). Install a newer
-one: the Quick start line with `--with cswap-pin` in place of `--with
-cswap-pin==<version>` takes the latest.
+one: the Quick start line takes the latest.
 
 Run the write command again, which recreates the file at mode 755, or remove the
 setting. After an upgrade of the pin, `cswap pin --ensure` rewrites the file by
@@ -882,7 +868,7 @@ sessions:
 | hook | reached by | timing |
 | --- | --- | --- |
 | `heal` | `cswap pin --ensure`, the rc hook before every hand-launched `claude` | backgrounded by the rc file, so it can lose the race against the launch it precedes |
-| `ensure_proxy` | `cswap run`, and a hand-typed `cswap pin <n>` | synchronous, before `execvpe` — but it runs with the DEFAULT profile's environment, so on `cswap run <account>` it sweeps that profile, not the isolated one it is about to launch |
+| `ensure_proxy` | `cswap run` with the default login, and a hand-typed `cswap pin <n>` | synchronous, before `execvpe`; a `cswap run` with a profile of its own never reaches it, so that profile is not swept |
 
 Losing that race costs the current launch and nothing else: the pointer a pass
 misses is restamped by the next launch on the machine, and a session that gets
