@@ -25,7 +25,8 @@ routed with, and the dead wiring it removes only under free config locks, the
 probe driven against real locks) and `splice_live_tier` (the pin account's
 tier in place of a team or enterprise one). `paths`, `claude_locks`,
 `subscription` and `oauth` are the installed claude-swap's; both config getters
-point at scratch files; the host's tier helpers are stand-ins like the rest.
+point at scratch files. The tier rules are this package's own: the fake host
+`pin` has none.
 
 THE FAKE HOST `pin` CARRIES THE ENTRY POINTS THAT MUST NEVER BE CALLED BACK
 (`FORBIDDEN`): once cswap's copies delegate to this package, a call from here
@@ -52,8 +53,6 @@ import cswap_pin.proxy as pin_proxy
 
 FORBIDDEN = ("set_pin", "run", "repin_current", "_warn_if_bridges_disagree",
              "wire_launch_env", "splice_live_tier")
-TIER_KEYS = ("subscriptionType", "rateLimitTier", "subscriptionTypeSource",
-             "subscriptionTypeVerifiedAt")
 
 
 def _record(backup):
@@ -87,22 +86,8 @@ def host(monkeypatch):
 
     real = pin_proxy.require
 
-    def _tier_of(credentials):
-        login = real("oauth").extract_oauth_data(credentials) or {}
-        return {k: login[k] for k in TIER_KEYS if k in login}
-
-    def _with_tier(credentials, tier):
-        data = json.loads(credentials)
-        login = data["claudeAiOauth"]
-        data["claudeAiOauth"] = {
-            **{k: v for k, v in login.items() if k not in TIER_KEYS}, **tier}
-        return json.dumps(data)
-
     pin = types.SimpleNamespace(
         calls=calls,
-        _SEAT_TIERS=("team", "enterprise"),
-        _tier_of=_tier_of,
-        _with_tier=_with_tier,
         _pinned_email_now=lambda sw: _record(sw.backup_dir),
         _safe=lambda exc: re.sub(r"(?<=://)[^/\s@]+@", "***@", str(exc)),
         _config_address=lambda oauth: (
@@ -138,6 +123,13 @@ def _sw(tmp_path, *, account=("2", "user2@example.com", None), kind="oauth"):
     )
 
 
+def _name_in_config(account):
+    """Write the global config (scratch, see conftest) naming ``account``."""
+    email, org = account
+    pin_proxy.require("paths").get_global_config_path().write_text(json.dumps(
+        {"oauthAccount": {"emailAddress": email, "organizationUuid": org}}))
+
+
 def _apply_recording(sw, *, returns=True, raises=None, seen=None):
     """`apply_pin` as the package has it: the record is written FIRST."""
     def apply_pin(switcher, email=None, org_uuid=None, identity=None,
@@ -155,7 +147,7 @@ class TestNothingCallsBackIntoTheHost:
     def test_every_arm_stays_inside_the_package(self, host, tmp_path, monkeypatch,
                                                 capsys):
         sw = _sw(tmp_path)
-        sw._get_current_account = lambda: ("me@example.com", "org-login")
+        _name_in_config(("me@example.com", "org-login"))
         _write_record(sw.backup_dir, "old@example.com", "org-old")
         monkeypatch.setattr(pin_proxy, "load_pin", lambda b: _record(b))
         monkeypatch.setattr(pin_proxy, "observed_bridge_owners",
@@ -1027,12 +1019,16 @@ class TestTheStatusLineNamesABridgeThePinDoesNotOwn:
     the line said "pinned" throughout, until the server answered
     `API Error: 500` on a reattach. The comparison is against the LITERAL
     config identity, which is what Claude Code compares a recorded owner to.
+    `login` is the account the config file names; `live` is what the host
+    answers for the live login, the same account unless given.
     """
 
-    def _show(self, tmp_path, monkeypatch, capsys, *, owners, login, roster=None):
+    def _show(self, tmp_path, monkeypatch, capsys, *, owners, login, roster=None,
+              live=None):
         sw = _sw(tmp_path)
         _write_record(sw.backup_dir, "pinned@example.com", "org-pin")
-        sw._get_current_account = lambda: login
+        _name_in_config(login)
+        sw._get_current_account = lambda: live or login
         if roster:
             sw.current_account_number = lambda: "2"
             sw._get_sequence_data_migrated = lambda: {"accounts": {"2": roster}}
@@ -1113,6 +1109,41 @@ class TestTheStatusLineNamesABridgeThePinDoesNotOwn:
         out = self._show(tmp_path, monkeypatch, capsys,
                          owners={"cse_a": None},
                          login=("login@example.com", "org-login"))
+        assert "do not belong to it" not in out, out
+
+    def test_a_config_naming_the_pin_is_read_whoever_is_logged_in(
+            self, host, tmp_path, monkeypatch, capsys):
+        """Under a pin the config names the pinned account while another
+        login is live. Claude Code compares the pointer with the config."""
+        out = self._show(tmp_path, monkeypatch, capsys,
+                         owners={"cse_a": "org-pin"},
+                         login=("pinned@example.com", "org-pin"),
+                         live=("login@example.com", "org-login"))
+        assert "do not belong to it" not in out, out
+
+    def test_CONTROL_a_third_organization_still_warns_there(
+            self, host, tmp_path, monkeypatch, capsys):
+        out = self._show(tmp_path, monkeypatch, capsys,
+                         owners={"cse_a": "org-stranger"},
+                         login=("pinned@example.com", "org-pin"),
+                         live=("login@example.com", "org-login"))
+        assert "1 other organization(s)" in out and "org-stranger" in out, out
+
+    @pytest.mark.parametrize("named", [
+        None, "text", ["list"], {}, {"emailAddress": "a@example.com"},
+        {"organizationUuid": ""}, {"organizationUuid": ["org-pin"]}])
+    def test_a_config_with_no_organization_is_quiet(
+            self, host, tmp_path, monkeypatch, capsys, named):
+        sw = _sw(tmp_path)
+        _write_record(sw.backup_dir, "pinned@example.com", "org-pin")
+        pin_proxy.require("paths").get_global_config_path().write_text(
+            json.dumps({"oauthAccount": named}))
+        monkeypatch.setattr(pin_proxy, "load_pin", lambda b: _record(b))
+        monkeypatch.setattr(pin_proxy, "observed_bridge_owners",
+                            lambda: {"cse_a": "org-stranger"})
+        assert pin_proxy.pin_run(sw, None) == 0
+        out = capsys.readouterr().out
+        assert "Cloud account (RC/artifacts): pinned@example.com" in out, out
         assert "do not belong to it" not in out, out
 
 
