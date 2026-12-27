@@ -45,6 +45,13 @@ from cswap_pin.proxy import pin_profile_for as _real_pin_profile_for
 
 from conftest import PIN_STAMP, release_only_case, run_cases, short_root
 
+# The host's real config resolvers, saved before the autouse redirect stubs them.
+import claude_swap.paths as _host_paths
+
+_REAL_PATHS = {name: getattr(_host_paths, name) for name in (
+    "get_global_config_path", "get_default_global_config_path",
+    "get_claude_config_home", "get_backup_root")}
+
 # A pid no process can hold, for a record the code under test probes with a
 # real `os.kill(pid, 0)`. A bare 999999 is below this box's pid_max (4194304)
 # and the pid counter wraps through it, so it is sometimes a live process.
@@ -23549,6 +23556,163 @@ def _health_server(body: bytes | None):
     return srv, srv.getsockname()[1]
 
 
+class TestARunProfileIsNeverWired:
+    """A `cswap run` profile's `CLAUDE_CONFIG_DIR` reaches `--ensure` and the
+    daemon (a process wrapper inherits it). Both work on the default login's
+    config and credential store, through the host's real resolvers: a stubbed
+    one hides the bug."""
+
+    PIN = {"emailAddress": "a@example.com", "accountUuid": "uuid-pin"}
+    OWN = {"emailAddress": "own@example.com", "accountUuid": "uuid-own"}
+
+    @staticmethod
+    def _env():
+        """The config folder and the credential store a process would get."""
+        return (os.environ.get("CLAUDE_CONFIG_DIR"),
+                os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"))
+
+    def test_all(self, request, tmp_path_factory):
+        run_cases(self, request, tmp_path_factory)
+
+    def _box(self, tmp_path, monkeypatch, *folder):
+        """A pinned store, the default config, and both variables naming a
+        config of its own under `<root>/<folder>`."""
+        import claude_swap.paths as paths
+        from cswap_pin import proxy as pin_proxy
+
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr(Path, "home", lambda: home)
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+        for name, real in _REAL_PATHS.items():
+            monkeypatch.setattr(paths, name, real)
+        root = paths.get_backup_root()
+        (root / "pin-proxy").mkdir(parents=True)
+        pin_proxy.save_pin(root, "a@example.com", "org-1")
+        (root / "sequence.json").write_text(json.dumps(
+            {"accounts": {"1": {"email": "a@example.com"}}}))
+        default = home / ".claude.json"
+        default.write_text("{}")
+        relocated = root.joinpath(*folder)
+        relocated.mkdir(parents=True)
+        (relocated / ".claude.json").write_text(
+            json.dumps({"oauthAccount": self.OWN}))
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(relocated))
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", str(relocated))
+        seen = []
+
+        def spawn(*a):
+            seen.append(self._env())
+            return 1
+
+        monkeypatch.setattr(pin_proxy, "_spawn_daemon", spawn)
+        return root, default, relocated, seen
+
+    def _left_alone(self, root, default, profile, seen, named):
+        from cswap_pin import proxy as pin_proxy
+
+        before = (profile / ".claude.json").read_bytes()
+        assert pin_proxy.heal(root, identity=self.PIN) is True
+        assert (profile / ".claude.json").read_bytes() == before, (
+            "the pin was written into a `cswap run` profile")
+        wrote = json.loads(default.read_text())
+        assert wrote["oauthAccount"] == self.PIN
+        assert wrote["env"]["CSWAP_PIN_PORT"] == "1"
+        assert seen == [(None, None)], "the daemon would inherit the profile"
+        assert self._env() == (named, str(profile))
+
+    def case_a_run_profile_is_left_alone(self, tmp_path, monkeypatch):
+        root, default, profile, seen = self._box(
+            tmp_path, monkeypatch, "sessions", "1-a-example-com")
+        self._left_alone(root, default, profile, seen, str(profile))
+
+    def case_a_symlink_to_a_run_profile_is_one(self, tmp_path, monkeypatch):
+        root, default, profile, seen = self._box(
+            tmp_path, monkeypatch, "sessions", "1-a-example-com")
+        link = tmp_path / "link"
+        link.symlink_to(profile, target_is_directory=True)
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(link))
+        self._left_alone(root, default, profile, seen, str(link))
+
+    def case_the_variable_is_back_after_an_early_return_and_a_raise(
+        self, tmp_path, monkeypatch
+    ):
+        from cswap_pin import proxy as pin_proxy
+
+        root, _, profile, _ = self._box(
+            tmp_path, monkeypatch, "sessions", "1-a-example-com")
+
+        def boom():
+            raise RuntimeError("broken")
+
+        monkeypatch.setattr(pin_proxy, "daemon_fingerprint", boom)
+        with pytest.raises(RuntimeError):
+            pin_proxy.heal(root, identity=self.PIN)
+        assert self._env() == (str(profile), str(profile))
+        (root / "settings.json").write_text("{}")
+        assert pin_proxy.heal(root, identity=self.PIN) is False
+        assert self._env() == (str(profile), str(profile))
+        # One that was not set is not invented on the way out.
+        monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+        assert pin_proxy.heal(root, identity=self.PIN) is False
+        assert self._env() == (str(profile), None)
+
+    def case_CONTROL_any_other_config_dir_is_wired(self, tmp_path, monkeypatch):
+        from cswap_pin import proxy as pin_proxy
+
+        # A sibling that only shares the prefix of `sessions`.
+        root, default, own, seen = self._box(
+            tmp_path, monkeypatch, "sessions-mine", "profile")
+        assert pin_proxy.heal(root, identity=self.PIN) is True
+        wrote = json.loads((own / ".claude.json").read_text())
+        assert wrote["oauthAccount"] == self.PIN
+        assert wrote["env"]["CSWAP_PIN_PORT"] == "1"
+        assert default.read_text() == "{}"
+        assert seen == [(str(own), str(own))]
+
+    def _daemon_sees(self, monkeypatch, root):
+        """Both variables as `daemon_main`'s switcher and proxy find them."""
+        import claude_swap.switcher
+        from cswap_pin import proxy as pin_proxy
+
+        seen = []
+
+        class _Reached(Exception):
+            pass
+
+        def switcher():
+            seen.append(self._env())
+
+        def proxy(**kw):
+            seen.append(self._env())
+            raise _Reached
+
+        monkeypatch.setattr(claude_swap.switcher, "ClaudeAccountSwitcher", switcher)
+        monkeypatch.setattr(pin_proxy, "PinProxy", proxy)
+        monkeypatch.setattr(pin_proxy, "make_pin_token_provider", lambda *a: None)
+        monkeypatch.setattr(pin_proxy, "_cap_malloc_arenas", lambda: None)
+        monkeypatch.setattr(pin_proxy, "_raise_nofile_soft_limit", lambda: None)
+        with pytest.raises(_Reached):
+            pin_proxy.daemon_main("1", "a@example.com", root / "pin-proxy")
+        return seen
+
+    def case_a_daemon_born_from_a_run_profile_drops_it(
+        self, tmp_path, monkeypatch
+    ):
+        """An older `--ensure` started the running daemon with the variable,
+        and each successor inherits it."""
+        root, _, _, _ = self._box(
+            tmp_path, monkeypatch, "sessions", "1-a-example-com")
+        assert self._daemon_sees(monkeypatch, root) == [(None, None)] * 2
+
+    def case_CONTROL_a_daemon_keeps_any_other_config_dir(
+        self, tmp_path, monkeypatch
+    ):
+        root, _, own, _ = self._box(tmp_path, monkeypatch, "mine")
+        assert self._daemon_sees(monkeypatch, root) == [(str(own), str(own))] * 2
+
+
 class TestHealRestoresWithoutRestart:
     """A repaired pin must come back on the SAME port, with no session restart.
 
@@ -41398,7 +41562,8 @@ class TestAParkedHolderReplacesAWedgedSuccessorThroughRealProcesses:
                          else None)(t.serving()), 40)
             assert int(late["port"]) == t.port, "the port moved"
             assert t.daemon in pp._pin_daemon_pids(t.certdir), (
-                "the port was served only after the predecessor exited")
+                "the port was served only after the predecessor exited\n"
+                + t.log())
             rest = t.finish()
             assert rest.endswith(b"second\r\n0\r\n\r\n"), (
                 f"the held reply was cut: {rest!r}\n{t.log()}")
@@ -42051,8 +42216,8 @@ def test_the_host_has_every_hook_session_affinity_reads():
     assert not missing, f"the host lacks what session affinity reads: {missing}"
 
 
-# `needs_host_seam`: these ask the host for what a released claude-swap does not
-# have. The publish gate installs the released host on purpose (the world a
+# `needs_host_seam`: a marked test asks the host for what a released claude-swap
+# does not have. The publish gate installs the released host on purpose (the world a
 # `pip install cswap-pin` user is in), so they would fail there for a reason
 # that is not a defect in this package. Marked rather than skipped inside the
 # tests: the workflow's `-m "not needs_host_seam"` is visible in the log, where
@@ -42076,7 +42241,6 @@ def test_the_host_has_the_strategy_bar_hook():
 
 # The host fakes of `pin_state`, `clear_pin`, `heal_pin` and the menu accept any
 # call, so a rename passes there. Bound here as the pin calls them.
-@pytest.mark.needs_host_seam
 def test_the_host_has_the_readers_the_pin_borrows():
     import inspect
 
@@ -42094,7 +42258,6 @@ def test_the_host_has_the_readers_the_pin_borrows():
 # What `command` calls on the host, with what `switch_on` and `set_switch` read
 # and write its two switches with. Its tests fake `pin`, `printer` and the
 # switcher, so the signatures are bound here.
-@pytest.mark.needs_host_seam
 def test_the_host_has_what_command_calls():
     import inspect
 
@@ -42117,7 +42280,6 @@ def test_the_host_has_what_command_calls():
 
 # What `launch_env` and `splice_live_tier` ask of the host that their tests
 # fake. A rename passes there, and the splice stops at its "skipped" warning.
-@pytest.mark.needs_host_seam
 def test_the_host_has_what_the_tier_splice_calls():
     import inspect
 
@@ -42142,8 +42304,7 @@ class TestThePinStateVerb:
     and OK is a served can_pin=true daemon, or nothing served with no pin
     recorded now. A pin recorded with nothing served is NOT-OK.
 
-    The host's `pin` is faked: CI installs the released claude-swap, which has
-    no `claude_swap.pin`.
+    The host's `pin` is faked.
     """
 
     def _sw(self, tmp_path):
@@ -42453,6 +42614,42 @@ def test_daemon_main_caps_the_arenas_before_anything_else(monkeypatch, tmp_path)
     with pytest.raises(RuntimeError):
         pp.daemon_main("1", "a@b.c", tmp_path)
     assert calls == ["cap", "nofile"]
+
+
+@pytest.mark.parametrize("wiring", ["returns", "raises"])
+def test_a_term_between_the_publish_and_the_teardown_is_not_lost(
+        tmp_path, wiring):
+    """The record is published before `_teardown` exists, so a holder that
+    retires a daemon can TERM it in between. By default action that ended it
+    with no drain, cutting its held replies. The TERM must reach the teardown;
+    and when `daemon_main` raises instead, the process must still end."""
+    import subprocess
+    import sys
+
+    from cswap_pin import proxy as pp
+
+    code = (
+        "import os, signal, sys, time\n"
+        "from pathlib import Path\n"
+        "from cswap_pin import proxy as p\n"
+        "def wire(port, certdir):\n"
+        "    os.kill(os.getpid(), signal.SIGTERM)\n"
+        "    time.sleep(0.2)\n"
+        "    assert sys.argv[2] == 'returns', 'wiring failed'\n"
+        "p.ensure_wired_to = wire\n"
+        "p.daemon_main('1', 'a@b.c', Path(sys.argv[1]))\n")
+    env = dict(os.environ, HOME=str(tmp_path / "home"),
+               PYTHONPATH=str(Path(pp.__file__).parents[1]))
+    out = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path / "pin-proxy"), wiring],
+        env=env, capture_output=True, text=True, timeout=60)
+    if wiring == "raises":
+        assert out.returncode == 1 and "wiring failed" in out.stderr, (
+            out.returncode, out.stderr)
+        return
+    assert out.returncode == 0, (out.returncode, out.stderr)
+    assert "stopping (signal SIGTERM)" in out.stderr, out.stderr
+    assert "drained, " in out.stderr, out.stderr
 
 
 def _a_kept_body():

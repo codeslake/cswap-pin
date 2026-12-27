@@ -2096,6 +2096,22 @@ def _watchdog_had_its_turn(certdir: Path, pid: int, fingerprint) -> bool:
     return False
 
 
+def _names_a_run_profile(backup_root: Path) -> bool:
+    """True when ``CLAUDE_CONFIG_DIR`` is a profile `cswap run` made. A process
+    wrapper inherits it, and the pin's account and wiring do not belong there."""
+    folder = os.environ.get("CLAUDE_CONFIG_DIR")
+    return bool(folder) and os.path.realpath(folder).startswith(
+        os.path.join(os.path.realpath(os.path.join(backup_root, "sessions")), ""))
+
+
+def _drop_run_profile_env() -> dict[str, str]:
+    """Unset a run profile's config folder and the credential store Claude Code
+    exports to its shells, so the two name one login. Returns what was set."""
+    return {name: os.environ.pop(name)
+            for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR")
+            if name in os.environ}
+
+
 def heal(backup_root: Path, identity: dict | None = None,
          lock_timeout: float = _SPLICE_LOCK_S) -> bool:
     """Bring the pin back if it is pinned but not serving. True when it did.
@@ -2159,6 +2175,14 @@ def heal(backup_root: Path, identity: dict | None = None,
     Serialized by the same spawn lock ``ensure_proxy`` takes, so N status lines
     across N sessions elect ONE spawner instead of racing.
     """
+    if _names_a_run_profile(backup_root):
+        # Unset for the whole repair, so every reader, writer and spawn below
+        # agrees on the default login's config and credential store.
+        dropped = _drop_run_profile_env()
+        try:
+            return heal(backup_root, identity, lock_timeout)
+        finally:
+            os.environ.update(dropped)
     backup_root = Path(backup_root)
     certdir = backup_root / "pin-proxy"
     try:
@@ -20529,6 +20553,10 @@ def daemon_main(account_num: str, email: str, certdir: Path) -> None:
     ClaudeAccountSwitcher = require("switcher").ClaudeAccountSwitcher
 
     certdir = Path(certdir)
+    # A daemon an older `--ensure` started from a run profile, and every
+    # successor of it, inherits the variables.
+    if _names_a_run_profile(certdir.parent):
+        _drop_run_profile_env()
     switcher = ClaudeAccountSwitcher()
     proxy = PinProxy(
         certdir=certdir,
@@ -20556,6 +20584,22 @@ def daemon_main(account_num: str, email: str, certdir: Path) -> None:
             "socket: leaving without binding, the daemon above replaces us")
         return
     proxy.start()
+    # ABLE TO TAKE A TERM BEFORE WE PUBLISH. A holder retires a daemon as soon
+    # as the record below names its successor, so a TERM can arrive before
+    # `_teardown` exists, and its default action ends us with no drain, cutting
+    # held replies. Note it, and raise it again once the teardown is installed.
+    # Not a signal mask: the server threads already run, and children inherit it.
+    noted: list[int] = []
+
+    def _note(signum, frame):
+        noted.append(signum)
+
+    previous = {}
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            previous[sig] = signal.signal(sig, _note)
+        except (ValueError, OSError):
+            pass  # not on the main thread (tests), as in the install below
     # `_OWN_FINGERPRINT`, NOT a fresh read. This record is an IDENTITY — it is
     # what `runtime_health`, a deploy check or a human answers "is the running
     # daemon on this code" from. `daemon_fingerprint()` samples the DISK, so
@@ -20728,7 +20772,16 @@ def daemon_main(account_num: str, email: str, certdir: Path) -> None:
             done.set()
 
     # A recycle/cc-update TERM runs the same cleanup as an idle teardown.
-    _install_signal_teardown(_teardown)
+    try:
+        _install_signal_teardown(_teardown)
+    finally:
+        # A test's stubbed install replaces nothing: leave no `_note` behind.
+        # An earlier raise needs none of this, it ends the process.
+        for sig, was in previous.items():
+            if signal.getsignal(sig) is _note:
+                signal.signal(sig, was)
+    if noted:
+        signal.raise_signal(noted[0])
 
     # ONCE, off the serving path: two reads a second apart when denied.
     _start_noting_keychain_denial(proxy)
