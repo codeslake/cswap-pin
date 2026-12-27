@@ -414,10 +414,11 @@ knows the account (`cswap run N`, or a mapped directory). With a profile of its
 own, or with the variable passed on, it neither repairs nor adds the pin. A
 profile `cswap run` made whose config is already wired still uses the pin: run
 `cswap pin --ensure` before that launch. It repairs the pin and never writes the
-pin's account or wiring into that profile. With `CLAUDE_CONFIG_DIR` naming the
-profile, it removes a wiring there whose port no longer answers, and that launch
-then runs without the pin. Without the variable, such a profile stays wired to
-the dead port.
+pin's account or wiring into that profile. From such a profile `--ensure` works
+on `~/.claude.json`, not on a `CLAUDE_CONFIG_DIR` your shell exported before
+`cswap run` replaced it. With `CLAUDE_CONFIG_DIR` naming the profile, it removes
+a wiring there whose port no longer answers, and that launch then runs without
+the pin. Without the variable, such a profile stays wired to the dead port.
 
 ### Interactive shells
 
@@ -443,10 +444,11 @@ exec "$@"        # or: exec claude ...
 ```
 
 A daemon that `--ensure` starts inherits this launcher's environment, except a
-`CLAUDE_CONFIG_DIR` that names a `cswap run` profile. That daemon needs `cswap`
-on the launcher's `PATH` (`uv tool dir --bin` prints where uv put it) and, if your
-chain needs them, the same `NODE_EXTRA_CA_CERTS` and `CSWAP_PIN_ALLOW_DIRECT`
-you pin with.
+`CLAUDE_CONFIG_DIR` that names a `cswap run` profile and any
+`CLAUDE_SECURESTORAGE_CONFIG_DIR` beside it. That daemon needs `cswap` on the
+launcher's `PATH` (`uv tool dir --bin` prints where uv put it) and, if your chain
+needs them, the same `NODE_EXTRA_CA_CERTS` and `CSWAP_PIN_ALLOW_DIRECT` you pin
+with.
 
 **Not from a systemd service's `ExecStart`.** A daemon that `--ensure` starts
 there joins that unit's cgroup, and with the default `KillMode=control-group`

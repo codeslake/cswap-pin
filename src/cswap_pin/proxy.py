@@ -2104,6 +2104,14 @@ def _names_a_run_profile(backup_root: Path) -> bool:
         os.path.join(os.path.realpath(os.path.join(backup_root, "sessions")), ""))
 
 
+def _drop_run_profile_env() -> dict[str, str]:
+    """Unset a run profile's config folder and the credential store Claude Code
+    exports to its shells, so the two name one login. Returns what was set."""
+    return {name: os.environ.pop(name)
+            for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR")
+            if name in os.environ}
+
+
 def heal(backup_root: Path, identity: dict | None = None,
          lock_timeout: float = _SPLICE_LOCK_S) -> bool:
     """Bring the pin back if it is pinned but not serving. True when it did.
@@ -2169,12 +2177,12 @@ def heal(backup_root: Path, identity: dict | None = None,
     """
     if _names_a_run_profile(backup_root):
         # Unset for the whole repair, so every reader, writer and spawn below
-        # agrees on the default login's config.
-        folder = os.environ.pop("CLAUDE_CONFIG_DIR")
+        # agrees on the default login's config and credential store.
+        dropped = _drop_run_profile_env()
         try:
             return heal(backup_root, identity, lock_timeout)
         finally:
-            os.environ["CLAUDE_CONFIG_DIR"] = folder
+            os.environ.update(dropped)
     backup_root = Path(backup_root)
     certdir = backup_root / "pin-proxy"
     try:
@@ -20546,9 +20554,9 @@ def daemon_main(account_num: str, email: str, certdir: Path) -> None:
 
     certdir = Path(certdir)
     # A daemon an older `--ensure` started from a run profile, and every
-    # successor of it, inherits the variable.
+    # successor of it, inherits the variables.
     if _names_a_run_profile(certdir.parent):
-        del os.environ["CLAUDE_CONFIG_DIR"]
+        _drop_run_profile_env()
     switcher = ClaudeAccountSwitcher()
     proxy = PinProxy(
         certdir=certdir,

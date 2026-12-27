@@ -23559,16 +23559,23 @@ def _health_server(body: bytes | None):
 class TestARunProfileIsNeverWired:
     """A `cswap run` profile's `CLAUDE_CONFIG_DIR` reaches `--ensure` and the
     daemon (a process wrapper inherits it). Both work on the default login's
-    config, through the host's real resolvers: a stubbed one hides the bug."""
+    config and credential store, through the host's real resolvers: a stubbed
+    one hides the bug."""
 
     PIN = {"emailAddress": "a@example.com", "accountUuid": "uuid-pin"}
     OWN = {"emailAddress": "own@example.com", "accountUuid": "uuid-own"}
+
+    @staticmethod
+    def _env():
+        """The config folder and the credential store a process would get."""
+        return (os.environ.get("CLAUDE_CONFIG_DIR"),
+                os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"))
 
     def test_all(self, request, tmp_path_factory):
         run_cases(self, request, tmp_path_factory)
 
     def _box(self, tmp_path, monkeypatch, *folder):
-        """A pinned store, the default config, and `CLAUDE_CONFIG_DIR` naming a
+        """A pinned store, the default config, and both variables naming a
         config of its own under `<root>/<folder>`."""
         import claude_swap.paths as paths
         from cswap_pin import proxy as pin_proxy
@@ -23592,10 +23599,11 @@ class TestARunProfileIsNeverWired:
         (relocated / ".claude.json").write_text(
             json.dumps({"oauthAccount": self.OWN}))
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(relocated))
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", str(relocated))
         seen = []
 
         def spawn(*a):
-            seen.append(os.environ.get("CLAUDE_CONFIG_DIR"))
+            seen.append(self._env())
             return 1
 
         monkeypatch.setattr(pin_proxy, "_spawn_daemon", spawn)
@@ -23611,8 +23619,8 @@ class TestARunProfileIsNeverWired:
         wrote = json.loads(default.read_text())
         assert wrote["oauthAccount"] == self.PIN
         assert wrote["env"]["CSWAP_PIN_PORT"] == "1"
-        assert seen == [None], "the daemon would inherit the profile"
-        assert os.environ["CLAUDE_CONFIG_DIR"] == named
+        assert seen == [(None, None)], "the daemon would inherit the profile"
+        assert self._env() == (named, str(profile))
 
     def case_a_run_profile_is_left_alone(self, tmp_path, monkeypatch):
         root, default, profile, seen = self._box(
@@ -23641,10 +23649,14 @@ class TestARunProfileIsNeverWired:
         monkeypatch.setattr(pin_proxy, "daemon_fingerprint", boom)
         with pytest.raises(RuntimeError):
             pin_proxy.heal(root, identity=self.PIN)
-        assert os.environ["CLAUDE_CONFIG_DIR"] == str(profile)
+        assert self._env() == (str(profile), str(profile))
         (root / "settings.json").write_text("{}")
         assert pin_proxy.heal(root, identity=self.PIN) is False
-        assert os.environ["CLAUDE_CONFIG_DIR"] == str(profile)
+        assert self._env() == (str(profile), str(profile))
+        # One that was not set is not invented on the way out.
+        monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+        assert pin_proxy.heal(root, identity=self.PIN) is False
+        assert self._env() == (str(profile), None)
 
     def case_CONTROL_any_other_config_dir_is_wired(self, tmp_path, monkeypatch):
         from cswap_pin import proxy as pin_proxy
@@ -23657,10 +23669,10 @@ class TestARunProfileIsNeverWired:
         assert wrote["oauthAccount"] == self.PIN
         assert wrote["env"]["CSWAP_PIN_PORT"] == "1"
         assert default.read_text() == "{}"
-        assert seen == [str(own)]
+        assert seen == [(str(own), str(own))]
 
     def _daemon_sees(self, monkeypatch, root):
-        """``CLAUDE_CONFIG_DIR`` as `daemon_main`'s switcher and proxy find it."""
+        """Both variables as `daemon_main`'s switcher and proxy find them."""
         import claude_swap.switcher
         from cswap_pin import proxy as pin_proxy
 
@@ -23670,10 +23682,10 @@ class TestARunProfileIsNeverWired:
             pass
 
         def switcher():
-            seen.append(os.environ.get("CLAUDE_CONFIG_DIR"))
+            seen.append(self._env())
 
         def proxy(**kw):
-            seen.append(os.environ.get("CLAUDE_CONFIG_DIR"))
+            seen.append(self._env())
             raise _Reached
 
         monkeypatch.setattr(claude_swap.switcher, "ClaudeAccountSwitcher", switcher)
@@ -23692,13 +23704,13 @@ class TestARunProfileIsNeverWired:
         and each successor inherits it."""
         root, _, _, _ = self._box(
             tmp_path, monkeypatch, "sessions", "1-a-example-com")
-        assert self._daemon_sees(monkeypatch, root) == [None, None]
+        assert self._daemon_sees(monkeypatch, root) == [(None, None)] * 2
 
     def case_CONTROL_a_daemon_keeps_any_other_config_dir(
         self, tmp_path, monkeypatch
     ):
         root, _, own, _ = self._box(tmp_path, monkeypatch, "mine")
-        assert self._daemon_sees(monkeypatch, root) == [str(own), str(own)]
+        assert self._daemon_sees(monkeypatch, root) == [(str(own), str(own))] * 2
 
 
 class TestHealRestoresWithoutRestart:
