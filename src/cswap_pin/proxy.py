@@ -11280,9 +11280,9 @@ def _warn_if_bridges_disagree(switcher) -> None:
     # now signed in so CC's own comparison agrees and it REATTACHES instead of
     # minting. This sentence asks the reattach question, and CC answers it by
     # comparing the stored pointer to `.claude.json`'s `oauthAccount` -- never
-    # to the pin. The file is read here, not asked of cswap, whose
-    # `_get_current_account` answers whose LOGIN is live: under a pin that is
-    # another account than the one the field names.
+    # to the pin. The file is read here, not asked of cswap: a newer cswap's
+    # `_get_current_account` answers whose LOGIN is live, and under a pin that
+    # is another account than the one the field names.
     named = _config_account()
     live_org = named.get("organizationUuid") if isinstance(named, dict) else None
     if not isinstance(live_org, str) or not live_org:
