@@ -56,7 +56,7 @@ every later frame pass through unchanged, and compression is left
 unnegotiated there so the message stays readable. When there is nothing to swap
 (the pin is the active account, or no pinned token can be minted) the host is
 tunnelled blind, as before. The MITM leaf carries both names (and
-`mcp-proxy.anthropic.com`, [below](desktop-and-connectors.md#claudeai-connectors-follow-the-pin-opt-in)),
+`mcp-proxy.anthropic.com`, [opt-in](desktop-and-connectors.md#claudeai-connectors-follow-the-pin-opt-in)),
 so an existing install gets a new leaf under the same CA on its next start.
 
 ### Remote Control has two front doors, and they own sessions differently
