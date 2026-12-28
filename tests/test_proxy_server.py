@@ -8,6 +8,7 @@ original on everything else.
 from __future__ import annotations
 
 import contextlib
+import datetime
 import gzip
 import errno
 import hashlib
@@ -26650,16 +26651,106 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
             r"  ua=claude-code/2.1.290", other), other
 
 
+def _iso(ts):
+    return datetime.datetime.fromtimestamp(
+        ts, datetime.timezone.utc).isoformat()
+
+
+def _epoch(at):
+    return (datetime.datetime.fromisoformat(at).timestamp()
+            if isinstance(at, str) else at)
+
+
+class _FileLock:
+    """cswap's `locking.FileLock`, as far as a probe of a held lock goes."""
+
+    def __init__(self, path, timeout=10.0):
+        self.path, self.fd = path, None
+
+    def acquire(self):
+        import fcntl
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        self.fd = fd
+        return True
+
+    def release(self):
+        os.close(self.fd)
+
+
+def _windows(usage, models=()):
+    """Upstream `relevant_windows`, which the installed claude-swap may
+    predate: a `rejected` reading is a window at 100%."""
+    if not isinstance(usage, dict):
+        return []
+    out = [(label, float(usage[key]["pct"]), usage[key].get("resets_at"))
+           for key, label in (("five_hour", "5h"), ("seven_day", "7d"))
+           if key in usage]
+    wanted = {m.lower() for m in models}
+    out += [(w["name"], float(w["pct"]), w.get("resets_at"))
+            for w in usage.get("scoped", ())
+            if "all" in wanted or w["name"].lower() in wanted]
+    if "rejected" in usage:
+        out.append(("rejected", 100.0, usage["rejected"].get("resets_at")))
+    return out
+
+
+def _headroom(usage, models=()):
+    pcts = [pct for _, pct, _ in _windows(usage, models)]
+    return 100.0 - max(pcts) if pcts else None
+
+
+_JSON_KEYS = {"five_hour": "fiveHour", "seven_day": "sevenDay"}
+
+
+def _window_json(w, back=False):
+    out = {"pct": w["pct"],
+           ("resets_at" if back else "resetsAt"):
+           w.get("resetsAt" if back else "resets_at")}
+    if "name" in w:
+        out["name"] = w["name"]
+    return out
+
+
+def _usage_to_json(usage):
+    out = {_JSON_KEYS[k]: _window_json(w)
+           for k, w in usage.items() if k in _JSON_KEYS}
+    if "scoped" in usage:
+        out["scoped"] = [_window_json(w) for w in usage["scoped"]]
+    if "rejected" in usage:
+        out["rejected"] = {"resetsAt": usage["rejected"].get("resets_at")}
+    return out
+
+
+def _usage_from_json(usage):
+    out = {k: _window_json(usage[j], back=True)
+           for k, j in _JSON_KEYS.items() if j in usage}
+    if "scoped" in usage:
+        out["scoped"] = [_window_json(w, back=True) for w in usage["scoped"]]
+    if "rejected" in usage:
+        out["rejected"] = {"resets_at": usage["rejected"]["resetsAt"]}
+    return out
+
+
 class _RescueHost:
     """A fake cswap, and the API in front of it: accounts with a bearer, full
     or refused, and a live one that moves. ``flavour`` is what the host
     offers the pin: ``switch`` is today's `switch()`, ``report`` is only
     `autoswitch.report_reply` with a toy engine behind it (``auto`` off: it
-    moves nothing), and a `switch()` that must never be called."""
+    moves nothing), and a `switch()` that must never be called. ``handed`` is
+    upstream cswap: no `report_reply`, entries with no `walled` and a
+    `decision_value()` that takes nothing, a `transfer.import_usage`, and an
+    engine (``auto`` off: none runs) that holds the LIVE lock, moves on what
+    was imported and records it in its state file."""
 
     def __init__(self, monkeypatch, flavour, slots=3, auto=True):
         from cswap_pin import proxy as pp
 
+        self.flavour = flavour
         self.live = "1"
         self.nums = [str(n) for n in range(1, slots + 1)]
         self.full = {}  # slot -> the reset its wall names: the API's truth
@@ -26715,11 +26806,13 @@ class _RescueHost:
                 raise AssertionError("switch() on a host with report_reply")
 
         poll_policy = types.SimpleNamespace(
-            parse_reset_ts=lambda r: r,
+            parse_reset_ts=_epoch,
             limiting_reset_ts=lambda u, models=(): max(
-                (r for _, pct, r in pp.oauth.relevant_windows(u, models)
-                 if pct >= 100.0), default=None))
+                (_epoch(r) for _, pct, r
+                 in pp.oauth.relevant_windows(u, models)
+                 if pct >= 100.0 and r is not None), default=None))
         report = flavour == "report"
+        handed = flavour == "handed"
         modules = {
             "switcher": types.SimpleNamespace(
                 ClaudeAccountSwitcher=_NoSwitch if report else _Switcher),
@@ -26727,6 +26820,8 @@ class _RescueHost:
             "autoswitch": types.SimpleNamespace(
                 **({"report_reply": self.report_reply} if report else {})),
         }
+        if handed:
+            self._upstream(monkeypatch, modules, _NoSwitch)
         monkeypatch.setattr(
             pp, "require",
             lambda name: modules.get(name, types.SimpleNamespace()))
@@ -26737,6 +26832,93 @@ class _RescueHost:
             memo.clear()
         monkeypatch.setattr(pp, "_fleet_exhausted", pp._FLEET_OPEN)
         monkeypatch.setattr(pp, "_log_lifecycle", self.log.append)
+
+    def _upstream(self, monkeypatch, modules, no_switch):
+        """The ``handed`` flavour's modules, over ``no_switch``."""
+        import weakref
+
+        from cswap_pin import proxy as pp
+
+        host = self
+        tmp = tempfile.TemporaryDirectory()
+        weakref.finalize(self, tmp.cleanup)
+        self.backup = Path(tmp.name)
+        self.state = self.backup / "autoswitch_state.json"
+        self.stored = {}  # slot -> the reading `import_usage` left there
+        self.scoped = {}  # slot -> what its Fable week reads
+        self.docs = []  # (document, hold_s)
+        self.model = None  # `autoswitch.model`
+        self.after_store = lambda: None
+        if self.auto:
+            lock = _FileLock(self.backup / ".auto-live.lock")
+            assert lock.acquire()
+            weakref.finalize(self, lock.release)
+
+        class _Upstream(no_switch):
+            backup_dir = host.backup
+
+            def _get_sequence_data(self):
+                return {"accounts": {
+                    n: {"email": f"acct-{n}@example.com"} for n in host.nums}}
+
+            def read_account_credentials(self, num, email):
+                return json.dumps({"claudeAiOauth": {
+                    "accessToken": host.token(num),
+                    "expiresAt": 4102444800000}})
+
+        def _import_usage(switcher, path, hold_s=None):
+            assert isinstance(switcher, _Upstream)
+            doc = json.loads(Path(path).read_text())
+            host.docs.append((doc, hold_s))
+            (row,) = doc["accounts"]
+            num = row["email"].split("@")[0][len("acct-"):]
+            host.reports.append((num, "handed", None, None))
+            time.sleep(host.slow)
+            if host.hold is not None:
+                host.hold.wait(10)
+            if host.raises is not None:
+                raise host.raises
+            host.stored[num] = _usage_from_json(row["usage"])
+            host.barred.add(num)
+            host.after_store()
+            if host.auto and num == host.live:
+                threading.Thread(target=host._engine, daemon=True).start()
+
+        modules["switcher"] = types.SimpleNamespace(
+            ClaudeAccountSwitcher=_Upstream)
+        modules["autoswitch"] = types.SimpleNamespace()
+        modules["transfer"] = types.SimpleNamespace(
+            import_usage=_import_usage)
+        modules["json_output"] = types.SimpleNamespace(
+            usage_to_json=_usage_to_json, JSON_SCHEMA_VERSION=7)
+        modules["locking"] = types.SimpleNamespace(FileLock=_FileLock)
+        modules["settings"] = types.SimpleNamespace(
+            load_settings=lambda root: types.SimpleNamespace(
+                model=host.model),
+            parse_model_names=lambda v: tuple(filter(None, (v or "").split(","))))
+        monkeypatch.setattr(pp, "oauth", types.SimpleNamespace(
+            relevant_windows=_windows, account_headroom=_headroom,
+            extract_oauth_data=lambda c: json.loads(c)["claudeAiOauth"]))
+
+    def _engine(self):
+        time.sleep(0.05)
+        if self.move():
+            time.sleep(0.15)  # the login moved, the switch is not recorded yet
+            self.state.write_text(json.dumps({"lastSwitchAt": time.time()}))
+
+    def reading(self, num):
+        """What the ``handed`` store holds for slot ``num``."""
+        if num in self.stored:
+            return self.stored[num]
+        reset = self.full.get(num)
+        out = {"five_hour": {
+            "pct": 100.0 if reset or num in self.marked else 10.0,
+            "resets_at": _iso(reset) if reset else None},
+            "seven_day": {"pct": 20.0, "resets_at": None}}
+        if num in self.scoped:
+            out["scoped"] = [{"name": "Fable", "pct": self.scoped[num],
+                              "resets_at": None}]
+        return out
 
     def report_reply(self, switcher, number, kind, *, reset=None, claim=None,
                      headers=None, errors=0, calls=0):
@@ -26761,6 +26943,10 @@ class _RescueHost:
         self.full[num] = int(time.time()) + seconds
 
     def entry(self, num):
+        if self.flavour == "handed":
+            usage = self.reading(num)
+            return types.SimpleNamespace(
+                decision_value=lambda: usage, last_good=usage)
         reset = self.full.get(num)
         usage = {"five_hour": {"pct": 100.0 if reset else 10.0,
                                "resets_at": reset},
@@ -26807,7 +26993,8 @@ class TestALimitOrRefusalRescuesTheSession:
     live. Each row runs on every flavour of host (`_RescueHost`).
     """
 
-    FLAVOURS = ("switch", "report")
+    FLAVOURS = ("switch", "report", "handed")
+    DECIDES = ("report", "handed")  # cswap decides, the pin never switches
 
     def test_all(self, request, tmp_path_factory):
         run_cases(self, request, tmp_path_factory)
@@ -26818,8 +27005,8 @@ class TestALimitOrRefusalRescuesTheSession:
             yield flavour, host
             assert not host.switch_calls, "switch() beside report_reply"
 
-    def _report_host(self, monkeypatch, **kw):
-        yield from (h for _, h in self._hosts(monkeypatch, ("report",), **kw))
+    def _report_host(self, monkeypatch, flavours=("report",), **kw):
+        yield from (h for _, h in self._hosts(monkeypatch, flavours, **kw))
 
     def case_a_full_account_is_left_with_one_401_and_the_retry_goes_through(
             self, monkeypatch):
@@ -26920,7 +27107,7 @@ class TestALimitOrRefusalRescuesTheSession:
 
     def case_a_stale_bearer_beside_a_marked_full_live_account_gets_no_401(
             self, monkeypatch):
-        for host in self._report_host(monkeypatch):
+        for host in self._report_host(monkeypatch, self.DECIDES):
             host.fill("1", 200)  # inside the cap, so it is relayed as it is
             host.fill("2", 900)
             host.live = "2"
@@ -26953,7 +27140,7 @@ class TestALimitOrRefusalRescuesTheSession:
             raise OSError("roster or host failure")
 
         for readable, status in ((True, b"401"), (False, b"429")):
-            for host in self._report_host(monkeypatch):
+            for host in self._report_host(monkeypatch, self.DECIDES):
                 host.fill("1", 600)
                 host.live = "2"
                 pp._walled_slots["2"] = time.time() + 900
@@ -26996,7 +27183,8 @@ class TestALimitOrRefusalRescuesTheSession:
 
     def case_a_later_refusal_is_reported_again_and_a_later_wall_is_not(
             self, monkeypatch):
-        for host in self._report_host(monkeypatch, auto=False):
+        for host in self._report_host(
+                monkeypatch, self.DECIDES, auto=False):
             host.refusing.add("1")
             for session in ("s1", "s2"):
                 got = host.send("1", session=session)
@@ -27004,7 +27192,8 @@ class TestALimitOrRefusalRescuesTheSession:
             assert len(host.reports) == 2, host.reports
             assert not any("again after the pin switched off" in line
                            for line in host.log), host.log
-        for host in self._report_host(monkeypatch, auto=False):
+        for host in self._report_host(
+                monkeypatch, self.DECIDES, auto=False):
             host.fill("1", 600)
             for session in ("s1", "s2"):
                 got = host.send("1", session=session)
@@ -27013,11 +27202,13 @@ class TestALimitOrRefusalRescuesTheSession:
 
     def case_a_storm_of_refusals_is_reported_once(self, monkeypatch):
         from cswap_pin import proxy as pp
-        for host in self._report_host(monkeypatch, auto=False):
+        slot_occupant = pp._slot_occupant
+        for host in self._report_host(
+                monkeypatch, self.DECIDES, auto=False):
             host.refusing.add("1")
             # the report is held until all four have read the slot: each
             # reads the occupant next, before the lock
-            read, real, release = set(), pp._slot_occupant, threading.Event()
+            read, real, release = set(), slot_occupant, threading.Event()
 
             def _occupant(*a):
                 read.add(threading.get_ident())
@@ -27043,7 +27234,7 @@ class TestALimitOrRefusalRescuesTheSession:
 
     def case_a_wall_on_the_account_cswap_moved_back_to_is_reported_again(
             self, monkeypatch):
-        for host in self._report_host(monkeypatch):
+        for host in self._report_host(monkeypatch, self.DECIDES):
             host.fill("1", 600)
             assert host.send("1").startswith(b"HTTP/1.1 401")
             host.live = "1"
@@ -27054,14 +27245,14 @@ class TestALimitOrRefusalRescuesTheSession:
     def case_a_stragglers_refusal_marks_its_own_slot_and_leaves_the_live_one(
             self, monkeypatch):
         from cswap_pin import proxy as pp
-        for host in self._report_host(monkeypatch):
+        for host in self._report_host(monkeypatch, self.DECIDES):
             host.refusing.add("1")
             assert host.send("1").startswith(b"HTTP/1.1 401")
             assert set(pp._refused_slots) == {"1"}, pp._refused_slots
             pp._refused_slots.clear()  # the pin's own bar lapsed
             got = host.send("1", session="s2")
             assert got.startswith(b"HTTP/1.1 401"), got[:60]
-            assert host.reports == [("1", "refused", None, None)] * 2
+            assert [r[0] for r in host.reports] == ["1", "1"], host.reports
             assert (host.live, host.moves) == ("2", [("1", "2")])
             assert set(pp._refused_slots) == {"1"}, pp._refused_slots
 
@@ -27102,7 +27293,7 @@ class TestALimitOrRefusalRescuesTheSession:
 
     def case_a_raising_report_relays_the_refusal_as_it_came(
             self, monkeypatch):
-        for host in self._report_host(monkeypatch):
+        for host in self._report_host(monkeypatch, self.DECIDES):
             host.raises = RuntimeError("no engine")
             host.fill("1", 600)
             got = host.send("1")
@@ -27117,7 +27308,7 @@ class TestALimitOrRefusalRescuesTheSession:
 
     def case_a_second_wall_right_after_a_move_is_not_reported(
             self, monkeypatch):
-        for host in self._report_host(monkeypatch):
+        for host in self._report_host(monkeypatch, self.DECIDES):
             host.fill("1", 600)
             assert host.send("1").startswith(b"HTTP/1.1 401")
             got = host.send("2", reset=b"9999999999")
@@ -27126,7 +27317,7 @@ class TestALimitOrRefusalRescuesTheSession:
 
     def case_the_log_says_cswap_decided_and_never_a_bearer(
             self, monkeypatch):
-        for host in self._report_host(monkeypatch):
+        for host in self._report_host(monkeypatch, self.DECIDES):
             host.fill("1", 600)
             host.send("1")
             host.refusing.add("2")
@@ -27145,6 +27336,170 @@ class TestALimitOrRefusalRescuesTheSession:
                 f"(until={until}), relaying" in line
                 for line in host.log), host.log
             assert not any("token-" in line for line in host.log), host.log
+
+    # --- upstream cswap: the refusal is stored, its engine moves -------
+
+    def _handed(self, monkeypatch, **kw):
+        yield from self._report_host(monkeypatch, ("handed",), **kw)
+
+    @staticmethod
+    def _timed(host, num="1"):
+        began = time.monotonic()
+        got = host.send(num)
+        return got, time.monotonic() - began
+
+    def case_the_stored_reading_keeps_its_windows_and_is_held(
+            self, monkeypatch):
+        for host in self._handed(monkeypatch, auto=False):
+            host.scoped["1"] = 40.0
+            host.fill("1", 600)
+            host.send("1")
+            ((doc, hold_s),) = host.docs
+            assert hold_s == 900.0, hold_s
+            assert doc == {"schemaVersion": 7, "accounts": [{
+                "email": "acct-1@example.com", "organizationUuid": "org",
+                "usageStatus": "ok", "usageAgeSeconds": 0, "usage": {
+                    "fiveHour": {"pct": 100.0,
+                                 "resetsAt": _iso(host.full["1"])},
+                    "sevenDay": {"pct": 20.0, "resetsAt": None},
+                    "scoped": [{"name": "Fable", "pct": 40.0,
+                                "resetsAt": None}],
+                    "rejected": {"resetsAt": _iso(host.full["1"])}}}]}, doc
+        # a refusal ends with the bar, and no stored reading is an empty one
+        for host in self._handed(monkeypatch, auto=False):
+            real = host.entry
+            monkeypatch.setattr(host, "entry", lambda n: types.SimpleNamespace(
+                decision_value=lambda: None, last_good=None)
+                if n == "1" else real(n))
+            host.refusing.add("1")
+            before = time.time()
+            host.send("1")
+            usage = host.docs[0][0]["accounts"][0]["usage"]
+            assert list(usage) == ["rejected"], usage
+            end = _epoch(usage["rejected"]["resetsAt"])
+            assert before + 899 < end <= time.time() + 900, end - before
+
+    def case_with_no_engine_the_429_is_relayed_at_once(self, monkeypatch):
+        for host in self._handed(monkeypatch, auto=False):
+            host.fill("1", 600)
+            got, took = self._timed(host)
+            assert got.startswith(b"HTTP/1.1 429"), got[:60]
+            assert took < 1.0, took
+            assert "rejected" in host.stored["1"], host.stored
+
+    def case_a_full_fleet_is_answered_at_once_as_a_session_limit(
+            self, monkeypatch):
+        for host in self._handed(monkeypatch):
+            for num, seconds in (("1", 600), ("2", 900), ("3", 1200)):
+                host.fill(num, seconds)
+            got, took = self._timed(host)
+            assert took < 1.0, took
+            assert got.startswith(b"HTTP/1.1 429"), got[:60]
+            assert (b"anthropic-ratelimit-unified-reset: %d\r\n"
+                    % host.full["1"]) in got, got
+            assert b"representative-claim: five_hour\r\n" in got, got
+
+    def case_a_slot_with_no_provable_reset_leaves_the_time_to_the_cap(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        for host in self._handed(monkeypatch):
+            host.fill("1", 600)
+            host.fill("2", 900)
+            host.fill("3", -5)
+            sw = pp.require("switcher").ClaudeAccountSwitcher()
+            got = pp._hand_in(sw, "1", "limit", reset=host.full["1"])
+            assert got == {"moved": False, "until": None}, got
+
+    def case_the_claim_is_the_window_that_ends_with_the_refusal(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        for host in self._handed(monkeypatch, slots=1):
+            end = int(time.time()) + 600
+            far, soon = _iso(end + 90000), _iso(end - 120)
+            for five, week, claim in (
+                    ((100.0, _iso(end - 30)), (20.0, far), "five_hour"),
+                    ((60.0, _iso(end)), (20.0, far), "five_hour"),
+                    ((10.0, soon), (60.0, _iso(end - 30)), "seven_day"),
+                    ((10.0, soon), (60.0, far), "five_hour"),
+                    ((60.0, _iso(end)), (100.0, _iso(end)), "seven_day"),
+                    ((60.0, _iso(end)), (20.0, _iso(end)), "five_hour")):
+                host.stored["1"] = {
+                    "five_hour": {"pct": five[0], "resets_at": five[1]},
+                    "seven_day": {"pct": week[0], "resets_at": week[1]},
+                    "rejected": {"resets_at": _iso(end)}}
+                got = pp._fleet_earliest_provable_reset()
+                assert got == (end, True, claim), (five, week, got)
+
+    def case_the_pin_answers_once_the_engines_switch_is_recorded(
+            self, monkeypatch):
+        for host in self._handed(monkeypatch):
+            host.fill("1", 600)
+            assert host.send("1").startswith(b"HTTP/1.1 401")
+            assert host.state.exists(), "answered before the switch was done"
+
+    def case_a_switch_recorded_as_the_reading_lands_ends_the_wait(
+            self, monkeypatch):
+        for host in self._handed(monkeypatch):
+            host.move = lambda exclude=(): False
+            host.after_store = lambda: host.state.write_text(
+                json.dumps({"lastSwitchAt": 1.0}))
+            host.fill("1", 600)
+            got, took = self._timed(host)
+            assert got.startswith(b"HTTP/1.1 429"), got[:60]
+            assert took < 5.0, took
+
+    def case_an_engine_that_never_moves_is_waited_for_so_long(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        monkeypatch.setattr(pp, "_ENGINE_WAIT_S", 0.6, raising=False)
+        for host in self._handed(monkeypatch):
+            host.move = lambda exclude=(): False
+            host.fill("1", 600)
+            got, took = self._timed(host)
+            assert got.startswith(b"HTTP/1.1 429"), got[:60]
+            assert 0.6 <= took < 5.0, took
+
+    def case_only_a_model_week_the_setting_names_reads_as_full(
+            self, monkeypatch):
+        for model, status in ((None, b"401"), ("Fable", b"429")):
+            for host in self._handed(monkeypatch):
+                host.model = model
+                host.scoped["2"] = 100.0
+                host.fill("1", 600)
+                got = host.send("1")
+                assert got.startswith(b"HTTP/1.1 " + status), (model, got[:60])
+                assert host.live == "2", model
+
+    def case_affinity_keeps_the_slots_with_room(self, monkeypatch):
+        from cswap_pin import proxy as pp
+        for host in self._handed(monkeypatch, auto=False):
+            host.stored["3"] = {**host.reading("3"), "rejected": {
+                "resets_at": _iso(time.time() + 600)}}
+            for name in ("_affinity_kept", "_affinity_idents",
+                         "_affinity_why", "_affinity_carried",
+                         "_affinity_logged", "_affinity_dropped"):
+                monkeypatch.setattr(pp, name, {})
+            monkeypatch.setattr(pp, "_affinity_hooks_warned", set())
+            monkeypatch.setattr(pp, "_affinity_snap", {
+                **pp._affinity_snap, "tried": 1.0, "busy": True})
+            pp._affinity_rebuild(90.0, "best", 1.0)
+            assert {slot for slot, _ in pp._affinity_kept} == {"1", "2"}, (
+                pp._affinity_why, host.log)
+
+    def case_a_host_that_cannot_import_transfer_reports_nothing(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        for _ in self._handed(monkeypatch):
+            real = pp.require
+            assert pp._report_entry() is pp._hand_in
+
+            def _require(name):
+                if name == "transfer":
+                    raise ImportError(name)
+                return real(name)
+
+            monkeypatch.setattr(pp, "require", _require)
+            assert pp._report_entry() is None
 
 
 class TestASessionThatWaitedOutAReport:
@@ -27411,6 +27766,10 @@ class TestAnOverloadIsReportedToCswap:
         host = _OverloadHost(monkeypatch, "switch")
         host.answer(529)
         assert host.reports == []
+        host = _OverloadHost(monkeypatch, "handed")
+        host.answer(529)
+        assert (host.reports, host.docs) == ([], [])
+        assert not any("overload" in line for line in host.log), host.log
 
     def case_only_the_live_accounts_model_calls_count(self, monkeypatch):
         from cswap_pin import proxy as pp
