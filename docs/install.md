@@ -247,8 +247,8 @@ you and the pin added around it:
 
 ## What the pin writes
 
-`<data>` is cswap's data directory (see [Before you
-start](#undo-stop-remove)); `cswap pin --get_certdir` prints
+`<data>` is cswap's data directory (see [Undo, stop,
+remove](#undo-stop-remove)); `cswap pin --get_certdir` prints
 `<data>/pin-proxy`.
 
 | where | what | after `cswap pin --clear` |

@@ -45,8 +45,8 @@ tool install, `$(uv --color never tool dir)/claude-swap/bin/python`):
 ```
 
 Either prints one absolute path and nothing else: `<data>/pin-proxy/shell-prefix`,
-where `<data>` is cswap's data directory (see [Before you
-start](install.md#undo-stop-remove)). By default that is
+where `<data>` is cswap's data directory (see [Undo, stop,
+remove](install.md#undo-stop-remove)). By default that is
 `~/.local/share/claude-swap/pin-proxy/shell-prefix` on Linux and
 `~/.claude-swap-backup/pin-proxy/shell-prefix` on macOS, printed with your home
 directory spelled out; on Linux `$XDG_DATA_HOME`, when set, moves it to

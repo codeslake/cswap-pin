@@ -7,13 +7,13 @@ one account while inference keeps following
 When cswap switches accounts, everything Claude Code does moves to the new one.
 For inference that is the point. For the rest it is not: your phone and the web
 lose the Remote Control session, republishing an artifact fails with a 403, and
-the Chrome extension no longer connects. cswap-pin keeps those three on the
-account you choose.
+the Chrome extension no longer connects. cswap-pin keeps those three, and
+ultrareview, on the account you choose.
 
 ```
 claude ──► cswap-pin (127.0.0.1) ──► your proxy, if you use one ──► api.anthropic.com
-             Remote Control, Artifacts, Claude in Chrome: the pinned account
-             inference and everything else: the account cswap has active
+             Remote Control, Artifacts, Claude in Chrome, ultrareview: the pinned account
+             inference: the account cswap has active
 ```
 
 ## Quick start
@@ -42,7 +42,9 @@ claude ──► cswap-pin (127.0.0.1) ──► your proxy, if you use one ─�
    claude() { (cswap pin --ensure >/dev/null 2>&1 &); command claude "$@"; }
    ```
 
-Every `claude` you start from now on uses the pin. `cswap pin --clear` undoes it.
+Every `claude` you start from now on uses the pin, except in a
+[`cswap run` profile](https://github.com/codeslake/cswap-pin/blob/main/docs/launching.md)
+of its own. `cswap pin --clear` undoes it.
 
 ## Requirements
 
@@ -69,7 +71,8 @@ Every `claude` you start from now on uses the pin. `cswap pin --clear` undoes it
   reconnect inside the session to move it.
 - **Settings can override the pin.** `HTTPS_PROXY`, `ALL_PROXY` or
   `NODE_EXTRA_CA_CERTS` in the `env` of a `settings.json` replaces the pin's own
-  value without a warning. Export them in the shell where you pin instead.
+  value without a warning. Take them out of there, and in the shell where you
+  pin export the proxy as `HTTPS_PROXY` and its CA as `NODE_EXTRA_CA_CERTS`.
 - **Upgrading is the install line again.** The running proxy replaces itself on
   the same port, and open sessions stay connected.
 - **Security.** cswap-pin opens the TLS traffic to `api.anthropic.com` and
