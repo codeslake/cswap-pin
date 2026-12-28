@@ -4205,6 +4205,8 @@ def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
                 "parse_reset_ts": (require("poll_policy"),
                                    "no window roll known")}
         lacks = {n for n, (o, _) in read.items() if not hasattr(o, n)}
+        if strategy == "dynamic":  # its bar is the wall: this one is not read
+            lacks.discard("proactive_switch_bar_pct")
         lacks -= _affinity_hooks_warned
         if lacks:  # a hook cswap dropped reads like an older host (T3312)
             _affinity_hooks_warned.update(lacks)

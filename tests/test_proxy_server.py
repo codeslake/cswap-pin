@@ -29623,8 +29623,9 @@ class TestSessionAffinityOnMessages:
             self, monkeypatch, certdir):
         """A cswap that dropped or renamed a hook the snapshot reads looks like
         an older host and used to fall back in silence (T3312: three weeks of
-        every slot on the global bar). One line per daemon names the hooks; the
-        fallbacks still run."""
+        every slot on the global bar). Each is named once per daemon, the
+        switch bar's only under a strategy that reads it; the fallbacks still
+        run."""
         from claude_swap import autoswitch, poll_policy
         from cswap_pin import proxy as pp
         seen = self._wire(monkeypatch, certdir, pct=75.0,
@@ -29634,6 +29635,7 @@ class TestSessionAffinityOnMessages:
         monkeypatch.delattr(poll_policy, "parse_reset_ts")
         monkeypatch.delattr(autoswitch, "last_engine_switch")
         monkeypatch.delattr(autoswitch, "PRIMARY_WALL_PCT")
+        monkeypatch.delattr(autoswitch, "proactive_switch_bar_pct")
         for _ in range(3):
             pp._affinity_snap.update(tried=float("-inf"), busy=False)
             pp._affinity_kick(90.0, "dynamic")
@@ -29649,6 +29651,13 @@ class TestSessionAffinityOnMessages:
         assert "threshold as the bar" not in line, line
         assert ("1", self.EMAIL.format("1")) in pp._affinity_kept, (
             "the global bar keeps it: the fallback ran")
+        # another strategy reads that hook, so a rebuild under one says it
+        pp._affinity_snap.update(tried=float("-inf"), busy=False)
+        pp._affinity_kick(90.0, "best")
+        _, late = [l for l in seen.logs if "WARNING" in l]
+        assert late.endswith(
+            "has no proactive_switch_bar_pct "
+            "(falls back to the threshold as the bar)"), late
 
     def case_the_dynamic_strategys_bar_applies(self, monkeypatch, certdir):
         """`dynamic` without `PRIMARY_WALL_PCT` keeps a slot to 99% used,
@@ -29667,6 +29676,7 @@ class TestSessionAffinityOnMessages:
                 ("dynamic", False, 97.0, 98.0, None, "tok-A"),
                 ("best", False, 97.0, 96.0, None, "tok-A"),
                 ("best", False, 97.0, 97.0, None, "tok-B"),
+                ("best", False, None, 89.0, None, "tok-A"),
                 ("best", False, None, 93.0, None, "tok-B"),
                 ("best", True, None, 93.0, None, "tok-B"),
                 ("best", True, None, 93.0, 95.0, "tok-A")):
@@ -29680,8 +29690,10 @@ class TestSessionAffinityOnMessages:
             if bar is None:
                 monkeypatch.delattr(autoswitch, "proactive_switch_bar_pct")
             else:
-                monkeypatch.setattr(autoswitch, "proactive_switch_bar_pct",
-                                    lambda _strategy, _t: bar)
+                # `bar` only when called as (strategy, threshold)
+                monkeypatch.setattr(
+                    autoswitch, "proactive_switch_bar_pct",
+                    lambda s, t: bar if (s, t) == (strategy, 90.0) else 0.0)
             monkeypatch.setattr(pp, "session_affinity_config",
                                 lambda _c: (3600.0, 90.0, strategy))
             self._seed("S", "tok-A")
