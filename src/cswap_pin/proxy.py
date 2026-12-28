@@ -3964,12 +3964,12 @@ _AFFINITY_REREAD_WAIT_S = 5.0
 # The pin's own expiry margin for keeping a session, in place of cswap's 5 min
 # `OAUTH_EXPIRY_BUFFER_MS`: cswap refreshes a slot at or after its expiry, so
 # the buffer declined a valid token for up to 5 min (11 warm moves in one
-# window). The ping and `/health` stay on cswap's buffer.
+# window). `/health` stays on cswap's buffer.
 _AFFINITY_KEEP_MARGIN_MS = 60_000
 # IN MEMORY, ONE LOCK. A daemon handover carries the bindings (conversation id,
 # slot, email, wall time of its last request) in `affinity-carry.json`, never a
-# bearer and never a kept body: the successor lands them with its first
-# snapshot (`_carry_in_affinity`, `_affinity_rebuild`).
+# bearer: the successor lands them with its first snapshot
+# (`_carry_in_affinity`, `_affinity_rebuild`).
 _affinity_lock = threading.Lock()
 _AFFINITY_CARRY_FILE = "affinity-carry.json"
 # conversation -> ((slot, email), wall time of its last request): carried in,
@@ -4013,78 +4013,6 @@ _affinity_snap = {"tried": -math.inf, "at": -math.inf, "busy": False,
 # (slot, code) -> (monotonic time of its last lifecycle line, take-backs
 # folded into the next one)
 _affinity_logged: dict[tuple, tuple] = {}
-# THE USER'S CONVERSATION, IN MEMORY ONLY: never logged, never written. session
-# -> [headers minus Authorization, the body of its last main-thread 1 h-tier
-# /v1/messages, that tier's TTL in seconds, prefix estimate in tokens (0:
-# unknown, a `held` body until a ping reply measures it), its monotonic time
-# (the clock the API's cache keeps: set at capture, renewed by a 2xx ping),
-# keep-alive pings sent since it, the reason the sender last refused it (a
-# reason is counted once per request), its request path, the bearer the request
-# went out on, its form (`_keepalive_form`), its `_Rebuild` (a held body's, else
-# None), and while a full body's reply is awaited, slots 0-8 of the entry it
-# replaced (`[]`: none; None: settled, or a held body, see `_full_settle`)].
-# Held only while armed, and only as long as the session's `_affinity` entry
-# (dropped with it).
-_affinity_last: dict[str, list] = {}
-_AFFINITY_BODY_MAX = 8 << 20  # one body; a longer one is not kept
-_AFFINITY_BODY_TOTAL = 128 << 20  # all of them; the oldest go first
-# keep-alive pings since `_AFFINITY_SINCE` (this process's start). `refused`
-# counts by reason: `_keepalive_due`'s, or the sender's own.
-_affinity_pings = {"sent": 0, "refused": {}, "hit": 0}
-# tokens the 2xx pings cost, summed, by the usage field they come from
-_PING_COST_KEYS = {"input": "input_tokens", "cache_read": "cache_read_input_tokens",
-                   "cache_creation": "cache_creation_input_tokens",
-                   "output": "output_tokens"}
-_affinity_ping_cost = dict.fromkeys(_PING_COST_KEYS, 0)
-# main-thread requests since `_AFFINITY_SINCE` whose body `_affinity_capture`
-# kept, and those it did not (and so dropped the one before), by reason.
-_affinity_captures = {"kept": 0, "dropped": {}}
-# held requests since `_AFFINITY_SINCE` that a `_Rebuild` took in, and the
-# rebuilds lost, by reason
-_rebuild_counts = {"kept": 0, "dropped": {}}
-# the pings above split by the form that sent them (`_ping_form`): form ->
-# {"sent", "hit", "refused": {reason: n}, "cost": {usage field: tokens}}
-_form_pings: dict[str, dict] = {}
-# A HANDOVER CARRIES THE KEPT BODIES MEMORY TO MEMORY, never through a file (the
-# conversation is not written: T2618). A started, armed daemon listens on
-# `<certdir>/.carry-<pid>.sock` (0600) for `_CARRY_IN_S`; the predecessor, as it
-# releases its listener, sends one JSON line per body it can hand over
-# (`_carry_lines`) and stops at `_CARRY_OUT_S`, so an unreachable or stalled
-# successor costs a short wait and the bodies are dropped, as they always were.
-_CARRY_SOCK_PREFIX = ".carry-"
-_CARRY_OUT_S = 5.0
-_CARRY_IN_S = 300.0
-# bodies sent to a successor, and landed from a predecessor, since this process
-# started (`/health` `cache_aware.carry`)
-_affinity_carry = {"sent": 0, "landed": 0}
-# Held by a carry for its whole send, and taken before `_affinity_lock` by
-# whoever empties the bodies, so none goes unsent. Reentrant: a signal teardown
-# can land in a carry of its own thread.
-# But the request path's switch-off clear takes only `_affinity_lock`: no wait.
-_carry_lock = threading.RLock()
-# The ping forms the sandbox measured safe ("full": the session's last body, the
-# whole history; "rebuilt": a `message-threads-` session's whole history, which
-# the pin rebuilds as a `create`, see `_Rebuild`). Step 0, client 2.1.302, P ~=
-# 30.3k: a full ping answered 200 with cache_read = P and no cache_creation, and
-# the next real turn went out in the same form with no 404. Step 0 pinged with
-# no idle. A held ping that replays the last `continue` is never sent: the
-# server refuses it (T2927: 400 while its ~300 s thread lives, 404 after, 0 of
-# 33 answered 200), and a rebuilt create read 30864 of 30866 tokens at 56 min
-# idle with the thread gone. Not shown: a `thinking_drop` (no thinking block was
-# produced) and the TTL extension after a real idle (`/health` pings `hit`
-# says).
-_KEEPALIVE_FORMS: frozenset = frozenset({"full", "rebuilt"})
-_KEEPALIVE_MAX_TOKENS = 0
-_KEEPALIVE_TICK_S = 60.0
-_KEEPALIVE_IO_S = 30.0  # one connect, handshake, send or read of a ping
-_KEEPALIVE_MIN_PREFIX = 20000
-_KEEPALIVE_NOT_YET = "not idle long enough"  # a cswap copy says the same; uncounted
-_KEEPALIVE_ELSEWHERE = "sent on another account"
-_KEEPALIVE_HEADLESS = "a headless session's held thread"
-_KEEPALIVE_NO_REBUILD = "a held thread with no rebuild"
-_AFFINITY_SINCE = time.time()
-
-
 def session_affinity_config(certdir) -> "tuple[float, float, str] | None":
     """(cache TTL in seconds, threshold in percent, autoswitch strategy) when
     session affinity is armed, else None. Unreadable or absent is OFF, never an error: a switch
@@ -4113,31 +4041,6 @@ def session_affinity_config(certdir) -> "tuple[float, float, str] | None":
         cfg = None
     _AFFINITY_CACHE[key] = (now, cfg)
     return cfg
-
-
-def _keepalive_due_inline(*, idle_s, pings_since_request, ttl_s, prefix_est,
-                          slot_kept) -> "tuple[bool, str]":
-    """The pin's keep-alive rule: ``(True, "")`` or ``(False, why)``. A cswap
-    `autoswitch.keepalive_due` must agree, rule for rule in this order;
-    `slot_kept` is `_affinity_slot_kept`, with a fresh snapshot."""
-    if ttl_s < 3600.0:
-        return False, "a 5 min cache tier is not worth a ping"
-    if not slot_kept:
-        return False, "its slot is not kept"
-    if idle_s < 3300.0:
-        return False, _KEEPALIVE_NOT_YET
-    if pings_since_request >= 2:
-        return False, "pings since its last request are spent"
-    if prefix_est < _KEEPALIVE_MIN_PREFIX:
-        return False, "its prefix is too small to pay"
-    return True, ""
-
-
-def _keepalive_due(**kw) -> "tuple[bool, str]":
-    """Whether an idle session's cache is worth a keep-alive ping now, by the
-    pin's rule; a cswap that ships a copy is asked first."""
-    return getattr(require("autoswitch"), "keepalive_due",
-                   _keepalive_due_inline)(**kw)
 
 
 def _bounded_put(table: dict, key, value) -> None:
@@ -4458,16 +4361,14 @@ def _affinity_take_back(conversation: str, ident: tuple, code: int,
     see `_affinity_relay_404`), which goes out again on the client's bearer.
     It ends that conversation's affinity and rests the account until the 429's
     ``reset`` (epoch seconds), or for `_AFFINITY_BACKOFF_S` when there is none.
-    A main thread's kept body goes too: it names the kept slot's bearer while
-    the resend goes out on the client's and is not captured. One lifecycle line
-    per (slot, code) per `_BUSY_REPORT_COOLDOWN_S`, folding the rest into
-    "; N more": the slot, the code and the rest, never a bearer."""
+    One lifecycle line per (slot, code) per `_BUSY_REPORT_COOLDOWN_S`, folding
+    the rest into "; N more": the slot, the code and the rest, never a
+    bearer."""
     wait = _AFFINITY_BACKOFF_S
     if reset is not None and math.isfinite(reset) and reset > time.time():
         wait = reset - time.time()
     now = time.monotonic()
     with _affinity_lock:
-        _held_forget(conversation, "taken back")
         _affinity.pop(conversation, None)
         _bounded_put(_affinity_rest, ident, now + wait)
         more = _affinity_due(_affinity_logged, (ident[0], code), now)
@@ -4478,19 +4379,17 @@ def _affinity_take_back(conversation: str, ident: tuple, code: int,
             + (f"; {more} more" if more else ""))
 
 
-def _affinity_relay_404(conversation: str, ident: tuple) -> None:
+def _affinity_relay_404(ident: tuple) -> None:
     """The kept account answered 404 and the client hears it. A kept 404 is the
     server's `thread_not_found` (a held send whose thread state is not on this
     account), and a resend on the live account answered 404 again every time
     it was measured (PR #124: 12 of 12; since then 0 of 40 came back 200). The
     client's own full replay is a new request that routes to the kept slot,
     where the cache is. The conversation stays bound and the slot is not
-    rested; a main thread's kept body names the thread that is gone, so it is
-    forgotten. One lifecycle line per slot per `_BUSY_REPORT_COOLDOWN_S`, as
+    rested. One lifecycle line per slot per `_BUSY_REPORT_COOLDOWN_S`, as
     `_affinity_take_back`'s."""
     now = time.monotonic()
     with _affinity_lock:
-        _held_forget(conversation, "404 relayed")
         more = _affinity_due(_affinity_logged, (ident[0], 404), now)
     if more is not None:
         _log_lifecycle(
@@ -4610,11 +4509,10 @@ def _affinity_pick(certdir, headers) -> "tuple[str, tuple, str] | None":
     """
     cfg = session_affinity_config(certdir)
     if cfg is None:
-        if _affinity_kept or _affinity_last:  # switched off: nothing outlives it
+        if _affinity_kept:  # switched off: nothing outlives it
             with _affinity_lock:
                 _affinity_kept.clear()
                 _affinity_why.clear()
-                _held_clear("switched off")
         return None
     ttl, threshold, strategy = cfg
     client = key = ""
@@ -4706,593 +4604,9 @@ def _affinity_pick(certdir, headers) -> "tuple[str, tuple, str] | None":
     return (token, held, conv) if token else None
 
 
-def _final_cache_ttl_s(body: bytes, req=None) -> "float | None":
-    """The TTL in seconds (3600 for `1h`, else 300) of the last `cache_control`
-    in prompt order (tools, system, messages), or None: no breakpoint, or not
-    JSON. A body that parses and lacks the text `"1h"` is not walked (its
-    final breakpoint can only be the 5 min one); one that does not parse is
-    unreadable, whatever it spells. ``req`` is ``body`` parsed, when the
-    caller has already done it."""
-    if b'"cache_control"' not in body:
-        return None
-    try:
-        req = req if isinstance(req, dict) else json.loads(body)
-        system = req.get("system")
-        if b'"1h"' not in body:
-            return 300.0
-        blocks = [*(req.get("tools") or ()),
-                  *(system if isinstance(system, list) else ())]
-        for m in req.get("messages") or ():
-            if isinstance(m.get("content"), list):
-                blocks += m["content"]
-        ttl = None
-        for b in blocks:
-            cc = b.get("cache_control") if isinstance(b, dict) else None
-            if isinstance(cc, dict):
-                ttl = 3600.0 if cc.get("ttl") == "1h" else 300.0
-        return ttl
-    except Exception:  # noqa: BLE001 — a body we cannot read is not kept
-        return None
-
-
-def _keepalive_form(req) -> str:
-    """`held` for a body of Claude Code's `message-threads-` mode (a `thread`
-    with a `type`: the server holds the history and the body is the new turn),
-    else `full`. ``req`` is the body parsed, or None. The body says it, not the
-    beta header: after a second thinking drop the client keeps the header and
-    sends no `thread` for the rest of the conversation (`held_stateless`), and
-    those bodies are whole. A held body is never replayed (the server refuses a
-    `continue` it has served): its ping is `rebuilt`, see `_ping_form`."""
-    thread = req.get("thread") if isinstance(req, dict) else None
-    return "held" if isinstance(thread, dict) and thread.get("type") else "full"
-
-
-def _ping_form(entry) -> str:
-    """The form a ping of ``entry`` takes: `rebuilt` for a held body (the
-    history is the pin's rebuild of it), else `full`."""
-    return "rebuilt" if entry[9] == "held" else "full"
-
-
-def _keepalive_headless(headers) -> bool:
-    """Whether the request came from Claude Code's headless entrypoint: the
-    word `sdk-cli` among the parenthesised ones of its user agent, as in
-    `claude-cli/2.1.310 (external, sdk-cli)`."""
-    for k, v in headers:
-        m = re.search(r"\(([^)]*)\)", v) if k.lower() == "user-agent" else None
-        if m and "sdk-cli" in (w.strip() for w in m.group(1).split(",")):
-            return True
-    return False
-
-
-def _bare(block):
-    """The content block ``block`` without its `cache_control`."""
-    if not isinstance(block, dict):
-        return block
-    return {k: v for k, v in block.items() if k != "cache_control"}
-
-
-def _strip_cc(m: dict) -> dict:
-    """The message ``m`` without the `cache_control` of its content blocks and
-    of the blocks inside a `tool_result`, where the API takes one. Never
-    deeper: a tool call's `input` and a tool's payload are data."""
-    blocks = m.get("content")
-    if not isinstance(blocks, list):
-        return dict(m)
-    out = []
-    for b in map(_bare, blocks):
-        if (isinstance(b, dict) and b.get("type") == "tool_result"
-                and isinstance(b.get("content"), list)):
-            b["content"] = [_bare(x) for x in b["content"]]
-        out.append(b)
-    return {**m, "content": out}
-
-
-def _rebuild_message(m: dict) -> dict:
-    """``m`` as the client's own create replay sends it: no `cache_control`,
-    and a content of one bare text block as the string of its text (the only
-    difference measured between a rebuilt message and a replayed one)."""
-    m = _strip_cc(m)
-    c = m.get("content")
-    if (isinstance(c, list) and len(c) == 1 and isinstance(c[0], dict)
-            and set(c[0]) == {"type", "text"} and c[0]["type"] == "text"):
-        m["content"] = c[0]["text"]
-    return m
-
-
-def _json_bytes(x) -> bytes:
-    return json.dumps(x, separators=(",", ":")).encode()
-
-
-def _rebuild_parts(req) -> "tuple | None":
-    """(a create?, the id a continue names, the create's `system` and `tools`,
-    the other top-level fields, the messages) of the held body ``req``: bytes
-    where `_Rebuild` keeps bytes. None when the body is not one a rebuild can
-    take."""
-    try:
-        kind, messages = req["thread"]["type"], req["messages"]
-        if (kind not in ("create", "continue") or not messages
-                or not isinstance(messages, list)):
-            return None
-        return (kind == "create", req["thread"].get("previous_message_id"),
-                _json_bytes({k: req[k] for k in ("system", "tools")
-                             if k in req}) if kind == "create" else b"",
-                {k: v for k, v in req.items()
-                 if k not in ("messages", "thread", "system", "tools")},
-                [_json_bytes(_rebuild_message(m)) for m in messages])
-    except (KeyError, TypeError, AttributeError):
-        return None
-
-
-class _Rebuild:
-    """A held session's whole conversation, as the `create` that carries it,
-    kept as JSON text (a long session is megabytes; as objects it is several
-    times that): ``static``, the create's `system` and `tools`; ``top``, the
-    other top-level fields of the latest request; ``msgs``, every message so
-    far, comma-joined; ``reply``, `(id, message)` of the last reply relayed
-    whole, which the next continue must name (None: no continue chains, the
-    last reply was cut); ``body``, the request whose reply is awaited;
-    ``mark``, `(len(msgs), reply, top, idle clock)` from before that request
-    if it was a continue, for a request that fails to give back; ``dead``, why
-    it was dropped. Under `_affinity_lock`."""
-    __slots__ = ("static", "top", "msgs", "reply", "body", "mark", "dead")
-
-    def __init__(self, static: bytes, top: dict, msgs: bytes, body=None):
-        self.static, self.top, self.msgs = static, top, bytearray(msgs)
-        self.reply = self.mark = self.dead = None
-        self.body = body
-
-    @property
-    def size(self) -> int:
-        return len(self.static) + len(self.msgs) + (
-            len(self.reply[1]) if self.reply else 0)
-
-    def ready(self) -> bool:
-        """No request is awaiting its reply: what a ping would carry is the
-        conversation the cache holds, the last request's messages and no
-        more. It needs no reply; only a continue does (``reply``)."""
-        return self.dead is None and self.body is None
-
-
-def _entry_bytes(entry) -> int:
-    """What ``entry`` of `_affinity_last` holds: its body, its rebuild, and
-    the body it gives back if its request fails."""
-    return (len(entry[1]) + (entry[10].size if entry[10] else 0)
-            + (len(entry[11][1]) if entry[11] else 0))
-
-
-def _rebuild_dropped(why: str) -> None:
-    """Under `_affinity_lock`: count a rebuild lost to ``why``."""
-    dropped = _rebuild_counts["dropped"]
-    dropped[why] = dropped.get(why, 0) + 1
-
-
-def _rebuild_kill(rb, why: str) -> None:
-    """Under `_affinity_lock`: drop ``rb`` (a `_Rebuild`, or None) under
-    ``why``, once, and free what it held."""
-    if rb is not None and rb.dead is None:
-        rb.dead, rb.static, rb.reply, rb.body, rb.mark = why, b"", None, None, None
-        rb.msgs = bytearray()
-        _rebuild_dropped(why)
-
-
-def _held_forget(session: str, why: str):
-    """Under `_affinity_lock`: forget ``session``'s kept body and return it;
-    its rebuild is lost to ``why``, counted."""
-    entry = _affinity_last.pop(session, None)
-    if entry is not None:
-        _rebuild_kill(entry[10], why)
-    return entry
-
-
-def _held_clear(why: str) -> None:
-    """Under `_affinity_lock`: `_held_forget` every session."""
-    for session in list(_affinity_last):
-        _held_forget(session, why)
-
-
-def _affinity_trim() -> None:
-    """Under `_affinity_lock`: past `_AFFINITY_BODY_TOTAL` bytes (bodies and
-    rebuilds) the oldest go."""
-    total = sum(_entry_bytes(v) for v in _affinity_last.values())
-    while total > _AFFINITY_BODY_TOTAL:
-        oldest = next(iter(_affinity_last))
-        total -= _entry_bytes(_affinity_last[oldest])
-        _held_forget(oldest, "over the total cap")
-
-
-def _carry_str(b: bytes) -> str:
-    """A body is JSON text but not provably UTF-8: this and `_carry_bytes`
-    round-trip any bytes through a JSON string."""
-    return b.decode("utf-8", "surrogateescape")
-
-
-def _carry_bytes(s: str) -> bytes:
-    return s.encode("utf-8", "surrogateescape")
-
-
-def _carry_lines():
-    """One JSON line (bytes, no newline) for each kept body a successor can
-    ping, taken one session at a time under `_affinity_lock`. Carried: a `full`
-    body whose reply is known and a `held` one whose rebuild is ready, sent on
-    the account its session is bound to and not past its TTL. A line names the
-    slot (slot, email) the body went out on, never the bearer; `x-api-key`
-    keeps its name and loses its value (a ping sends the key only when the
-    client did); the idle clock is wall time."""
-    for session in list(_affinity_last):
-        with _affinity_lock:
-            e, bound = _affinity_last.get(session), _affinity.get(session)
-            rb = e[10] if e else None
-            ident = _affinity_idents.get(e[8]) if e else None
-            now = time.monotonic()
-            if not (ident and bound and ident == _affinity_idents.get(bound[0])
-                    and now - e[4] < e[2]
-                    and (rb is not None and rb.ready() if e[9] == "held"
-                         else e[11] is None)):
-                continue
-            row = {"s": session, "i": ident, "w": time.time() - (now - e[4]),
-                   "h": [[k, "" if k.lower() == "x-api-key" else v]
-                         for k, v in e[0] if k.lower() != "authorization"],
-                   "b": _carry_str(e[1]) if rb is None else "",
-                   "t": e[2], "p": e[3], "n": e[5], "u": e[7], "f": e[9],
-                   "r": rb and [_carry_str(rb.static), dict(rb.top),
-                                _carry_str(bytes(rb.msgs)),
-                                rb.reply and [rb.reply[0],
-                                              _carry_str(rb.reply[1])]]}
-        yield json.dumps(row, ensure_ascii=False).encode("utf-8", "surrogateescape")
-
-
-def _carry_out(certdir) -> int:
-    """Send `_carry_lines` to ONE successor, the process `proxy.json` names if
-    it listens on a `<certdir>/.carry-<pid>.sock`, else the newest such socket
-    (never the first of the sorted names: a draining process's would win), and
-    return how many bodies went. The connect and the send together stop at
-    `_CARRY_OUT_S`; what has not gone by then, or to a socket nobody listens
-    on, is dropped."""
-    with _carry_lock:
-        end, sent = time.monotonic() + _CARRY_OUT_S, 0
-        pid = (read_daemon_state(certdir) or {}).get("pid")
-        named = f"{_CARRY_SOCK_PREFIX}{pid}.sock"
-        socks = []
-        for path in Path(certdir).glob(f"{_CARRY_SOCK_PREFIX}*.sock"):
-            with contextlib.suppress(OSError):  # gone since the listing
-                socks.append((path.name == named, path.stat().st_mtime, path))
-        for *_, path in sorted(socks, reverse=True):
-            if (left := end - time.monotonic()) <= 0:
-                break
-            with socket.socket(socket.AF_UNIX) as s:
-                try:
-                    s.settimeout(left)
-                    s.connect(str(path))
-                except OSError:
-                    continue  # a socket nobody listens on
-                try:
-                    for line in _carry_lines():
-                        if (left := end - time.monotonic()) <= 0:
-                            break
-                        s.settimeout(left)
-                        s.sendall(line + b"\n")
-                        sent += 1
-                except OSError:
-                    pass  # too slow, or gone: the rest is dropped
-            break
-        if sent:
-            with _affinity_lock:
-                _affinity_carry["sent"] += sent
-            _log_lifecycle(
-                f"session affinity: carried {sent} kept body(ies) out to the successor")
-        return sent
-
-
-def _carry_land(rows: list) -> int:
-    """Land the rows a predecessor sent (`_carry_lines`) as kept bodies and
-    return how many landed. A row lands only for a session bound here to the
-    slot it was sent on, that holds no body of its own (its own capture wins),
-    on a slot this snapshot keeps, and not past its TTL. The bearer is this
-    process's token for the slot; the idle clock converts back from wall time.
-    A malformed row lands nothing. The bodies are decoded BEFORE the lock, which
-    the request path waits on and which only the checks and the insert take."""
-    wall, built = time.time(), []
-    for r in rows:
-        try:
-            rb = None
-            if r["r"]:
-                static, top, msgs, reply = r["r"]
-                rb = _Rebuild(_carry_bytes(static), top, _carry_bytes(msgs))
-                rb.reply = reply and (reply[0], _carry_bytes(reply[1]))
-            built.append((r["s"], tuple(r["i"]), max(0.0, wall - r["w"]), [
-                [tuple(h) for h in r["h"]], _carry_bytes(r["b"]), r["t"], r["p"],
-                None, r["n"], None, r["u"], None, r["f"], rb, None]))
-        except (KeyError, TypeError, ValueError, AttributeError):
-            continue
-    now, landed = time.monotonic(), 0
-    with _affinity_lock:
-        for session, ident, idle, entry in built:
-            bound, kept = _affinity.get(session), _affinity_kept.get(ident)
-            if (session in _affinity_last or bound is None or kept is None
-                    or _affinity_idents.get(bound[0]) != ident
-                    or idle >= entry[2]):
-                continue
-            entry[4], entry[8] = now - idle, kept[0]
-            _affinity_last[session] = entry
-            landed += 1
-        _affinity_trim()
-        _affinity_carry["landed"] += landed
-    return landed
-
-
-def _rebuild_stage(prior, parts, body, why, at):
-    """Under `_affinity_lock`: take the held request ``body`` into its
-    session's rebuild and return the one it leaves, awaiting its reply, or
-    None. ``prior`` is the rebuild the session's last request left, ``parts``
-    this body's `_rebuild_parts`, ``why`` the reason `_affinity_capture` keeps
-    no body for it, ``at`` the idle clock of the entry it replaces. A create
-    starts a rebuild. A continue extends ``prior`` with the reply it relayed
-    and its own messages when it names that reply, else ``prior`` is lost: the
-    thread the continue speaks of is not the one that was rebuilt."""
-    live = prior if prior is not None and prior.dead is None else None
-    if why or parts is None:
-        _rebuild_kill(live, why or "unreadable")
-        return None
-    create, prev, static, top, msgs = parts
-    if create:
-        # the API takes four breakpoints, and the ping puts one on the last block
-        if static.count(b'"cache_control"') > 3:
-            _rebuild_dropped("no room for a breakpoint")
-            return None
-        live = _Rebuild(static, top, b",".join(msgs), body)
-    elif live is None:
-        return None
-    elif live.reply is None or live.reply[0] != prev:
-        _rebuild_kill(live, "continue does not chain")
-        return None
-    else:
-        live.mark = (len(live.msgs), live.reply, live.top, at)
-        live.msgs += b"," + live.reply[1] + b"," + b",".join(msgs)
-        live.top, live.reply, live.body = top, None, body
-    if live.size > _AFFINITY_BODY_MAX:
-        _rebuild_kill(live, "rebuild over the body cap")
-        return None
-    _rebuild_counts["kept"] += 1
-    return live
-
-
-def _rebuild_settle(rb, entry, body, code: int, message) -> None:
-    """The exchange ``rb`` awaited ended. A 2xx reply relayed whole
-    (``message``, from `_SseReply`) is kept for the next continue to name; a
-    cut one is not, and no continue chains to it (the cache still holds the
-    request's messages, so a ping can go out). A 429, 5xx or 400 (and an
-    `error` event under 200, as `_ReplyTee` reports it) made no message and
-    moved no thread, and renewed no cache: a continue is given back by the
-    rebuild and ``entry`` (its session's kept body) gets back the idle clock it
-    had, and its retry names the same reply. A 404 (the thread is gone: the
-    client replays a create) and a failed create drop it. A request that
-    superseded ``body`` since owns ``rb`` now."""
-    reply = None if message is None else _json_bytes(_rebuild_message(
-        {"role": "assistant", "content": message[1]}))
-    with _affinity_lock:
-        if rb.body is not body or rb.dead is not None:
-            return
-        rb.body, mark, rb.mark = None, rb.mark, None
-        if 200 <= code < 300:
-            rb.reply = None if reply is None else (message[0], reply)
-            if rb.size > _AFFINITY_BODY_MAX:
-                _rebuild_kill(rb, "rebuild over the body cap")
-            _affinity_trim()
-        elif mark is None or code == 404:
-            _rebuild_kill(rb, "not 2xx")
-        else:
-            n, rb.reply, rb.top, entry[4] = mark
-            del rb.msgs[n:]
-
-
-def _full_settle(entry, session: str, code: int) -> None:
-    """The request ``entry`` (``session``'s kept full body) awaited was
-    answered. `_affinity_capture` kept it, with the idle clock of its capture,
-    before its reply was known; a 2xx makes that so. A 429, 5xx or 400 (and an
-    `error` event under 200, as `_ReplyTee` reports it) wrote no cache: the
-    request before it still holds the cache, so ``entry`` gets that request
-    back whole (body, clock, pings), and is forgotten when there was none. A
-    request that superseded ``entry`` since owns the session now."""
-    with _affinity_lock:
-        mark = entry[11]
-        if mark is None or _affinity_last.get(session) is not entry:
-            return
-        entry[11] = None
-        if 200 <= code < 300:
-            return
-        if mark:
-            entry[:9] = mark
-        else:
-            _held_forget(session, "not 2xx")
-
-
-def _rebuilt_create(static: bytes, top: dict, msgs: bytes) -> dict:
-    """The `create` a rebuild is pinged as: the latest request's fields, the
-    create's `system` and `tools`, every message, and the one message
-    breakpoint on the last block of the last message (the client puts it
-    there on every request, and the system's are kept as they were)."""
-    messages = json.loads(b"[" + msgs + b"]")
-    last = messages[-1]
-    if isinstance(last["content"], str):
-        last["content"] = [{"type": "text", "text": last["content"]}]
-    last["content"][-1]["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
-    return {**top, **json.loads(static), "thread": {"type": "create"},
-            "messages": messages}
-
-
-class _SseReply:
-    """The assistant message an SSE reply streams, rebuilt as its bytes pass:
-    the blocks `content_block_start` opens, with the text, thinking, signature
-    and tool-input deltas applied. ``message`` is `(id, content)` once
-    `message_stop` has arrived and nothing is missing, else None: a stream cut
-    short, an error event (``errored``), a delta this does not apply, a stream
-    over ``cap`` bytes. Such a reply is never carried: the prefix a ping read
-    would have a hole in it."""
-    _DELTAS = {"text_delta": "text", "thinking_delta": "thinking",
-               "signature_delta": "signature", "input_json_delta": "partial_json"}
-
-    def __init__(self, cap: int):
-        self._cap, self._seen, self._buf = cap, 0, bytearray()
-        self._id, self._blocks, self._open, self._parts = None, {}, set(), {}
-        self._stopped = self._broken = self.errored = False
-
-    def feed(self, data: bytes) -> None:
-        if self._broken:
-            return
-        self._seen += len(data)
-        self._buf += data.replace(b"\r", b"")
-        try:
-            if self._seen > self._cap:
-                raise ValueError("over its cap")
-            while (end := self._buf.find(b"\n\n")) >= 0:
-                raw = bytes(self._buf[:end])
-                del self._buf[:end + 2]
-                self._event(raw)
-        except Exception:  # noqa: BLE001 (a reply this cannot read is no message)
-            self._broken = True
-            self._buf.clear()
-
-    def ends(self, data: bytes) -> bool:
-        """Whether feeding ``data`` can settle the reply: it, or the open
-        frame it continues, names `message_stop` or `error`. A false positive
-        (the word in a text delta) only moves one feed before its write."""
-        frame = self._buf + data
-        return b"message_stop" in frame or b"error" in frame
-
-    def _event(self, raw: bytes) -> None:
-        data = b"".join(l[5:].strip() for l in raw.split(b"\n")
-                        if l.startswith(b"data:"))
-        if not data:
-            return
-        ev = json.loads(data)
-        kind = ev["type"]
-        if kind == "message_start":
-            if self._id is not None:
-                raise ValueError("two messages")
-            self._id = ev["message"]["id"]
-        elif kind == "content_block_start":
-            self._blocks[ev["index"]] = ev["content_block"]
-            self._open.add(ev["index"])
-            self._parts[ev["index"]] = {}
-        elif kind == "content_block_delta":
-            field = self._DELTAS[ev["delta"]["type"]]
-            self._parts[ev["index"]].setdefault(field, []).append(
-                ev["delta"][field])
-        elif kind == "content_block_stop":
-            block = self._blocks[ev["index"]]
-            for field, pieces in self._parts.pop(ev["index"]).items():
-                text = "".join(pieces)
-                if field != "partial_json":
-                    block[field] = block.get(field, "") + text
-                elif text:
-                    block["input"] = json.loads(text)
-            self._open.discard(ev["index"])
-        elif kind == "message_stop":
-            self._stopped = True
-        elif kind == "error":
-            self.errored = True
-            raise ValueError("an error event")
-
-    @property
-    def message(self) -> "tuple | None":
-        if (self._broken or not self._stopped or self._open
-                or self._id is None):
-            return None
-        return self._id, [self._blocks[i] for i in sorted(self._blocks)]
-
-
-def _tee_guard(method):
-    """A `_ReplyTee` method that never raises: a failure turns the tee off for
-    the rest of its request and drops the rebuild still awaiting it, counted.
-    The tee is a statistic of the relay, never part of it."""
-    @functools.wraps(method)
-    def guarded(self, *args):
-        if not self._off:
-            try:
-                return method(self, *args)
-            except Exception:  # noqa: BLE001
-                self._off = True
-                with contextlib.suppress(Exception), _affinity_lock:
-                    if self._rb is not None and self._rb.body is self._body:
-                        _rebuild_kill(self._rb, "tee failed")
-    return guarded
-
-
-class _ReplyTee:
-    """What `_relay_response` hands the status and every body byte of the
-    reply to an armed request, to rebuild the assistant message the session's
-    next continue builds on (`_SseReply`), for a held one, and to tell a
-    request that failed from one that did not, for either. It settles the
-    session's `_Rebuild` (`_rebuild_settle`), or for a full body its entry
-    (`_full_settle`), with what came of it: at `message_stop` or an `error`
-    event, which the relay feeds here before sending it (`_relay_write`), for
-    a non-2xx at ``start``, before its head goes out, else at ``end``, for a
-    stream that never got there. A relay that never reached a body (the
-    request was taken back and resent) settles nothing."""
-
-    def __init__(self, entry, session: str, body):
-        self._entry, self._session, self._rb, self._body = (
-            entry, session, entry[10], body)
-        self._code = self._reply = None
-        self._off = False
-
-    @_tee_guard
-    def start(self, code: int) -> None:
-        self._code = code
-        self._reply = _SseReply(_AFFINITY_BODY_MAX) if 200 <= code < 300 else None
-        if self._reply is None:
-            self.end()  # a failed request: its retry may follow the head
-
-    @_tee_guard
-    def ends(self, data: bytes) -> bool:
-        return self._reply is not None and self._reply.ends(data)
-
-    @_tee_guard
-    def feed(self, data: bytes) -> None:
-        if self._reply is not None:
-            self._reply.feed(data)
-            if self._reply.message is not None or self._reply.errored:
-                self.end()
-
-    @_tee_guard
-    def end(self) -> None:
-        code, reply, self._code, self._reply = self._code, self._reply, None, None
-        if code is not None:
-            # an `error` event under 200 (an overloaded_error mid-stream) is
-            # a failed request, as the API's 529 is
-            code = 529 if reply and reply.errored else code
-            if self._rb is None:
-                _full_settle(self._entry, self._session, code)
-            else:
-                _rebuild_settle(self._rb, self._entry, self._body, code,
-                                reply.message if reply else None)
-
-
-def _reply_tee(headers, body, path: str) -> "_ReplyTee | None":
-    """The tee for the request ``body``, when `_affinity_capture` kept it and
-    awaits its reply (so: a main-thread request of an armed session, held and
-    taken into its session's rebuild, or full, and still the session's
-    newest), else None. Takes no lock off a turn route, or while
-    nothing is held."""
-    if not _affinity_last or not _turn_route(path):
-        return None
-    session = next((v for k, v in headers
-                    if k.lower() == "x-claude-code-session-id"), "")
-    try:
-        with _affinity_lock:
-            entry = _affinity_last.get(session)
-            rb = entry[10] if entry else None
-            awaited = (rb.body is body if rb is not None
-                       else entry is not None and entry[1] is body
-                       and entry[11] is not None)
-    except Exception:  # noqa: BLE001 (never let a statistic break a request)
-        return None
-    return _ReplyTee(entry, session, body) if awaited else None
-
-
 class _ProfileTee:
-    """`_relay_response`'s tee (`start`, `ends`, `feed`, `end`, as
-    `_ReplyTee`'s) for a SWAPPED profile answer: a 200 body is kept, whole, as
+    """`_relay_response`'s tee (`start`, `feed`, `end`) for a SWAPPED profile
+    answer: a 200 body is kept, whole, as
     the pinned account's remembered profile (`remember_pin_profile`, T3510). It
     reads a plain body because the request that arms it asks for identity."""
 
@@ -5303,9 +4617,6 @@ class _ProfileTee:
 
     def start(self, code: int) -> None:
         self._code = code
-
-    def ends(self, data: bytes) -> bool:
-        return False  # nothing the client does next waits for this one
 
     def feed(self, data: bytes) -> None:
         if len(self._buf) <= self._MAX:
@@ -5358,9 +4669,6 @@ class _SseErrorTap:
         if self._inner is not None:
             self._inner.start(code)
 
-    def ends(self, data: bytes) -> bool:
-        return self._inner is not None and self._inner.ends(data)
-
     def feed(self, data: bytes) -> None:
         if self._inner is not None:
             self._inner.feed(data)
@@ -5405,173 +4713,6 @@ class _SseErrorTap:
                 + (f"; {more} more" if more else ""))
 
 
-def _affinity_capture(certdir, headers, body: bytes, path: str,
-                      inject=None) -> bool:
-    """Keep ``body`` as its session's last main-thread body when armed and it
-    asks for the 1 h tier, replacing the one before; a main-thread body that
-    writes a cache of another kind (a 5 min final breakpoint, too big to keep,
-    or a `message-threads-` turn with none, which advances the server's thread)
-    drops it, since the last body is the one a ping would replay. A body with
-    no `cache_control` at all (a side call: title, hook evaluation) writes no
-    cache and says nothing of the 1 h entry the API holds, so it is ignored.
-    True when it kept one. The main thread is told from a subagent by the
-    agent-id headers Claude Code puts on a subagent (it shares the session id
-    and often the tier, so the tier alone does not say). ``inject`` is
-    `_affinity_pick`'s answer: the bearer the request goes out on is its token,
-    else the client's.
-
-    A held body (one with a `thread`) is also taken into the session's
-    `_Rebuild` (`_rebuild_stage`), which its reply then completes
-    (`_reply_tee`): that, not the body, is what a ping of it sends. A full
-    body is kept before its reply is known, and carries the entry it replaces
-    (the last that was answered, if this one is not yet): its reply settles it
-    (`_full_settle`), and a failed request gives that entry back.
-
-    The tables are bounded: past `_AFFINITY_BODY_TOTAL` bytes (bodies and
-    rebuilds) the oldest go, and a body whose session lost its `_affinity`
-    entry goes with it."""
-    if session_affinity_config(certdir) is None or not body:
-        return False
-    session = client = ""
-    for k, v in headers:
-        kl = k.lower()
-        if kl in _SUBAGENT_HEADERS:
-            return False
-        if kl == "x-claude-code-session-id":
-            session = v
-        elif kl == "authorization":
-            client = _bearer(v)
-    if not session:
-        return False
-    sent = [(k, v) for k, v in headers if k.lower() != "authorization"]
-    # a body over the cap is not parsed on the request thread: it is not kept
-    over = len(body) > _AFFINITY_BODY_MAX
-    req = None
-    if not over and b'"thread"' in body:
-        with contextlib.suppress(ValueError):
-            req = json.loads(body)
-    form = _keepalive_form(req)
-    held = form == "held"
-    has_cc = b'"cache_control"' in body
-    if not (has_cc or held):
-        return False
-    ttl_s = None if over else _final_cache_ttl_s(body, req)
-    why = (None if ttl_s == 3600.0 else "5 min tier" if ttl_s else
-           "over the body cap" if over else
-           "unreadable" if has_cc else "no breakpoint")
-    parts = _rebuild_parts(req) if held and not why else None
-    with _affinity_lock:
-        old = _affinity_last.pop(session, None)
-        why = why or (None if session in _affinity else "session not bound")
-        if held:
-            rb = _rebuild_stage(old[10] if old else None, parts, body, why,
-                                old[4] if old else None)
-        else:  # a body that is not parsed, or not held, carries no rebuild on
-            rb = None
-            _rebuild_kill(old[10] if old else None, why or "body not held")
-        if why:
-            dropped = _affinity_captures["dropped"]
-            dropped[why] = dropped.get(why, 0) + 1
-            return False
-        _affinity_captures["kept"] += 1
-        # a held body gives nothing back (its rebuild does); a full one the
-        # entry that held the cache before it, or what that one gives back
-        mark = (None if held else old[11] if old and old[11] is not None
-                else old[:9] if old and old[9] == "full" else [])
-        _affinity_last[session] = [
-            sent, body, ttl_s,
-            # a held body is the new turn only: its bytes say nothing
-            0 if held else len(body) // 4,
-            time.monotonic(), 0, None, path, inject[0] if inject else client,
-            form, rb, mark]
-        for gone in [x for x in _affinity_last if x not in _affinity]:
-            _held_forget(gone, "session not bound")
-        _affinity_trim()
-        return session in _affinity_last
-
-
-def _ping_error_note(raw: bytes, rheaders, ratelimit: dict) -> str:
-    """What the API said to a failed ping, for the lifecycle line: its
-    `error.type`, `error.details.error_code` and `error.message` (120
-    characters, no newline or backtick), the `request-id` header and the
-    utilization headers. Never the body as received, the request, or any other
-    header."""
-    err = {}
-    with contextlib.suppress(ValueError, AttributeError):
-        err = json.loads(raw).get("error")
-    err = err if isinstance(err, dict) else {}
-    details = err.get("details")
-    rid = next((v for k, v in rheaders if k.lower() == "request-id"), "")
-
-    def clean(v, n):
-        return re.sub(r"[\x00-\x1f\x7f`]+", " ", str(v or ""))[:n]
-
-    return "".join((
-        f" {clean(err.get('type'), 60)}" if err.get("type") else "",
-        f"/{clean(details.get('error_code'), 60)}"
-        if isinstance(details, dict) and details.get("error_code") else "",
-        f": {clean(err.get('message'), 120)}" if err.get("message") else "",
-        f"; request-id {clean(rid, 80)}" if rid else "",
-        *(f" {k}={v}" for k, v in ratelimit.items())))
-
-
-def _form_stat(form: str) -> dict:
-    """Under `_affinity_lock`: ``form``'s ping counts (`_form_pings`)."""
-    return _form_pings.setdefault(form, {
-        "sent": 0, "hit": 0, "refused": {}, "cost": dict.fromkeys(_PING_COST_KEYS, 0)})
-
-
-def _keepalive_refuse(session: str, why: str, entry,
-                      drop: bool = False) -> str:
-    """Count the sender declining ``entry``, ``session``'s body, for ``why``:
-    once per reason until the session's next real request, since it is asked
-    every tick. ``drop`` also forgets it, so it is not asked again. A request
-    that replaced ``entry`` meanwhile owns the session now: its body is left
-    alone, and the refusal is counted."""
-    with _affinity_lock:
-        mine = _affinity_last.get(session) is entry
-        if mine and drop:
-            _held_forget(session, why)
-        if not mine or entry[6] != why:
-            for refused in (_affinity_pings["refused"],
-                            _form_stat(_ping_form(entry))["refused"]):
-                refused[why] = refused.get(why, 0) + 1
-            if mine:
-                entry[6] = why
-    return why
-
-
-def _keepalive_not_kept_line(ident, now: float) -> None:
-    """Say why a session that is otherwise due was refused for its slot not
-    being kept: one `daemon.log` line per slot and reason per
-    `_BUSY_REPORT_COOLDOWN_S`, the slot and the reason and no session."""
-    with _affinity_lock:
-        slot = ident[0] if ident else "?"
-        why = ("no slot stores its token" if ident is None else
-               "resting after a refusal" if _affinity_rest.get(ident, 0.0) > now
-               else "its stored token is in its expiry buffer"
-               if ident in _affinity_kept
-               else _affinity_why.get(ident) or "it is in no snapshot")
-        more = _affinity_due(_affinity_declined,
-                             f"keep-alive slot {slot}: {why}", now)
-    if more is not None:
-        _log_lifecycle(
-            f"session affinity: a due keep-alive was refused, slot {slot} is "
-            f"not kept ({why})" + (f"; {more} more" if more else ""))
-
-
-def _sent_on_binding(entry, bound) -> bool:
-    """Under `_affinity_lock`: whether ``entry``'s request went out on the
-    account its session is bound to (``bound``, its `_affinity` row): the same
-    bearer, or two bearers of one slot (a token that rotated is the same
-    cache). A stale snapshot sends a request on the client's bearer and leaves
-    the binding where it was; that body's cache is on the client's account."""
-    sent, mine = entry[8], bound[0]
-    return sent == mine or (
-        _affinity_idents.get(sent) is not None
-        and _affinity_idents.get(sent) == _affinity_idents.get(mine))
-
-
 def _affinity_slot_kept(ident: tuple, now: float) -> bool:
     """Under `_affinity_lock`: whether the pin would keep a warm session on
     ``ident`` now: in the snapshot's kept slots, not resting, its stored token
@@ -5585,52 +4726,27 @@ def _cache_aware_report(certdir) -> dict:
     """`/health`'s `cache_aware` key. Per slot, over the conversations (main
     threads and subagents) bound to it whose last request is inside the TTL:
     `warm`, how many of those sit on a slot the pin would keep (`kept`,
-    snapshot freshness aside), `prefix_est` the SUM of their kept bodies'
-    estimates in tokens (what rides on the slot), and `ttl_left_min_s` the
-    least TTL left among them (on the kept body's own clock where there is
-    one, the clock the sender acts on, else the binding's).
-    `captures`: main-thread bodies kept, and dropped by reason. `pings` also
-    splits its counts by `forms` (sent, hit, refused by reason, cost), and
-    `rebuilds` counts the held requests a `_Rebuild` took in and the rebuilds
-    lost, by reason, and `carry` the kept bodies sent to a successor and landed
-    from a predecessor (`sent`, `landed`). Never a session id or a byte of a
-    conversation. Empty `slots` when not armed."""
+    snapshot freshness aside), and `ttl_left_min_s` the least TTL left among
+    them. Never a session id or a byte of a conversation. Empty `slots` when
+    not armed."""
     cfg = session_affinity_config(certdir)
     now = time.monotonic()
     slots: dict = {}
     with _affinity_lock:
         try:
-            for session, (bearer, at) in (_affinity.items() if cfg else ()):
+            for bearer, at in (_affinity.values() if cfg else ()):
                 ident, warm = _affinity_idents.get(bearer), cfg[0] - (now - at)
                 if ident is None or warm <= 0:
                     continue
-                body = _affinity_last.get(session)
-                # the clock the sender acts on: the body's, not the binding's
-                left = max(0, int(warm if body is None
-                                  else body[2] - (now - body[4])))
                 row = slots.setdefault(ident[0], {
-                    "warm": 0, "kept": 0, "prefix_est": 0,
-                    "ttl_left_min_s": left})
+                    "warm": 0, "kept": 0, "ttl_left_min_s": int(warm)})
                 row["warm"] += 1
                 row["kept"] += _affinity_slot_kept(ident, now)
-                row["prefix_est"] += (body or (0,) * 4)[3]
-                row["ttl_left_min_s"] = min(row["ttl_left_min_s"], left)
+                row["ttl_left_min_s"] = min(row["ttl_left_min_s"], int(warm))
         except Exception:  # noqa: BLE001 — a liveness probe answers anyway
             slots = {}
-        pings = {**_affinity_pings, "refused": dict(_affinity_pings["refused"]),
-                 "cost": dict(_affinity_ping_cost),
-                 "forms": {f: {**v, "refused": dict(v["refused"]),
-                               "cost": dict(v["cost"])}
-                           for f, v in _form_pings.items()}}
-        captures = {**_affinity_captures,
-                    "dropped": dict(_affinity_captures["dropped"])}
-        rebuilds = {**_rebuild_counts,
-                    "dropped": dict(_rebuild_counts["dropped"])}
-        carry = dict(_affinity_carry)
     at = _affinity_snap["at"]
-    return {"armed": cfg is not None, "slots": slots, "pings": pings,
-            "captures": captures, "rebuilds": rebuilds, "carry": carry,
-            "since": _iso_utc(_AFFINITY_SINCE),
+    return {"armed": cfg is not None, "slots": slots,
             "snapshot": {
                 "age_s": None if at == -math.inf else round(now - at, 1),
                 "last_rebuild_ms": _affinity_snap["ms"],
@@ -5775,7 +4891,7 @@ def _gzip_request(certdir, path, headers, body) -> "bytes | None":
     """The gzipped wire form of a model-route body, or None to send it as is.
 
     A request naming any Content-Encoding, or under 4 KiB, passes through
-    byte for byte. The caller keeps the plaintext for capture, tee, trace and
+    byte for byte. The caller keeps the plaintext for tee, trace and
     retries, and sets Content-Encoding and Content-Length itself.
     """
     if (not body or len(body) < _GZIP_REQ_MIN
@@ -19244,9 +18360,6 @@ def _watch_own_code(
                     # release shuts the socket down, and the successor accepts
                     # on this very open socket. Detached, it stays listening.
                     server.release_listener(hand_down=True)
-                    with contextlib.suppress(Exception):  # never costs the leave
-                        _carry_out(certdir)
-                    setattr(server, "_carry_owed", False)
                     server.await_inflight(_HANDOVER_DRAIN_SECONDS)
                     os._exit(0)
                 # THE WAIT ENDS BY THE CLOCK, NOT BY `attempts` (T3169).
@@ -19533,13 +18646,6 @@ def _watch_own_code(
                 _log_lifecycle(
                     "spawn lock released — draining outside it, so nothing "
                     "waiting to spawn is blocked by however long this takes")
-                # THE KEPT BODIES GO NOW, not at the release (`release_listener`
-                # sent nothing: no successor existed). Its carry socket is
-                # bound before it publishes, and the listener is long handed
-                # over, so the short send delays only this drain.
-                with contextlib.suppress(Exception):  # never costs the handover
-                    _carry_out(certdir)
-                setattr(server, "_carry_owed", False)
                 # THE PORT NEVER LEFT: the listening socket went down by fd,
                 # so arrivals queue in the backlog the whole time this waits.
                 server.await_inflight(_HANDOVER_DRAIN_SECONDS)
@@ -20454,10 +19560,6 @@ def _resume_serving(server) -> bool:
     """
     try:
         server._stop = False
-        # SERVING AGAIN OWES NO SUCCESSOR ANYTHING: a hand-down whose spawn
-        # failed left this set, and the sender's switch-off then waited on a
-        # carry that is never coming.
-        server._carry_owed = False
         server.start()
     except Exception as exc:  # noqa: BLE001 — the caller has a fallback
         _log_lifecycle(f"could not resume serving: {exc!r}")
@@ -20553,19 +19655,13 @@ def _resident() -> str:
         return ""
 
 
-def _give_back_memory(server) -> None:
+def _give_back_memory() -> None:
     """A process that handed its port over relays its streams for hours and
-    takes on nothing new: drop the kept bodies (the successor has them) and
-    give the freed pages back to the system. Run as `_wait_for_tunnels` starts,
-    so by every drain on no clock and by no capped one nobody took over.
-    Nothing while `_carry_owed`: the successor has not had them yet. Never
-    raises."""
-    if getattr(server, "_carry_owed", False):
-        return
+    takes on nothing new: give the freed pages back to the system. Run as
+    `_wait_for_tunnels` starts, so by every drain on no clock and by no capped
+    one nobody took over. Never raises."""
     with contextlib.suppress(Exception):
         before = _resident()
-        with _carry_lock, _affinity_lock:
-            _held_clear("handed over")
         gc.collect()
         with contextlib.suppress(Exception):
             _glibc().malloc_trim(0)
@@ -21882,7 +20978,6 @@ class PinProxy:
         self._trace_tick_thread = threading.Thread(
             target=self._trace_tick_loop, daemon=True)
         self._trace_tick_thread.start()
-        self._carry_in_held_start()
         _provider = getattr(self, "_pin_token_provider", None)
         if getattr(_provider, "can_pin_cached", None) is not None:
             threading.Thread(target=self._warm_mint_cache, daemon=True).start()
@@ -22158,84 +21253,6 @@ class PinProxy:
             _log_lifecycle(f"session affinity: carried {len(got)} warm "
                            f"binding(s) in from the predecessor")
             _affinity_kick(cfg[1], cfg[2])
-
-    def _carry_in_held_start(self) -> None:
-        """When armed, listen on `<certdir>/.carry-<pid>.sock` (0600) for the
-        kept bodies a predecessor sends (`_carry_out`), on a thread that gives
-        up after `_CARRY_IN_S` or when `release_listener` closes the socket. A
-        path the OS refuses (over 107 bytes on Linux, 103 on macOS; a
-        read-only directory) carries nothing in, and the bodies are dropped as
-        they always were."""
-        t = getattr(self, "_carry_in_thread", None)
-        certdir = getattr(self, "_certdir", None)  # a stub proxy has none
-        if (t is not None and t.is_alive()
-                or session_affinity_config(certdir) is None):
-            return
-        path = Path(certdir) / f"{_CARRY_SOCK_PREFIX}{os.getpid()}.sock"
-        srv = socket.socket(socket.AF_UNIX)
-        # NO UMASK: it is the process's, and a directory another thread creates
-        # while it is narrowed is born unusable. Connecting needs write on the
-        # file, which the usual umask already denies to others, and the
-        # certdir sits under the user's own tree.
-        try:
-            path.unlink(missing_ok=True)
-            srv.bind(str(path))
-            path.chmod(0o600)
-            srv.listen(1)
-            ino = path.stat().st_ino
-        except OSError:
-            srv.close()
-            return
-        self._carry_in_path, self._carry_in_srv = path, srv
-        self._carry_in_thread = threading.Thread(
-            target=self._carry_in_held, args=(srv, path, ino), daemon=True)
-        self._carry_in_thread.start()
-
-    def _carry_in_held(self, srv, path, ino) -> None:
-        """Take the predecessor's connection, read its lines, and land them
-        (`_carry_land`) once the first snapshot has landed the bindings they
-        hang on; the sender starts if any landed. Every step is bounded."""
-        conn = None
-        try:
-            srv.settimeout(0.5)
-            end = time.monotonic() + _CARRY_IN_S
-            while (conn is None and time.monotonic() < end
-                   and not self._trace_tick_stop.is_set()):
-                with contextlib.suppress(socket.timeout):
-                    conn = srv.accept()[0]
-        except OSError:
-            pass
-        finally:
-            srv.close()
-            with contextlib.suppress(OSError):
-                if path.stat().st_ino == ino:  # not a later start's own
-                    path.unlink()
-        if conn is None:
-            return
-        rows, size = [], 0
-        try:
-            conn.settimeout(_CARRY_OUT_S)
-            end = time.monotonic() + 2 * _CARRY_OUT_S
-            with conn, conn.makefile("rb") as f:
-                while size < 2 * _AFFINITY_BODY_TOTAL and time.monotonic() < end:
-                    if not (line := f.readline(64 << 20)):
-                        break
-                    size += len(line)
-                    with contextlib.suppress(ValueError):
-                        rows.append(json.loads(_carry_str(line)))
-        except OSError:
-            pass
-        end = time.monotonic() + _AFFINITY_STALE_S
-        while (_affinity_snap["at"] == -math.inf and time.monotonic() < end
-               and not self._trace_tick_stop.wait(0.2)):
-            pass
-        landed = (_carry_land(rows) if rows and not self._stop
-                  and session_affinity_config(self._certdir) is not None else 0)
-        if rows:
-            _log_lifecycle(f"session affinity: {len(rows)} kept body(ies) came "
-                           f"from the predecessor, {landed} landed")
-        if landed:
-            self._keepalive_ensure()
 
     def _carry_affinity_tick(self) -> None:
         """Write the warm bindings where a successor reads them, when armed,
@@ -22973,32 +21990,7 @@ class PinProxy:
         Either way this returns only once our accept loop has ENDED. A
         signalled-but-running loop would keep winning connections from a
         socket it no longer serves.
-
-        THE KEPT BODIES GO FIRST, to a successor already listening for them
-        (`_carry_out`): this generation forgets them once `_stop` is set, and
-        the successor of a holder or of a relocation has published by now.
-        Still accepting meanwhile, so the short send stalls no one; with no
-        successor on a carry socket it costs nothing. The hand-down arm
-        (``hand_down``) releases BEFORE its successor is spawned, so nothing
-        listens yet: it sends nothing here, and `_watch_own_code` sends once
-        the successor it spawned has published, which is why `_carry_owed`
-        keeps the sender from forgetting the bodies until it has.
-
-        THIS PROCESS STOPS TAKING A CARRY HERE, before it sends: it is no
-        longer the server, and a later handover's send (to the process
-        `proxy.json` names, else the newest socket) must not find it.
         """
-        srv, self._carry_in_srv = getattr(self, "_carry_in_srv", None), None
-        if srv is not None:
-            srv.close()  # its thread ends at its next poll and drops the rest
-            self._carry_in_thread = None
-            with contextlib.suppress(OSError):
-                self._carry_in_path.unlink()
-        if not hand_down and not self._stop and _affinity_last:
-            with contextlib.suppress(Exception):  # a carry never costs the release
-                _carry_out(self._certdir)
-        if hand_down:  # a later release (a TERM's) forgives no debt
-            self._carry_owed = True
         self._stop = True
         srv, self._srv = self._srv, None
         # JOIN, do not merely set the flag. The loop polls with a 0.5s
@@ -24335,7 +23327,7 @@ class PinProxy:
         here cannot outlast that.
         """
         # HERE, NOT AT EACH EXIT: every drain on no clock passes this way.
-        _give_back_memory(self)
+        _give_back_memory()
         # A LIVE BRIDGE IS SERVED UNTIL IT ENDS, ON NO CLOCK. This loop once
         # carried a deadline that released the keepalived Remote Control stream
         # once it passed, on the reasoning that waiting can never outlast a
@@ -27159,11 +26151,6 @@ class PinProxy:
         inject = None
         if _model_route(path):
             inject = _affinity_pick(getattr(self, "_certdir", None), headers)
-            # a turn route only: a safeguards body must not replace the session's
-            if _turn_route(path) and _affinity_capture(
-                    getattr(self, "_certdir", None), headers, body, path,
-                    inject):
-                self._keepalive_ensure()
         if inject:
             headers = _swap_credential(headers, inject[0])
         # ON THE THREAD-LOCAL, because the only place the round trip ENDS is
@@ -27665,8 +26652,7 @@ class PinProxy:
                      or trace_target(getattr(self, "_certdir", None)))
                 else "")
             tee = (_ProfileTee(getattr(self, "_certdir", None))
-                   if swapped and _is_profile_route(path)
-                   else _reply_tee(headers, body, path))
+                   if swapped and _is_profile_route(path) else None)
             # T3753: the relay reads this reply's body, so it must be plain.
             nulling = _nulls_bootstrap_account(
                 path, _ua, getattr(self, "_pin_token_provider", None))
@@ -27697,9 +26683,9 @@ class PinProxy:
                     v = up_host
                     sent_host = True
                 if kl == "accept-encoding" and (tee is not None or nulling):
-                    # identity: the tee (held or full) reads plain SSE, and
-                    # decoding gzip or br here would take a codec (br, a
-                    # dependency) for a reply of a few KB
+                    # identity: the tee reads a plain body, and decoding gzip
+                    # or br here would take a codec (br, a dependency) for a
+                    # reply of a few KB
                     v = "identity"
                     sent_ae = True
                 out.append(f"{k}: {v}".encode("latin1"))
@@ -27817,7 +26803,6 @@ class PinProxy:
                 # sends it, which keeps today's shared-memo behaviour.
                 session=next((v for k, v in headers
                               if k.lower() == "x-claude-code-session-id"), ""),
-                conversation=_conversation_key(headers),
                 # THE MOMENT A CUT STOPS BEING RETRYABLE. Before this fires the
                 # client has received nothing and the SDK retries; after it,
                 # part of an answer is already delivered.
@@ -27898,244 +26883,6 @@ class PinProxy:
             _release_bridge_hold()
             if tee is not None:
                 tee.end()  # the reply it relayed, or what was cut of it
-
-    def _keepalive_ensure(self) -> None:
-        """Start the keep-alive sender when a body was just kept (so: armed)
-        and none runs. A thread that cannot start costs no request."""
-        with _affinity_lock:
-            thread = getattr(self, "_keepalive_thread", None)
-            if thread is not None and thread.is_alive():
-                return
-            try:
-                thread = threading.Thread(target=self._keepalive_loop,
-                                          daemon=True)
-                thread.start()
-                self._keepalive_thread = thread
-            except Exception:  # noqa: BLE001 (1abbafd)
-                self._keepalive_thread = None
-
-    def _keepalive_loop(self) -> None:
-        """One `_keepalive_tick` a minute until it says stop (the switch is
-        off, or `release_listener` ran) or the pin stops (the event
-        `_trace_tick_loop` ends on: a drain does not set it)."""
-        while not self._trace_tick_stop.wait(_KEEPALIVE_TICK_S):
-            try:
-                if not self._keepalive_tick():
-                    return
-            except Exception:  # noqa: BLE001 (never take this thread down)
-                pass
-
-    def _keepalive_tick(self) -> bool:
-        """Ping each kept session that `_keepalive_due` says is due; False
-        when the switch is off or this process has released its listener to a
-        successor (it holds no body then). Idle is the body's own clock, not
-        the session's binding, which a request that keeps no body (a side call)
-        refreshes too. The snapshot must be fresh to rule on a slot: when it is
-        not, a session that is due but for that waits one tick while the
-        rebuild runs, and only a form the gate lets through is worth the
-        rebuild. The store is never read here."""
-        cfg = session_affinity_config(getattr(self, "_certdir", None))
-        if cfg is None or self._stop:
-            if getattr(self, "_carry_owed", False):
-                return True  # `_watch_own_code` sends these once its successor is up
-            with _carry_lock, _affinity_lock:
-                _held_clear("switched off")
-            return False
-        now = time.monotonic()
-        with _affinity_lock:
-            fresh = now - _affinity_snap["at"] < _AFFINITY_STALE_S
-            rows = []
-            for session, e in _affinity_last.items():
-                bound = _affinity.get(session)
-                if bound is not None:
-                    ident = _affinity_idents.get(bound[0])
-                    rows.append((
-                        session, e, now - e[4], e[2], e[3], e[5],
-                        _ping_form(e) in _KEEPALIVE_FORMS,
-                        _affinity_slot_kept(ident, now),
-                        _sent_on_binding(e, bound),
-                        e[10] is not None and e[10].ready(), ident))
-        due, stale = [], False
-        for (session, e, idle_s, ttl_s, prefix, pings, measured, kept, on,
-             rebuilt, ident) in rows:
-            ok, why = _keepalive_due(
-                idle_s=idle_s, pings_since_request=pings, ttl_s=ttl_s,
-                # unknown (a held body's): ping 1 measures it, ping 2 needs it
-                prefix_est=prefix or (0 if pings else _KEEPALIVE_MIN_PREFIX),
-                # the keep-alive rule asks `slot_kept` before idle, so the counter
-                # held every tick of a session that needs no ping: ask it last, here
-                slot_kept=True)
-            if ok and fresh and not kept:
-                ok, why = False, "its slot is not kept"
-            if not on:  # its cache is on an account the binding is not
-                ok, why = False, _KEEPALIVE_ELSEWHERE
-            elif ok and idle_s >= ttl_s:  # cold already: a ping would WRITE it
-                ok, why = False, "past its cache ttl"
-            elif ok and not measured:
-                ok, why = False, "form not measured"
-            elif (ok and e[9] == "held"
-                  and _keepalive_headless(e[0])):  # an exited `claude -p`
-                ok, why = False, _KEEPALIVE_HEADLESS
-            elif ok and e[9] == "held" and not rebuilt:
-                ok, why = False, _KEEPALIVE_NO_REBUILD
-            if not ok:
-                if why != _KEEPALIVE_NOT_YET:
-                    if why == "its slot is not kept" and e[6] != why:
-                        _keepalive_not_kept_line(ident, now)
-                    _keepalive_refuse(session, why, e, not on or why in (
-                        _KEEPALIVE_HEADLESS, _KEEPALIVE_NO_REBUILD))
-            elif fresh:
-                due.append((session, e))
-            else:
-                stale = True
-        if stale:
-            _affinity_kick(cfg[1], cfg[2])
-        for session, e in due:
-            self._keepalive_ping(session, entry=e)
-        return True
-
-    def _keepalive_ping(self, session: str, *, force_form: bool = False,
-                        entry=None) -> dict:
-        """Send ONE keep-alive ping for ``session`` now and return `form`,
-        `status`, `refused` (None, else why nothing was sent or the answer was
-        not a 2xx), `hit`, `usage` and `ratelimit` (the reply's
-        `anthropic-ratelimit-unified-*-utilization` headers). ``force_form``
-        skips only the `_KEEPALIVE_FORMS` gate, for a harness; whether the
-        session is due is `_keepalive_tick`'s to say. ``entry``, the body the
-        tick ruled on: when a real request has replaced it since, nothing is
-        sent, and that request's body is neither renewed nor dropped.
-
-        The session's last real body with `max_tokens` and `stream` set (a held
-        session's: the `create` its `_Rebuild` makes of its whole conversation,
-        never a replayed `continue`, which the server always refuses), on its
-        stored headers and the SNAPSHOT'S stored token for its slot, on a
-        socket of its own from `_connect_upstream`: not `_relay_response`,
-        whose 429 and 403 paths switch the account off, and not urllib, whose
-        proxy is this pin. NO refresh, no consume, no probe. A refusal of any
-        kind is counted and ends that session's pings until its next real
-        request; it enters no take-back, rest, drop or `_walled_switch_seen`."""
-        out = {"form": None, "status": None, "refused": None, "hit": False,
-               "usage": {}, "ratelimit": {}}
-        with _affinity_lock:
-            held = _affinity_last.get(session)
-            entry = held if entry is None or entry is held else None
-            bound = _affinity.get(session)
-            ident = _affinity_idents.get(bound[0]) if bound else None
-            stored = _affinity_kept.get(ident)
-            kept = _affinity_slot_kept(ident, time.monotonic())
-            other = bool(entry and bound and not _sent_on_binding(entry, bound))
-            rb = entry[10] if entry else None
-            rebuilt = ((bytes(rb.static), dict(rb.top), bytes(rb.msgs))
-                       if rb is not None and rb.ready() else None)
-        if entry is None:
-            return {**out, "refused": "no body held"}
-        headers, body, form = entry[0], entry[1], _ping_form(entry)
-        out["form"] = form
-        why = (_KEEPALIVE_ELSEWHERE if other else
-               "form not measured"
-               if form not in _KEEPALIVE_FORMS and not force_form else
-               "token expired" if stored
-               and oauth.is_oauth_token_expired(stored[1]) else
-               "its slot is not kept" if not kept else
-               _KEEPALIVE_NO_REBUILD if form == "rebuilt" and rebuilt is None
-               else None)
-        if why:
-            return {**out, "refused": _keepalive_refuse(
-                session, why, entry, other or why == _KEEPALIVE_NO_REBUILD)}
-
-        def ended(why: str, note: str = "") -> dict:
-            _log_lifecycle(
-                f"session affinity: keep-alive ping slot {ident[0]} form "
-                f"{form} failed ({why}{note}); no more for that session until "
-                f"its next request")
-            return {**out,
-                    "refused": _keepalive_refuse(session, why, entry, True)}
-
-        try:
-            req = _rebuilt_create(*rebuilt) if form == "rebuilt" else json.loads(body)
-            req.update(max_tokens=_KEEPALIVE_MAX_TOKENS, stream=False)
-            # a `create` goes to the create route, not the continue's threads URL
-            to = (entry[7] if form != "rebuilt" else
-                  "/v1/messages" + "".join(entry[7].partition("?")[1:]))
-            status, rheaders, raw = self._keepalive_exchange(
-                to, stored[0], headers,
-                json.dumps(req, separators=(",", ":")).encode())
-        except Exception as exc:  # noqa: BLE001 (a ping never fails a caller)
-            return ended(f"error {type(exc).__name__}")
-        out["status"] = status
-        out["ratelimit"] = {
-            k.lower(): v for k, v in rheaders
-            if k.lower().startswith("anthropic-ratelimit-unified-")
-            and k.lower().endswith("utilization")}
-        if not 200 <= status < 300:
-            return ended(f"http {status}",
-                         _ping_error_note(raw, rheaders, out["ratelimit"]))
-        try:
-            usage = json.loads(raw).get("usage")
-        except (ValueError, AttributeError):
-            usage = None
-        out["usage"] = usage = usage if isinstance(usage, dict) else {}
-        read, made = (usage.get(k) if isinstance(usage.get(k), int) else 0
-                      for k in ("cache_read_input_tokens",
-                                "cache_creation_input_tokens"))
-        out["hit"] = hit = read > 0 and made <= read // 10
-        now = time.monotonic()
-        with _affinity_lock:
-            stat = _form_stat(form)
-            for tally in (_affinity_pings, stat):
-                tally["sent"] += 1
-                tally["hit"] += hit
-            for k, u in _PING_COST_KEYS.items():
-                n = usage[u] if isinstance(usage.get(u), int) else 0
-                _affinity_ping_cost[k] += n
-                stat["cost"][k] += n
-            if _affinity_last.get(session) is entry:
-                entry[4] = now  # the API's cache is renewed: so is the body's
-                entry[5] += 1
-                if form == "rebuilt" and read:
-                    entry[3] = read  # the measure a held body lacks
-            if session in _affinity:  # and the binding's clock and place
-                _bounded_put(_affinity, session, (_affinity[session][0], now))
-        _log_lifecycle(
-            f"session affinity: keep-alive ping slot {ident[0]} form {form} "
-            f"status {status} cache_read {read} cache_creation {made} hit {hit}"
-            + "".join(f" {k}={v}" for k, v in out["ratelimit"].items()))
-        return out
-
-    def _keepalive_exchange(self, path: str, token: str, headers,
-                            body: bytes) -> tuple:
-        """One non-streamed POST on a socket of its own: `(status, response
-        headers, body)`. Every connect, handshake and read is bounded by
-        `_KEEPALIVE_IO_S`."""
-        skip = _HOP_BY_HOP | {"host", "content-length", "accept-encoding",
-                              "authorization", "x-api-key"}
-        # ONE credential: a stored `x-api-key` names the token the request was
-        # captured on, which the slot may have moved off since
-        gz = _gzip_request(getattr(self, "_certdir", None), path, headers, body)
-        if gz is not None:
-            body = gz
-        lines = [f"POST {path} HTTP/1.1", f"Host: {UPSTREAM_HOST}",
-                 f"Authorization: Bearer {token}", "Accept-Encoding: identity",
-                 "Connection: close", f"Content-Length: {len(body)}",
-                 *(["Content-Encoding: gzip"] if gz is not None else []),
-                 *(f"x-api-key: {token}" for k, _ in headers
-                   if k.lower() == "x-api-key"),
-                 *(f"{k}: {v}" for k, v in headers
-                   if k.lower() not in skip and not k.lower().startswith("proxy-"))]
-        up, via_loopback = self._connect_upstream()
-        try:
-            up.settimeout(_KEEPALIVE_IO_S)
-            up = _wrap_upstream(self._upstream_ctx(via_loopback), up,
-                                UPSTREAM_HOST)
-            up.sendall("\r\n".join(lines).encode("latin1") + b"\r\n\r\n" + body)
-            status = int((_read_line(up) or "").split()[1])
-            rheaders = []
-            while line := _read_line(up):
-                k, _, v = line.partition(":")
-                rheaders.append((k.strip(), v.strip()))
-            return status, rheaders, _read_body(up, rheaders)
-        finally:
-            up.close()
 
     def _upstream_conn(self) -> ssl.SSLSocket:
         """The live upstream TLS socket for this MITM connection, dialing on
@@ -31300,26 +30047,11 @@ def _nulled_bootstrap(up, lines: list[bytes], rest: bytes, length: "int | None",
     return body, True
 
 
-# A word `_SseReply.ends` looks for, cut by chunk framing with both sides in
-# hand: its first part, CRLF, the next size line, CRLF, its next byte. The
-# charset drops most CRLFs before any of the cuts is tried.
-_CUTS = [(w[:i], w[i:i + 1])
-         for w in (b"message_stop", b"error") for i in range(1, len(w))]
-_CUT_WORD = re.compile(rb"\r\n(?<=[%s]\r\n)(?:%s)" % (
-    b"".join(sorted({head[-1:] for head, _ in _CUTS})),
-    b"|".join(rb"(?<=%s\r\n)(?=[^\r\n]*\r\n%s)" % cut for cut in _CUTS)))
-
-
 def _relay_write(tee, data: bytes, send, wire: bytes) -> None:
-    """``send(wire)``, and hand ``tee`` the body bytes ``data`` it carries. A
-    client that has read `message_stop` sends its next `continue` on another
-    connection at once, so a write that can settle the reply (`ends`) is fed
-    first. Any other is sent first: the client does not wait for the parse."""
-    first = tee is not None and tee.ends(data)
-    if first:
-        tee.feed(data)
+    """``send(wire)``, then hand ``tee`` the body bytes ``data`` it carries: the
+    client does not wait for the parse."""
     send(wire)
-    if tee is not None and not first:
+    if tee is not None:
         tee.feed(data)
 
 
@@ -31340,11 +30072,10 @@ def _relay_response(
     affinity: "tuple[str, str] | None" = None,
     drop_request_id: bool = False,
     follow: bool = False,
-    tee: "_ReplyTee | None" = None,
+    tee: "_ProfileTee | None" = None,
     ua: str = "",
     req_body: "bytes | None" = None,
     null_oauth_account: bool = False,
-    conversation: str = "",
 ) -> bool:
     """Stream one upstream response to the client; return whether the
     connection may be reused for another request.
@@ -31353,11 +30084,10 @@ def _relay_response(
     its body is read whole before the head goes out and re-framed by
     Content-Length.
 
-    ``tee`` is handed the status (a non-2xx before the head goes out) and
-    every body byte relayed (decoded, if the body is chunked), around the write
-    that carries it (`_relay_write`), for `_SseReply`: it learns nothing of a
-    response that was taken back above, and what it is handed does not change
-    what the client gets.
+    ``tee`` is handed the status and every body byte relayed (decoded, if the
+    body is chunked), after the write that carries it (`_relay_write`): it
+    learns nothing of a response that was taken back above, and what it is
+    handed does not change what the client gets.
 
     ``req_body`` is the model-route request's body (None for any other
     request): a 2xx reply to it is read by `_SseErrorTap`, which names an error
@@ -31389,8 +30119,6 @@ def _relay_response(
     through to `_switch_off_walled_account` so a stale-bearer 401 debounces
     per session rather than per (reset, slot) — see that function. Empty
     for a caller that owes it nothing, same as `auth`/`path`/`certdir`.
-    ``conversation`` is the request's `_conversation_key`, whose kept body a
-    kept account's 404 forgets.
 
     Response framing decides where this response ends, which is what makes
     keep-alive possible at all:
@@ -31528,7 +30256,7 @@ def _relay_response(
         return _AuthRejected(int(status_line[9:12]),
                              _unified_reset(lines) if affinity else None)
     if kept and status_line.startswith(b"HTTP/1.1 404"):
-        _affinity_relay_404(conversation, affinity)
+        _affinity_relay_404(affinity)
     _note_worker_status(path, status_line, certdir)
     if note_hop and _note_hop_trouble(status_line) and on_hop_trouble:
         on_hop_trouble()
@@ -31808,7 +30536,6 @@ def _relay_response(
                 on_headers=None, on_status=on_status, path=path,
                 certdir=certdir, auth=auth, session=session, note_hop=note_hop,
                 on_hop_trouble=on_hop_trouble, affinity=affinity,
-                conversation=conversation,
                 drop_request_id=drop_request_id, follow=follow, tee=tee, ua=ua,
                 req_body=req_body, null_oauth_account=null_oauth_account,
             )
@@ -31818,7 +30545,6 @@ def _relay_response(
             on_headers=None, on_status=on_status, path=path,
             certdir=certdir, auth=auth, session=session, note_hop=note_hop,
             on_hop_trouble=on_hop_trouble, affinity=affinity,
-            conversation=conversation,
             drop_request_id=drop_request_id, follow=follow, tee=tee, ua=ua,
             req_body=req_body, null_oauth_account=null_oauth_account,
         )
@@ -31842,22 +30568,10 @@ def _relay_response(
             out.append(b"Content-Length: %d" % len(new))
             _send_head(b"\r\n".join(out) + b"\r\n\r\n" + new)
             return keep
-    reply_head = b"\r\n".join(out) + b"\r\n\r\n"
     code = _upstream_status_line[9:12]
     code = int(code) if code.isdigit() else 0
-    # THE HEAD AND `rest` GO OUT BEFORE ANY WORK ON THE REPLY, unless they can
-    # settle one: they name a word `_SseReply.ends` looks for, or hold one that
-    # chunk framing cut (`_CUT_WORD`). A cut whose second half is not read yet
-    # settles nothing with this write.
-    sent = tee is None or (
-        200 <= code < 300 and b"message_stop" not in rest and b"error" not in rest
-        and not (chunked and _CUT_WORD.search(rest)))
-    if sent:
-        _send_head(reply_head + rest)
-
-    def send_first(wire: bytes) -> None:
-        if not sent:
-            _send_head(reply_head + wire)
+    # THE HEAD AND `rest` GO OUT BEFORE ANY WORK ON THE REPLY.
+    _send_head(b"\r\n".join(out) + b"\r\n\r\n" + rest)
 
     tap = None
     if req_body is not None and 200 <= code < 300:
@@ -31865,8 +30579,8 @@ def _relay_response(
                                  auth, req_body)
     if tee is not None:
         tee.start(code)
-    if not chunked:  # a chunked body, head included, is `_pipe_chunked`'s
-        _relay_write(tee, rest, send_first, rest)
+        if not chunked:  # a chunked body is `_pipe_chunked`'s to feed
+            tee.feed(rest)
 
     # THE BODY RELAY, WATCHED TOO. Each loop below blocks in `up.recv` with no
     # timeout, and a dead client is otherwise noticed only by the next
@@ -31875,14 +30589,13 @@ def _relay_response(
     # as EOF: False, and the caller closes both legs and pays the debt.
     with contextlib.ExitStack() as watch:
         if chunked:
-            def send_then_watch(wire: bytes) -> None:
-                # armed once the head is out, so the first byte does not wait;
-                # `_pipe_chunked` writes this before its first `up.recv`
-                send_first(wire)
+            def watch_after_head(_wire: bytes) -> None:
+                # `rest` went out with the head; `_pipe_chunked` calls this
+                # before its first `up.recv`
                 watch.enter_context(_CLIENT_WATCH.over(client, up))
 
             whole = _pipe_chunked(up, client, bytearray(rest), tee, cid, rid,
-                                  send_then_watch)
+                                  watch_after_head)
             if whole and tap is not None:
                 tap.whole()
             return whole and keep
@@ -31918,17 +30631,17 @@ def _relay_response(
 
 
 def _pipe_chunked(up: ssl.SSLSocket, client: ssl.SSLSocket, buf: bytearray,
-                  tee: "_ReplyTee | None" = None, cid: int = 0,
-                  rid: str = "-", send_head=None) -> bool:
+                  tee: "_ProfileTee | _SseErrorTap | None" = None, cid: int = 0,
+                  rid: str = "-", first_write=None) -> bool:
     """Forward a chunked body verbatim until the terminating 0-length chunk.
 
     Parses only enough to find the end of the body (so the next response on
     this connection starts at the right offset); every byte is relayed as-is.
     Bytes are held until the next wait on ``up`` or the return, so the relay
     never waits with bytes unsent, and ``tee`` is handed the chunk data each
-    write carries (a partial chunk's too) around that write (`_relay_write`).
-    ``send_head``, when given, makes the first of those writes (``buf``,
-    behind the response head).
+    write carries (a partial chunk's too) after that write (`_relay_write`).
+    ``first_write``, when given, takes the place of the first of those writes:
+    the caller has sent ``buf`` already.
     Ending early logs through `_body_cut`, with ``cid`` and ``rid`` to name
     the request.
     """
@@ -31936,11 +30649,11 @@ def _pipe_chunked(up: ssl.SSLSocket, client: ssl.SSLSocket, buf: bytearray,
     unsent, data = bytearray(buf), bytearray()  # the wire, what it decodes to
 
     def flush() -> None:
-        nonlocal send_head
-        if send_head or unsent:
-            _relay_write(tee, bytes(data), send_head or client.sendall,
+        nonlocal first_write
+        if first_write or unsent:
+            _relay_write(tee, bytes(data), first_write or client.sendall,
                          bytes(unsent))
-            send_head = None
+            first_write = None
             unsent.clear()
             data.clear()
 
