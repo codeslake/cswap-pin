@@ -29022,6 +29022,8 @@ class TestSessionAffinityOnMessages:
         if trace is not None:
             (certdir / pp._TRACE_SWITCH_FILE).write_text(str(trace))
             pp._TRACE_CACHE.clear()
+        # the tick's rebuild can still be running when a request reads the snapshot
+        proxy._affinity_refresh_tick = lambda: None
         proxy.start()
         try:
             if trace is not None:
