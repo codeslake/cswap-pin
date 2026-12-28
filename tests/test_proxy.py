@@ -37828,7 +37828,7 @@ class TestThePinsOwnSwitches:
     writes itself, through the host's generic file access only."""
 
     KEYS = ("pin.desktopFollows", "pin.connectorsFollowPin",
-            "autoswitch.cacheAware")
+            "autoswitch.cacheAware", "pin.cacheAware")
 
     @staticmethod
     def _put(root, raw, name="settings.json"):
@@ -37882,12 +37882,37 @@ class TestThePinsOwnSwitches:
         self._put(tmp_path, {"autoswitch": {"cacheAware": value}})
         assert self._read(tmp_path, "autoswitch.cacheAware", caplog) == (on, [])
 
+    @pytest.mark.parametrize("key", ["autoswitch.cacheAware",
+                                     "pin.cacheAware"])
     def test_an_unknown_word_for_cache_aware_is_off_and_said(
-            self, tmp_path, caplog):
+            self, tmp_path, caplog, key):
         self._put(tmp_path, {"autoswitch": {"cacheAware": "maybe"}})
-        assert self._read(tmp_path, "autoswitch.cacheAware", caplog) == (
+        assert self._read(tmp_path, key, caplog) == (
             False, ["settings.json: autoswitch.cacheAware expects a boolean, "
                     "got 'maybe'; using False"])
+
+    @pytest.mark.parametrize("new, old", [(False, True), (True, False)])
+    def test_the_new_cache_aware_name_wins_over_the_old_one(
+            self, tmp_path, caplog, new, old):
+        self._put(tmp_path, {"pin": {"cacheAware": new},
+                             "autoswitch": {"cacheAware": old}})
+        assert self._read(tmp_path, "pin.cacheAware", caplog) == (new, [])
+
+    @pytest.mark.parametrize("raw", [{}, {"pin": True}, {"pin": []},
+                                     {"pin": {"desktopFollows": False}}])
+    def test_the_old_cache_aware_name_is_read_while_the_new_is_absent(
+            self, tmp_path, caplog, raw):
+        self._put(tmp_path, {**raw, "autoswitch": {"cacheAware": "on"}})
+        assert self._read(tmp_path, "pin.cacheAware", caplog) == (True, [])
+
+    @pytest.mark.parametrize("value", ["yes", None])
+    def test_a_mistyped_new_cache_aware_name_does_not_fall_back(
+            self, tmp_path, caplog, value):
+        self._put(tmp_path, {"pin": {"cacheAware": value},
+                             "autoswitch": {"cacheAware": True}})
+        assert self._read(tmp_path, "pin.cacheAware", caplog) == (False, [
+            f"settings.json: pin.cacheAware {value!r} is not true or false; "
+            "using False"])
 
     def test_one_mistyped_key_leaves_the_other_as_read(self, tmp_path, caplog):
         self._put(tmp_path, {"pin": {"desktopFollows": "x",

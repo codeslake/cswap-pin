@@ -305,7 +305,7 @@ class TestTheWatchViewSwitches:
         assert [row[0] for row in rows] == ["d", "o"]
 
     @pytest.mark.parametrize("index, section, name, on, off", [
-        (0, "autoswitch", "cacheAware",
+        (0, "pin", "cacheAware",
          "\u2014 cache-aware on \u2014", "\u2014 cache-aware off \u2014"),
         (1, "pin", "desktopFollows",
          "desktop follows on", "desktop follows off"),
@@ -323,6 +323,16 @@ class TestTheWatchViewSwitches:
         assert json.loads(path.read_text())[section][name] is False
         assert flip() == on
         assert json.loads(path.read_text())[section][name] is True
+
+    def test_a_flip_writes_the_new_name_and_leaves_the_old(
+            self, host, tmp_path):
+        sw = _sw(tmp_path)
+        self._file(sw, {"autoswitch": {"cacheAware": True}})
+        flip = pin_proxy.view_switches(sw, "dynamic")[0][4]
+        assert flip() == "\u2014 cache-aware off \u2014"
+        raw = json.loads((sw.backup_dir / "settings.json").read_text())
+        assert raw["pin"] == {"cacheAware": False}
+        assert raw["autoswitch"] == {"cacheAware": True}
 
     def test_a_corrupt_file_raises_the_notice_and_keeps_its_bytes(
             self, host, tmp_path):

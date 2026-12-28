@@ -175,7 +175,8 @@ without `last_engine_switch` the pin reads the engine's
 switch made by hand or by the pin is not recorded.
 
 It is armed by cswap, not by a file here: `autoswitch.strategy` is `dynamic`
-and `autoswitch.cacheAware` is true, re-read within seconds, so turning it off
+and `pin.cacheAware` is true (the old name, `autoswitch.cacheAware`, is read
+while the new one is absent), re-read within seconds, so turning it off
 takes effect without a restart. A cswap without the `dynamic` strategy never
 arms it. The old switches, `remoteControl.sessionAffinity` in `settings.json` and the
 `session-affinity` file in `<data>/pin-proxy/`, no longer arm anything. The
