@@ -27,7 +27,7 @@ This module IS that shape. Listed once:
     autoswitch.proactive_switch_bar_pct    the used-% the engine switches at
                                       (optional: an older host has none)
     autoswitch.PRIMARY_WALL_PCT       points short of full the keep bar sits
-                                      under `dynamic` (optional)
+                                      under `dynamic` (optional: 1 without it)
     autoswitch.keepalive_due          when an idle cache is worth a ping
                                       (optional: the pin has the rule itself
                                       and asks cswap's copy first)
@@ -35,8 +35,8 @@ This module IS that shape. Listed once:
                                       (optional: the pin has the rule itself
                                       and asks cswap's copy first)
     autoswitch.last_engine_switch     the latest switch on record, with its
-                                      trigger (optional: an older host has
-                                      none)
+                                      trigger (optional: without it the pin
+                                      reads the engine's state file)
     poll_policy                       reset times of the usage windows
     macos_keychain                    macOS: whether this process is
                                       refused the Keychain
