@@ -4156,6 +4156,17 @@ def _row_has_no_5h_key(last_good) -> bool:
     return isinstance(last_good, dict) and "five_hour" not in last_good
 
 
+def _state_file_switch(backup_dir) -> "tuple[str, object] | None":
+    """`last_engine_switch` for a cswap without it: (target slot, trigger) of
+    the latest switch in the engine's state file, or None. The engine calls its
+    early move `consume-first`, the pick `expiring-window`."""
+    state = _read_json(Path(backup_dir) / "autoswitch_state.json") or {}
+    to, trigger = state.get("lastSwitchTo"), state.get("leftTrigger")
+    if not isinstance(to, (str, int)):
+        return None
+    return str(to), "expiring-window" if trigger == "consume-first" else trigger
+
+
 def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
     """Rebuild the snapshot from the store: which slot stores which token, and
     which slots may be kept (a token with an `expiresAt` that is unexpired at
@@ -4165,8 +4176,8 @@ def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
     one cswap's engine switches at for ``strategy`` and ``threshold``
     (`proactive_switch_bar_pct`: `dynamic` is not the threshold). Under
     `dynamic` it is where the engine leaves its primary, `PRIMARY_WALL_PCT`
-    points short of full (99% used), and the slot's `threshold` or `weekly_cap`
-    applies only when lower; a cswap without the constant keeps the rule above.
+    points short of full (99% used, 1 point in a cswap without the constant),
+    and the slot's `threshold` or `weekly_cap` applies only when lower.
     A stored 7d window with no 5h one (an account whose 5h limit is gone) is a
     whole reading: the week is its only wall. A slot not kept is recorded with
     the reason, for `_affinity_pick` to say.
@@ -4188,12 +4199,14 @@ def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
                 "proactive_switch_bar_pct": (require("autoswitch"),
                                              "the threshold as the bar"),
                 "last_engine_switch": (require("autoswitch"),
-                                       "no switch is honoured"),
+                                       "the engine's state file"),
                 "PRIMARY_WALL_PCT": (require("autoswitch"),
-                                     "the strategy's bar"),
+                                     "99% under dynamic"),
                 "parse_reset_ts": (require("poll_policy"),
                                    "no window roll known")}
         lacks = {n for n, (o, _) in read.items() if not hasattr(o, n)}
+        if strategy == "dynamic":  # its bar is the wall: this one is not read
+            lacks.discard("proactive_switch_bar_pct")
         lacks -= _affinity_hooks_warned
         if lacks:  # a hook cswap dropped reads like an older host (T3312)
             _affinity_hooks_warned.update(lacks)
@@ -4203,7 +4216,7 @@ def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
                             for n in sorted(lacks)))
         policies = getattr(sw, "account_policies", dict)()
         disabled = getattr(sw, "is_account_disabled", lambda _n: False)
-        wall = (getattr(require("autoswitch"), "PRIMARY_WALL_PCT", None)
+        wall = (getattr(require("autoswitch"), "PRIMARY_WALL_PCT", 1.0)
                 if strategy == "dynamic" else None)
         # an older host has no such function: its bar is the threshold
         base = 100.0 - wall if wall is not None else getattr(
@@ -4211,7 +4224,7 @@ def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
             lambda _strategy, t: t)(strategy, threshold)
         try:  # (slot, trigger) of the latest switch on record, or None
             switch = getattr(require("autoswitch"), "last_engine_switch",
-                             lambda _dir: None)(sw.backup_dir)
+                             _state_file_switch)(sw.backup_dir)
         except Exception:  # noqa: BLE001 — no switch is honoured
             switch = None
         entries = sw.usage_entries_by_account(fetch=set())

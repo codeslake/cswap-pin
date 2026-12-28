@@ -29023,6 +29023,8 @@ class TestSessionAffinityOnMessages:
         if trace is not None:
             (certdir / pp._TRACE_SWITCH_FILE).write_text(str(trace))
             pp._TRACE_CACHE.clear()
+        # the tick's rebuild can still be running when a request reads the snapshot
+        proxy._affinity_refresh_tick = lambda: None
         proxy.start()
         try:
             if trace is not None:
@@ -29548,9 +29550,6 @@ class TestSessionAffinityOnMessages:
 
     def case_other_credentials_and_sessionless_requests_are_untouched(
             self, monkeypatch, certdir):
-        from cswap_pin.proxy import PinProxy
-        # the tick's own refresh would read the store whatever a request is
-        monkeypatch.setattr(PinProxy, "_affinity_refresh_tick", lambda self: None)
         seen = self._wire(monkeypatch, certdir)
         self._seed("S", "tok-A")
         _, auths = self._send(certdir, [
@@ -29624,8 +29623,9 @@ class TestSessionAffinityOnMessages:
             self, monkeypatch, certdir):
         """A cswap that dropped or renamed a hook the snapshot reads looks like
         an older host and used to fall back in silence (T3312: three weeks of
-        every slot on the global bar). One line per daemon names the hooks; the
-        fallbacks still run."""
+        every slot on the global bar). Each is named once per daemon, the
+        switch bar's only under a strategy that reads it; the fallbacks still
+        run."""
         from claude_swap import autoswitch, poll_policy
         from cswap_pin import proxy as pp
         seen = self._wire(monkeypatch, certdir, pct=75.0,
@@ -29635,6 +29635,7 @@ class TestSessionAffinityOnMessages:
         monkeypatch.delattr(poll_policy, "parse_reset_ts")
         monkeypatch.delattr(autoswitch, "last_engine_switch")
         monkeypatch.delattr(autoswitch, "PRIMARY_WALL_PCT")
+        monkeypatch.delattr(autoswitch, "proactive_switch_bar_pct")
         for _ in range(3):
             pp._affinity_snap.update(tried=float("-inf"), busy=False)
             pp._affinity_kick(90.0, "dynamic")
@@ -29643,26 +29644,42 @@ class TestSessionAffinityOnMessages:
                 ("account_policies", "the global bar for every slot"),
                 ("is_account_disabled", "no slot disabled"),
                 ("parse_reset_ts", "no window roll known"),
-                ("last_engine_switch", "no switch is honoured"),
-                ("PRIMARY_WALL_PCT", "the strategy's bar")):
+                ("last_engine_switch", "the engine's state file"),
+                ("PRIMARY_WALL_PCT", "99% under dynamic")):
             assert f"{hook} (falls back to {fallback})" in line, line
         assert "proactive_switch_bar_pct" not in line, line
         assert "threshold as the bar" not in line, line
         assert ("1", self.EMAIL.format("1")) in pp._affinity_kept, (
             "the global bar keeps it: the fallback ran")
+        # another strategy reads that hook, so a rebuild under one says it
+        pp._affinity_snap.update(tried=float("-inf"), busy=False)
+        pp._affinity_kick(90.0, "best")
+        _, late = [l for l in seen.logs if "WARNING" in l]
+        assert late.endswith(
+            "has no proactive_switch_bar_pct "
+            "(falls back to the threshold as the bar)"), late
 
     def case_the_dynamic_strategys_bar_applies(self, monkeypatch, certdir):
-        """A host without `PRIMARY_WALL_PCT` keeps the engine's switch bar
-        (97 under `dynamic`, not the configured threshold), and any other
-        strategy keeps it with or without the constant. The released host has
-        no `proactive_switch_bar_pct`, so this one stands in for it."""
+        """`dynamic` without `PRIMARY_WALL_PCT` keeps a slot to 99% used,
+        over the engine's switch bar where the host names one, and the slot's
+        own threshold applies when lower. Any other strategy keeps the switch
+        bar, the threshold on a host that names none, with or without the
+        constant. The released host has no `proactive_switch_bar_pct`, so
+        `bar` stands in for it (None: absent)."""
         from claude_swap import autoswitch
         from cswap_pin import proxy as pp
-        for strategy, wall, pct, own, want in (
-                ("dynamic", False, 96.0, None, "tok-A"),
-                ("dynamic", False, 97.0, None, "tok-B"),
-                ("best", True, 93.0, None, "tok-B"),
-                ("best", True, 93.0, 95.0, "tok-A")):
+        for strategy, wall, bar, pct, own, want in (
+                ("dynamic", False, None, 98.0, None, "tok-A"),
+                ("dynamic", False, None, 99.0, None, "tok-B"),
+                ("dynamic", False, None, 89.0, 90.0, "tok-A"),
+                ("dynamic", False, None, 90.0, 90.0, "tok-B"),
+                ("dynamic", False, 97.0, 98.0, None, "tok-A"),
+                ("best", False, 97.0, 96.0, None, "tok-A"),
+                ("best", False, 97.0, 97.0, None, "tok-B"),
+                ("best", False, None, 89.0, None, "tok-A"),
+                ("best", False, None, 93.0, None, "tok-B"),
+                ("best", True, None, 93.0, None, "tok-B"),
+                ("best", True, None, 93.0, 95.0, "tok-A")):
             self._wire(monkeypatch, certdir, pct=pct, policies=(
                 None if own is None else {"1": self._pol(own)}))
             if wall:
@@ -29670,10 +29687,13 @@ class TestSessionAffinityOnMessages:
                                     raising=False)
             else:
                 monkeypatch.delattr(autoswitch, "PRIMARY_WALL_PCT")
-            monkeypatch.setattr(
-                autoswitch, "proactive_switch_bar_pct",
-                lambda strategy, t: 97.0 if strategy == "dynamic" else t,
-                raising=False)
+            if bar is None:
+                monkeypatch.delattr(autoswitch, "proactive_switch_bar_pct")
+            else:
+                # `bar` only when called as (strategy, threshold)
+                monkeypatch.setattr(
+                    autoswitch, "proactive_switch_bar_pct",
+                    lambda s, t: bar if (s, t) == (strategy, 90.0) else 0.0)
             monkeypatch.setattr(pp, "session_affinity_config",
                                 lambda _c: (3600.0, 90.0, strategy))
             self._seed("S", "tok-A")
@@ -29755,6 +29775,44 @@ class TestSessionAffinityOnMessages:
         _, auths = self._send(certdir, [("tok-B", "S")])
         assert auths == ["Bearer tok-A"], auths
         assert pp._affinity_snap["failures"] == 0, "the rebuild raised"
+
+    def case_a_host_without_the_switch_hook_reads_the_engines_state_file(
+            self, monkeypatch, certdir):
+        """Without `last_engine_switch` the latest switch is the one in the
+        engine's `autoswitch_state.json`, where `consume-first` names the
+        `expiring-window` move. A file that says no target slot is no switch,
+        never a failed rebuild."""
+        from claude_swap import autoswitch
+        from cswap_pin import proxy as pp
+
+        def rec(to, trigger="consume-first"):
+            return json.dumps({"lastSwitchTo": to, "leftTrigger": trigger})
+
+        moved = ("2", "expiring-window")
+        state = certdir / "autoswitch_state.json"
+        for text, switch, want in (
+                (rec("2"), moved, "tok-B"),
+                (rec(2), moved, "tok-B"),
+                (rec("2", "at-limit"), ("2", "at-limit"), "tok-A"),
+                (rec("1"), ("1", "expiring-window"), "tok-A"),
+                (None, None, "tok-A"),
+                ("no json", None, "tok-A"),
+                (rec(["2"]), None, "tok-A")):
+            seen = self._wire(monkeypatch, certdir)
+            monkeypatch.delattr(autoswitch, "last_engine_switch")
+            state.unlink(missing_ok=True)
+            if text is not None:
+                state.write_text(text)
+            self._seed("S", "tok-A")
+            _, auths = self._send(certdir, [("tok-B", "S")])
+            assert auths == [f"Bearer {want}"], (text, auths)
+            assert pp._affinity_snap["switch"] == switch, (
+                text, pp._affinity_snap["switch"])
+            assert pp._affinity_snap["failures"] == 0, "the rebuild raised"
+            lines = [l for l in seen.logs if "a warm session was not kept" in l]
+            why = "the engine moved to slot 2 for an expiring window"
+            assert (len(lines) == 1 and why in lines[0]) if want == "tok-B" \
+                else not lines, (text, seen.logs)
 
     def case_a_disabled_slot_is_not_kept(self, monkeypatch, certdir):
         for disabled, want in (({"1"}, "tok-B"), ({"2"}, "tok-A")):
