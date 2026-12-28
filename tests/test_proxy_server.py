@@ -104,8 +104,6 @@ class _FakeUpstream:
         self.seen_path: str | None = None
         self.seen_body: bytes = b""
         self.seen_head: str = ""
-        # seconds a reply's connection stays open after its last byte
-        self.linger = 0.0
         # hangup: read the whole request, answer nothing, close
         self.hangup = False
         self._ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -195,7 +193,6 @@ class _FakeUpstream:
                     tls.sendall(piece)
                     if isinstance(out, tuple):
                         time.sleep(0.2)
-                time.sleep(self.linger)
                 tls.close()
             except Exception:
                 pass
@@ -31274,8 +31271,7 @@ class TestSessionAffinityOnMessages:
 
     def case_an_armed_request_keeps_the_clients_accept_encoding(
             self, monkeypatch, certdir):
-        """The pin reads no reply to a main-thread request, so it asks the
-        upstream for nothing of its own."""
+        """The pin asks the upstream for no encoding of its own."""
         self._wire(monkeypatch, certdir)
         self._send(certdir, [self._call("S", **{"accept-encoding": "gzip"})],
                    body=self._body(pad=100))

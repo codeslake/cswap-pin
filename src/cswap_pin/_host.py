@@ -28,8 +28,6 @@ This module IS that shape. Listed once:
                                       (optional: an older host has none)
     autoswitch.PRIMARY_WALL_PCT       points short of full the keep bar sits
                                       under `dynamic` (optional: 1 without it)
-                                      (optional: the pin has the rule itself
-                                      and asks cswap's copy first)
     autoswitch.cache_aware_active     whether session affinity applies
                                       (optional: the pin has the rule itself
                                       and asks cswap's copy first)

@@ -4013,6 +4013,8 @@ _affinity_snap = {"tried": -math.inf, "at": -math.inf, "busy": False,
 # (slot, code) -> (monotonic time of its last lifecycle line, take-backs
 # folded into the next one)
 _affinity_logged: dict[tuple, tuple] = {}
+
+
 def session_affinity_config(certdir) -> "tuple[float, float, str] | None":
     """(cache TTL in seconds, threshold in percent, autoswitch strategy) when
     session affinity is armed, else None. Unreadable or absent is OFF, never an error: a switch
