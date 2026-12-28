@@ -27442,6 +27442,58 @@ class TestALimitOrRefusalRescuesTheSession:
                 got = pp._fleet_earliest_provable_reset()
                 assert got == (end, True, claim), (five, week, got)
 
+    def case_a_week_the_setting_does_not_name_delays_no_reset(
+            self, monkeypatch):
+        for host in self._handed(monkeypatch, slots=2):
+            host.fill("1", 10800)
+            host.fill("2", 300)
+            host.stored["2"] = {
+                **host.reading("2"),
+                "scoped": [{"name": "Fable", "pct": 100.0,
+                            "resets_at": _iso(time.time() + 345600)}]}
+            got = host.send("1")
+            assert (b"anthropic-ratelimit-unified-reset: %d\r\n"
+                    % host.full["2"]) in got, got
+            assert b"representative-claim: five_hour\r\n" in got, got
+
+    def case_a_refusal_no_stored_window_ends_with_is_claimed_by_its_length(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        for host in self._handed(monkeypatch, slots=1):
+            for seconds, claim in ((259200, "seven_day"), (7200, "five_hour")):
+                end = int(time.time()) + seconds
+                host.stored["1"] = {"source": "headers",
+                                    "rejected": {"resets_at": _iso(end)}}
+                got = pp._fleet_earliest_provable_reset()
+                assert got == (end, True, claim), (seconds, got)
+
+    def case_a_report_host_claims_a_refused_reading_as_the_week(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        for host in self._report_host(monkeypatch, slots=1):
+            end = int(time.time()) + 600
+            usage = {"source": "headers",
+                     "rejected": {"resets_at": _iso(end)}}
+            monkeypatch.setattr(host, "entry", lambda n: types.SimpleNamespace(
+                decision_value=lambda models=(): usage, last_good=usage,
+                walled=True))
+            monkeypatch.setattr(pp, "oauth", types.SimpleNamespace(
+                relevant_windows=_windows))
+            got = pp._fleet_earliest_provable_reset()
+            assert got == (end, True, "seven_day"), got
+
+    def case_a_full_window_whose_reset_is_past_is_waited_on(
+            self, monkeypatch):
+        for host in self._handed(monkeypatch, slots=2):
+            host.stored["2"] = {
+                **host.reading("2"),
+                "five_hour": {"pct": 100.0,
+                              "resets_at": _iso(time.time() - 60)}}
+            host.fill("1", 600)
+            got = host.send("1")
+            assert got.startswith(b"HTTP/1.1 401"), got[:60]
+            assert host.live == "2", host.live
+
     def case_the_pin_answers_once_the_engines_switch_is_recorded(
             self, monkeypatch):
         for host in self._handed(monkeypatch):

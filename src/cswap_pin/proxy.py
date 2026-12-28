@@ -28791,22 +28791,31 @@ def _engine_running(sw) -> bool:
     return False
 
 
+def _judged_models(sw) -> "tuple[str, ...]":
+    """The models whose week cswap's engine judges: those its setting names."""
+    settings = require("settings")
+    return settings.parse_model_names(
+        settings.load_settings(sw.backup_dir).model)
+
+
 def _marked_walled(num: str) -> "bool | None":
     """Whether cswap's own store holds slot ``num`` at its limit. Store rows
     only. A missing or corrupt usage file reads as not marked (False); None on
     a roster or host failure. A cswap whose entries have no `walled` marks
-    nothing: there the reading says it, over the windows its engine judges (a
-    per-model week only when the setting names the model)."""
+    nothing: there the reading says it, over the windows its engine judges
+    (`_judged_models`). A full window whose reset is past no longer counts:
+    upstream's reading keeps it."""
     try:
         sw = require("switcher").ClaudeAccountSwitcher()
         entry = sw.usage_entries_by_account(fetch=set())[num]
         if hasattr(entry, "walled"):
             return bool(entry.walled)
-        settings = require("settings")
-        left = oauth.account_headroom(
-            _decision_value(entry), settings.parse_model_names(
-                settings.load_settings(sw.backup_dir).model))
-        return left is not None and left <= 0
+        parse = require("poll_policy").parse_reset_ts
+        now = time.time()
+        return any(
+            pct >= 100.0 and (parse(at) or float("inf")) > now
+            for _, pct, at in oauth.relevant_windows(
+                _decision_value(entry), _judged_models(sw)))
     except Exception:  # noqa: BLE001 (never let this break the relay)
         return None
 
@@ -28955,10 +28964,12 @@ def _fleet_earliest_provable_reset() -> tuple[float | None, bool, str]:
     could prove one — mirrors `_earliest_recovery`'s (claude_swap/autoswitch.py)
     SHAPE: per account, the latest reset among its >=100% relevant windows,
     then the minimum across accounts. Not its basis: `_earliest_recovery`
-    ranks on the switcher's configured models, while this always ranks on
+    ranks on the switcher's configured models, while this ranks on
     `("all",)`, the same basis the pin's own `switch()` call uses for this
     wall — so a reset proved here is one `switch()` itself would have
-    weighed. Plus the disabled-slot filter `_earliest_recovery` lacks: a
+    weighed. On a `_hand_in` host no `switch()` is the pin's, and this ranks
+    on the configured models, as `_marked_walled` does there. Plus the
+    disabled-slot filter `_earliest_recovery` lacks: a
     slot the user disabled is never a `switch()` candidate, so folding it in
     here would announce a reset the fleet cannot actually reach.
 
@@ -28971,7 +28982,9 @@ def _fleet_earliest_provable_reset() -> tuple[float | None, bool, str]:
     is `seven_day` when the entry's stored reading (``last_good``, not the
     walled override) has a weekly window at >=100%, else `five_hour`; and an
     entry whose stored reading has a "7d" window and no "5h" one (a no-5h
-    account) is `seven_day`, tie or not.
+    account) is `seven_day`, tie or not. On a `_hand_in` host `rejected` (a
+    stored refusal) is no window: the stored 5h or 7d window ending with it
+    is the wall, and with none a refusal over 5 hours away is `seven_day`.
     ``all_provable`` is False as soon as
     some blocked slot's own reset is unprovable (absent, or already past — it
     could recover at any moment) —
@@ -28987,6 +29000,8 @@ def _fleet_earliest_provable_reset() -> tuple[float | None, bool, str]:
     try:
         sw = require("switcher").ClaudeAccountSwitcher()
         poll_policy = require("poll_policy")
+        handed = _report_entry() is _hand_in
+        models = _judged_models(sw) if handed else ("all",)
         now = time.time()
         earliest: float | None = None
         all_provable = True
@@ -28999,11 +29014,11 @@ def _fleet_earliest_provable_reset() -> tuple[float | None, bool, str]:
                 continue
             walled = [(label, poll_policy.parse_reset_ts(resets_at))
                       for label, pct, resets_at
-                      in oauth.relevant_windows(usage, ("all",))
+                      in oauth.relevant_windows(usage, models)
                       if pct >= 100.0]
             if not walled:
                 continue
-            reset = poll_policy.limiting_reset_ts(usage, ("all",))
+            reset = poll_policy.limiting_reset_ts(usage, models)
             if reset is None or reset <= now:
                 all_provable = False  # could return any moment — don't oversleep
                 continue
@@ -29022,22 +29037,27 @@ def _fleet_earliest_provable_reset() -> tuple[float | None, bool, str]:
                 # is gone: its forced 5h is only cswap's override, so the
                 # wall is the week's at any stored figure.
                 labels = {l for l, ts in walled if ts == reset}
-                rows = oauth.relevant_windows(entry.last_good, ("all",))
-                stored = {l: pct for l, pct, _ in rows if l != "rejected"}
+                rows = oauth.relevant_windows(entry.last_good, models)
+                stored = {l: pct for l, pct, _ in rows}
+                if handed:
+                    stored.pop("rejected", None)
                 no_5h = "7d" in stored and _row_has_no_5h_key(entry.last_good)
                 stored_weekly = any(
                     l != "5h" and pct >= 100.0 for l, pct in stored.items())
-                if "rejected" in labels:
-                    # A refusal stored by `_hand_in` (or cswap's own probe) is
-                    # no window: the wall is the one that ends with it.
+                claim = ("five_hour" if not no_5h and (
+                    labels <= {"5h"} or "5h" in labels and not stored_weekly)
+                    else "seven_day")
+                if handed and "rejected" in labels:
+                    # A refusal stored by `_hand_in` (or cswap's own probe):
+                    # the wall is the window that ends with it. A reading from
+                    # headers can hold none; past 5 h it is not the session's.
                     ends = {l for l, _, at in rows if l in ("5h", "7d")
                             and abs((poll_policy.parse_reset_ts(at) or 0.0)
                                     - reset) <= 60}
-                    week = "7d" in ends and ("5h" not in ends or stored_weekly)
-                else:
-                    week = not (labels <= {"5h"}
-                                or "5h" in labels and not stored_weekly)
-                claim = "seven_day" if no_5h or week else "five_hour"
+                    week = ("7d" in ends and (
+                        "5h" not in ends or stored_weekly)
+                        if ends else reset - now > 5 * 3600)
+                    claim = "seven_day" if no_5h or week else "five_hour"
         return earliest, all_provable, claim
     except Exception:  # noqa: BLE001 — never let this break the relay
         return None, True, "five_hour"
