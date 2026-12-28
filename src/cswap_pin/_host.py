@@ -21,7 +21,13 @@ This module IS that shape. Listed once:
     switcher.ClaudeAccountSwitcher    the account store
     autoswitch.report_reply           takes a wall, a refusal or an overload
                                       and decides (optional: else the pin
-                                      switches and reports no overload)
+                                      stores the wall or refusal as a reading
+                                      for cswap's engine, or, without
+                                      `adopt`, switches; no overload is
+                                      reported either way)
+    usage_store.UsageStore.adopt      stores that reading (optional)
+    locking.FileLock                  probes whether a `cswap auto` engine
+                                      holds its lock
     autoswitch._message_error_burst   probed only: while cswap has it, the pin
                                       reports no overload
     autoswitch.proactive_switch_bar_pct    the used-% the engine switches at

@@ -28728,13 +28728,14 @@ def _switch_takes_refused() -> bool:
 def _report_entry():
     """cswap's `autoswitch.report_reply`, which takes a limit, a refusal or an
     overload and decides about the active account itself. Without it `_hand_in`,
-    which stores a limit or a refusal through `transfer.import_usage` for the
-    running engine to act on; None on a host with neither."""
+    which stores a limit or a refusal with `UsageStore.adopt` for the running
+    engine to act on; None on a host with neither."""
     try:
         report = getattr(require("autoswitch"), "report_reply", None)
         if report is not None:
             return report
-        return _hand_in if hasattr(require("transfer"), "import_usage") else None
+        store = require("usage_store").UsageStore
+        return _hand_in if hasattr(store, "adopt") else None
     except Exception:  # noqa: BLE001 (never let this break the relay)
         return None
 
@@ -28747,25 +28748,22 @@ def _hand_in(sw, slot: str, kind: str, *, reset=None, claim=None) -> dict:
     ``{"moved", "until"}``. Slot ``slot``'s stored reading is marked `rejected`
     and held, then its running engine is waited for. Call under
     `_walled_switch_lock`."""
-    json_output = require("json_output")
     until = reset if kind == "limit" and reset else time.time() + _REFUSAL_BAR_S
     entries = sw.usage_entries_by_account(fetch=set())
-    usage = json_output.usage_to_json(entries[slot].last_good or {})
-    # No `retryAfterS`: cswap makes a backoff of its own of one.
-    usage["rejected"] = {"resetsAt": _dt.datetime.fromtimestamp(
-        until, _dt.timezone.utc).isoformat()}
+    # No `retry_after_s`: cswap makes a backoff of its own of one.
+    usage = {**(entries[slot].last_good or {}), "rejected": {
+        "retry_after_s": None,
+        "resets_at": _dt.datetime.fromtimestamp(
+            until, _dt.timezone.utc).isoformat()}}
     _, email, org = sw.resolve_account(slot)
     state = Path(sw.backup_dir) / "autoswitch_state.json"
-    with tempfile.NamedTemporaryFile("w", suffix=".json") as doc:
-        json.dump({"schemaVersion": json_output.JSON_SCHEMA_VERSION,
-                   "accounts": [{
-                       "email": email, "organizationUuid": org or "",
-                       "usageStatus": "ok", "usageAgeSeconds": 0,
-                       "usage": usage}]}, doc)
-        doc.flush()
-        # Read before the reading is stored, so no switch can be missed.
-        before = (_read_json(state) or {}).get("lastSwitchAt")
-        require("transfer").import_usage(sw, doc.name, hold_s=_REFUSAL_BAR_S)
+    # Read before the reading is stored, so no switch can be missed.
+    before = (_read_json(state) or {}).get("lastSwitchAt")
+    # `adopt` prints nothing: `transfer.import_usage` names the account on
+    # stderr, which is this daemon's log.
+    sw._usage_store.adopt(
+        {slot: (usage, 0.0)}, {slot: (email, org or "")},
+        hold_s=_REFUSAL_BAR_S)
     enabled = [n for n in entries if not sw.is_account_disabled(n)]
     if (_live_account_slot() == slot
             and not all(_marked_walled(n) for n in enabled if n != slot)
@@ -29052,7 +29050,7 @@ def _switch_off_walled_account(
     """Switch cswap off the account that just 429'd, at most once per wall.
 
     WHO DECIDES: on a host with `autoswitch.report_reply` or
-    `transfer.import_usage` (`_report_entry`), cswap; "a `report_reply` host"
+    `UsageStore.adopt` (`_report_entry`), cswap; "a `report_reply` host"
     means either, and where cswap's entries have no mark the stored reading is
     it (`_marked_walled`). The pin reports what it saw about the live account,
     never calls `switch()`, and relays the answer; "switched" below then reads

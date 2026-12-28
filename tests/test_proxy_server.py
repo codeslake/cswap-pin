@@ -26704,38 +26704,6 @@ def _headroom(usage, models=()):
     return 100.0 - max(pcts) if pcts else None
 
 
-_JSON_KEYS = {"five_hour": "fiveHour", "seven_day": "sevenDay"}
-
-
-def _window_json(w, back=False):
-    out = {"pct": w["pct"],
-           ("resets_at" if back else "resetsAt"):
-           w.get("resetsAt" if back else "resets_at")}
-    if "name" in w:
-        out["name"] = w["name"]
-    return out
-
-
-def _usage_to_json(usage):
-    out = {_JSON_KEYS[k]: _window_json(w)
-           for k, w in usage.items() if k in _JSON_KEYS}
-    if "scoped" in usage:
-        out["scoped"] = [_window_json(w) for w in usage["scoped"]]
-    if "rejected" in usage:
-        out["rejected"] = {"resetsAt": usage["rejected"].get("resets_at")}
-    return out
-
-
-def _usage_from_json(usage):
-    out = {k: _window_json(usage[j], back=True)
-           for k, j in _JSON_KEYS.items() if j in usage}
-    if "scoped" in usage:
-        out["scoped"] = [_window_json(w, back=True) for w in usage["scoped"]]
-    if "rejected" in usage:
-        out["rejected"] = {"resets_at": usage["rejected"]["resetsAt"]}
-    return out
-
-
 class _RescueHost:
     """A fake cswap, and the API in front of it: accounts with a bearer, full
     or refused, and a live one that moves. ``flavour`` is what the host
@@ -26743,9 +26711,9 @@ class _RescueHost:
     `autoswitch.report_reply` with a toy engine behind it (``auto`` off: it
     moves nothing), and a `switch()` that must never be called. ``handed`` is
     upstream cswap: no `report_reply`, entries with no `walled` and a
-    `decision_value()` that takes nothing, a `transfer.import_usage`, and an
-    engine (``auto`` off: none runs) that holds the LIVE lock, moves on what
-    was imported and records it in its state file."""
+    `decision_value()` that takes nothing, a `usage_store.UsageStore.adopt`,
+    and an engine (``auto`` off: none runs) that holds the LIVE lock, moves on
+    what was adopted and records it in its state file."""
 
     def __init__(self, monkeypatch, flavour, slots=3, auto=True):
         from cswap_pin import proxy as pp
@@ -26844,9 +26812,9 @@ class _RescueHost:
         weakref.finalize(self, tmp.cleanup)
         self.backup = Path(tmp.name)
         self.state = self.backup / "autoswitch_state.json"
-        self.stored = {}  # slot -> the reading `import_usage` left there
+        self.stored = {}  # slot -> the reading `adopt` left there
         self.scoped = {}  # slot -> what its Fable week reads
-        self.docs = []  # (document, hold_s)
+        self.adopted = []  # (readings, identities, hold_s)
         self.model = None  # `autoswitch.model`
         self.after_store = lambda: None
         if self.auto:
@@ -26854,8 +26822,26 @@ class _RescueHost:
             assert lock.acquire()
             weakref.finalize(self, lock.release)
 
+        class _UsageStore:
+            def adopt(self, readings, identities, hold_s=None):
+                host.adopted.append((readings, identities, hold_s))
+                ((num, (usage, _age_s)),) = readings.items()
+                host.reports.append((num, "handed", None, None))
+                time.sleep(host.slow)
+                if host.hold is not None:
+                    host.hold.wait(10)
+                if host.raises is not None:
+                    raise host.raises
+                host.stored[num] = usage
+                host.barred.add(num)
+                host.after_store()
+                if host.auto and num == host.live:
+                    threading.Thread(target=host._engine, daemon=True).start()
+                return {num}
+
         class _Upstream(no_switch):
             backup_dir = host.backup
+            _usage_store = _UsageStore()
 
             def _get_sequence_data(self):
                 return {"accounts": {
@@ -26866,31 +26852,10 @@ class _RescueHost:
                     "accessToken": host.token(num),
                     "expiresAt": 4102444800000}})
 
-        def _import_usage(switcher, path, hold_s=None):
-            assert isinstance(switcher, _Upstream)
-            doc = json.loads(Path(path).read_text())
-            host.docs.append((doc, hold_s))
-            (row,) = doc["accounts"]
-            num = row["email"].split("@")[0][len("acct-"):]
-            host.reports.append((num, "handed", None, None))
-            time.sleep(host.slow)
-            if host.hold is not None:
-                host.hold.wait(10)
-            if host.raises is not None:
-                raise host.raises
-            host.stored[num] = _usage_from_json(row["usage"])
-            host.barred.add(num)
-            host.after_store()
-            if host.auto and num == host.live:
-                threading.Thread(target=host._engine, daemon=True).start()
-
         modules["switcher"] = types.SimpleNamespace(
             ClaudeAccountSwitcher=_Upstream)
         modules["autoswitch"] = types.SimpleNamespace()
-        modules["transfer"] = types.SimpleNamespace(
-            import_usage=_import_usage)
-        modules["json_output"] = types.SimpleNamespace(
-            usage_to_json=_usage_to_json, JSON_SCHEMA_VERSION=7)
+        modules["usage_store"] = types.SimpleNamespace(UsageStore=_UsageStore)
         modules["locking"] = types.SimpleNamespace(FileLock=_FileLock)
         modules["settings"] = types.SimpleNamespace(
             load_settings=lambda root: types.SimpleNamespace(
@@ -27353,18 +27318,14 @@ class TestALimitOrRefusalRescuesTheSession:
         for host in self._handed(monkeypatch, auto=False):
             host.scoped["1"] = 40.0
             host.fill("1", 600)
+            was = host.reading("1")
             host.send("1")
-            ((doc, hold_s),) = host.docs
+            ((readings, identities, hold_s),) = host.adopted
             assert hold_s == 900.0, hold_s
-            assert doc == {"schemaVersion": 7, "accounts": [{
-                "email": "acct-1@example.com", "organizationUuid": "org",
-                "usageStatus": "ok", "usageAgeSeconds": 0, "usage": {
-                    "fiveHour": {"pct": 100.0,
-                                 "resetsAt": _iso(host.full["1"])},
-                    "sevenDay": {"pct": 20.0, "resetsAt": None},
-                    "scoped": [{"name": "Fable", "pct": 40.0,
-                                "resetsAt": None}],
-                    "rejected": {"resetsAt": _iso(host.full["1"])}}}]}, doc
+            assert identities == {"1": ("acct-1@example.com", "org")}
+            assert readings == {"1": ({**was, "rejected": {
+                "retry_after_s": None,
+                "resets_at": _iso(host.full["1"])}}, 0.0)}, readings
         # a refusal ends with the bar, and no stored reading is an empty one
         for host in self._handed(monkeypatch, auto=False):
             real = host.entry
@@ -27374,9 +27335,9 @@ class TestALimitOrRefusalRescuesTheSession:
             host.refusing.add("1")
             before = time.time()
             host.send("1")
-            usage = host.docs[0][0]["accounts"][0]["usage"]
+            usage, _age_s = host.adopted[0][0]["1"]
             assert list(usage) == ["rejected"], usage
-            end = _epoch(usage["rejected"]["resetsAt"])
+            end = _epoch(usage["rejected"]["resets_at"])
             assert before + 899 < end <= time.time() + 900, end - before
 
     def case_with_no_engine_the_429_is_relayed_at_once(self, monkeypatch):
@@ -27486,20 +27447,26 @@ class TestALimitOrRefusalRescuesTheSession:
             assert {slot for slot, _ in pp._affinity_kept} == {"1", "2"}, (
                 pp._affinity_why, host.log)
 
-    def case_a_host_that_cannot_import_transfer_reports_nothing(
+    def case_a_host_whose_store_cannot_adopt_reports_nothing(
             self, monkeypatch):
         from cswap_pin import proxy as pp
         for _ in self._handed(monkeypatch):
             real = pp.require
             assert pp._report_entry() is pp._hand_in
 
-            def _require(name):
-                if name == "transfer":
+            def _no_module(name):
+                if name == "usage_store":
                     raise ImportError(name)
                 return real(name)
 
-            monkeypatch.setattr(pp, "require", _require)
-            assert pp._report_entry() is None
+            def _no_adopt(name):
+                if name == "usage_store":
+                    return types.SimpleNamespace(UsageStore=object)
+                return real(name)
+
+            for require in (_no_module, _no_adopt):
+                monkeypatch.setattr(pp, "require", require)
+                assert pp._report_entry() is None, require
 
 
 class TestASessionThatWaitedOutAReport:
@@ -27768,7 +27735,7 @@ class TestAnOverloadIsReportedToCswap:
         assert host.reports == []
         host = _OverloadHost(monkeypatch, "handed")
         host.answer(529)
-        assert (host.reports, host.docs) == ([], [])
+        assert (host.reports, host.adopted) == ([], [])
         assert not any("overload" in line for line in host.log), host.log
 
     def case_only_the_live_accounts_model_calls_count(self, monkeypatch):
