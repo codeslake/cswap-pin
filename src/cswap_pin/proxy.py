@@ -28983,8 +28983,9 @@ def _fleet_earliest_provable_reset() -> tuple[float | None, bool, str]:
     walled override) has a weekly window at >=100%, else `five_hour`; and an
     entry whose stored reading has a "7d" window and no "5h" one (a no-5h
     account) is `seven_day`, tie or not. On a `_hand_in` host `rejected` (a
-    stored refusal) is no window: the stored 5h or 7d window ending with it
-    is the wall, and with none a refusal over 5 hours away is `seven_day`.
+    stored refusal) is no window: the stored 5h or 7d window or full model
+    week ending with it is the wall, and with none a refusal over 5 hours away
+    is `seven_day`.
     ``all_provable`` is False as soon as
     some blocked slot's own reset is unprovable (absent, or already past — it
     could recover at any moment) —
@@ -29051,10 +29052,12 @@ def _fleet_earliest_provable_reset() -> tuple[float | None, bool, str]:
                     # A refusal stored by `_hand_in` (or cswap's own probe):
                     # the wall is the window that ends with it. A reading from
                     # headers can hold none; past 5 h it is not the session's.
-                    ends = {l for l, _, at in rows if l in ("5h", "7d")
+                    ends = {l for l, pct, at in rows
+                            if (l in ("5h", "7d")
+                                or l != "rejected" and pct >= 100.0)
                             and abs((poll_policy.parse_reset_ts(at) or 0.0)
                                     - reset) <= 60}
-                    week = ("7d" in ends and (
+                    week = (ends - {"5h"} and (
                         "5h" not in ends or stored_weekly)
                         if ends else reset - now > 5 * 3600)
                     claim = "seven_day" if no_5h or week else "five_hour"

@@ -27441,6 +27441,16 @@ class TestALimitOrRefusalRescuesTheSession:
                     "rejected": {"resets_at": _iso(end)}}
                 got = pp._fleet_earliest_provable_reset()
                 assert got == (end, True, claim), (five, week, got)
+            # A named model's week ends with the refusal, off the 7d reset.
+            host.model, end = "Fable", int(time.time()) + 7200
+            host.stored["1"] = {
+                "five_hour": {"pct": 60.0, "resets_at": _iso(end + 7200)},
+                "seven_day": {"pct": 20.0, "resets_at": _iso(end + 252000)},
+                "scoped": [{"name": "Fable", "pct": 100.0,
+                            "resets_at": _iso(end)}],
+                "rejected": {"resets_at": _iso(end)}}
+            got = pp._fleet_earliest_provable_reset()
+            assert got == (end, True, "seven_day"), got
 
     def case_a_week_the_setting_does_not_name_delays_no_reset(
             self, monkeypatch):
