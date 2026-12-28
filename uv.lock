@@ -180,7 +180,7 @@ wheels = [
 
 [[package]]
 name = "cswap-pin"
-version = "0.1.452"
+version = "0.1.453"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },

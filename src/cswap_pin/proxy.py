@@ -4072,6 +4072,14 @@ def _state_file_switch(backup_dir) -> "tuple[str, object] | None":
     return str(to), "expiring-window" if trigger == "consume-first" else trigger
 
 
+def _decision_value(entry):
+    """``entry``'s reading over every window; upstream's takes no models."""
+    try:
+        return entry.decision_value(("all",))
+    except TypeError:
+        return entry.decision_value()
+
+
 def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
     """Rebuild the snapshot from the store: which slot stores which token, and
     which slots may be kept (a token with an `expiresAt` that is unexpired at
@@ -4145,7 +4153,7 @@ def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
                     continue
                 idents[data["accessToken"]] = ident
                 entry = entries[slot]
-                usage = entry.decision_value(("all",))
+                usage = _decision_value(entry)
                 windows = {w for w, _, _ in oauth.relevant_windows(
                     usage, ("all",))}
                 if isinstance(usage, dict) and not {"5h", "7d"} <= windows:
@@ -28532,7 +28540,7 @@ def _live_account_headroom(num: str) -> float | None:
         entry = sw.usage_entries_by_account(fetch={num})[num]
         if getattr(entry, "walled", False):
             return 0.0
-        usage = entry.decision_value(("all",))
+        usage = _decision_value(entry)
         # `relevant_windows` answers [] for anything that is not a window dict,
         # so a sentinel string and a None reading fail this test too. An
         # account whose stored row has no `five_hour` key needs no 5h window:
@@ -28719,22 +28727,95 @@ def _switch_takes_refused() -> bool:
 
 def _report_entry():
     """cswap's `autoswitch.report_reply`, which takes a limit, a refusal or an
-    overload and decides about the active account itself; None on a host
-    without it."""
+    overload and decides about the active account itself. Without it `_hand_in`,
+    which stores a limit or a refusal with `UsageStore.adopt` for the running
+    engine to act on; None on a host with neither."""
     try:
-        return getattr(require("autoswitch"), "report_reply", None)
+        report = getattr(require("autoswitch"), "report_reply", None)
+        if report is not None:
+            return report
+        store = require("usage_store").UsageStore
+        return _hand_in if hasattr(store, "adopt") else None
     except Exception:  # noqa: BLE001 (never let this break the relay)
         return None
+
+
+_ENGINE_WAIT_S = 30.0  # cswap's own `REPORT_WAIT_S`
+
+
+def _hand_in(sw, slot: str, kind: str, *, reset=None, claim=None) -> dict:
+    """`report_reply`'s answer for a limit or a refusal on a cswap without it:
+    ``{"moved", "until"}``. Slot ``slot``'s stored reading is marked `rejected`
+    and held, then its running engine is waited for. Call under
+    `_walled_switch_lock`."""
+    until = reset if kind == "limit" and reset else time.time() + _REFUSAL_BAR_S
+    entries = sw.usage_entries_by_account(fetch=set())
+    # No `retry_after_s`: cswap makes a backoff of its own of one.
+    usage = {**(entries[slot].last_good or {}), "rejected": {
+        "retry_after_s": None,
+        "resets_at": _dt.datetime.fromtimestamp(
+            until, _dt.timezone.utc).isoformat()}}
+    _, email, org = sw.resolve_account(slot)
+    state = Path(sw.backup_dir) / "autoswitch_state.json"
+    # Read before the reading is stored, so no switch can be missed.
+    before = (_read_json(state) or {}).get("lastSwitchAt")
+    # `adopt` prints nothing: `transfer.import_usage` names the account on
+    # stderr, which is this daemon's log.
+    sw._usage_store.adopt(
+        {slot: (usage, 0.0)}, {slot: (email, org or "")},
+        hold_s=_REFUSAL_BAR_S)
+    enabled = [n for n in entries if not sw.is_account_disabled(n)]
+    if (_live_account_slot() == slot
+            and not all(_marked_walled(n) for n in enabled if n != slot)
+            and _engine_running(sw)):
+        # The state file, not the login: it is written once a switch is whole.
+        end = time.monotonic() + _ENGINE_WAIT_S
+        while ((_read_json(state) or {}).get("lastSwitchAt") == before
+               and time.monotonic() < end):
+            time.sleep(0.25)
+    live, until = _live_account_slot(), None
+    moved = live not in (None, slot) and not _marked_walled(live)
+    if not moved and all(map(_marked_walled, enabled)):
+        earliest, all_provable, _ = _fleet_earliest_provable_reset()
+        until = earliest if all_provable else None
+    return {"moved": moved, "until": until}
+
+
+def _engine_running(sw) -> bool:
+    """Whether a live `cswap auto` engine holds its lock."""
+    lock = require("locking").FileLock(
+        Path(sw.backup_dir) / ".auto-live.lock", timeout=0.2)
+    if not lock.acquire():
+        return True
+    lock.release()
+    return False
+
+
+def _judged_models(sw) -> "tuple[str, ...]":
+    """The models whose week cswap's engine judges: those its setting names."""
+    settings = require("settings")
+    return settings.parse_model_names(
+        settings.load_settings(sw.backup_dir).model)
 
 
 def _marked_walled(num: str) -> "bool | None":
     """Whether cswap's own store holds slot ``num`` at its limit. Store rows
     only. A missing or corrupt usage file reads as not marked (False); None on
-    a roster or host failure."""
+    a roster or host failure. A cswap whose entries have no `walled` marks
+    nothing: there the reading says it, over the windows its engine judges
+    (`_judged_models`). A full window whose reset is past no longer counts:
+    upstream's reading keeps it."""
     try:
         sw = require("switcher").ClaudeAccountSwitcher()
         entry = sw.usage_entries_by_account(fetch=set())[num]
-        return bool(getattr(entry, "walled", False))
+        if hasattr(entry, "walled"):
+            return bool(entry.walled)
+        parse = require("poll_policy").parse_reset_ts
+        now = time.time()
+        return any(
+            pct >= 100.0 and (parse(at) or float("inf")) > now
+            for _, pct, at in oauth.relevant_windows(
+                _decision_value(entry), _judged_models(sw)))
     except Exception:  # noqa: BLE001 (never let this break the relay)
         return None
 
@@ -28883,10 +28964,12 @@ def _fleet_earliest_provable_reset() -> tuple[float | None, bool, str]:
     could prove one — mirrors `_earliest_recovery`'s (claude_swap/autoswitch.py)
     SHAPE: per account, the latest reset among its >=100% relevant windows,
     then the minimum across accounts. Not its basis: `_earliest_recovery`
-    ranks on the switcher's configured models, while this always ranks on
+    ranks on the switcher's configured models, while this ranks on
     `("all",)`, the same basis the pin's own `switch()` call uses for this
     wall — so a reset proved here is one `switch()` itself would have
-    weighed. Plus the disabled-slot filter `_earliest_recovery` lacks: a
+    weighed. On a `_hand_in` host no `switch()` is the pin's, and this ranks
+    on the configured models, as `_marked_walled` does there. Plus the
+    disabled-slot filter `_earliest_recovery` lacks: a
     slot the user disabled is never a `switch()` candidate, so folding it in
     here would announce a reset the fleet cannot actually reach.
 
@@ -28899,7 +28982,10 @@ def _fleet_earliest_provable_reset() -> tuple[float | None, bool, str]:
     is `seven_day` when the entry's stored reading (``last_good``, not the
     walled override) has a weekly window at >=100%, else `five_hour`; and an
     entry whose stored reading has a "7d" window and no "5h" one (a no-5h
-    account) is `seven_day`, tie or not.
+    account) is `seven_day`, tie or not. On a `_hand_in` host `rejected` (a
+    stored refusal) is no window: the stored 5h or 7d window or full model
+    week ending with it is the wall, and with none a refusal over 5 hours away
+    is `seven_day`.
     ``all_provable`` is False as soon as
     some blocked slot's own reset is unprovable (absent, or already past — it
     could recover at any moment) —
@@ -28915,6 +29001,8 @@ def _fleet_earliest_provable_reset() -> tuple[float | None, bool, str]:
     try:
         sw = require("switcher").ClaudeAccountSwitcher()
         poll_policy = require("poll_policy")
+        handed = _report_entry() is _hand_in
+        models = _judged_models(sw) if handed else ("all",)
         now = time.time()
         earliest: float | None = None
         all_provable = True
@@ -28922,16 +29010,16 @@ def _fleet_earliest_provable_reset() -> tuple[float | None, bool, str]:
         for num, entry in sw.usage_entries_by_account(fetch=set()).items():
             if sw.is_account_disabled(num):
                 continue
-            usage = entry.decision_value(("all",))
+            usage = _decision_value(entry)
             if not isinstance(usage, dict):
                 continue
             walled = [(label, poll_policy.parse_reset_ts(resets_at))
                       for label, pct, resets_at
-                      in oauth.relevant_windows(usage, ("all",))
+                      in oauth.relevant_windows(usage, models)
                       if pct >= 100.0]
             if not walled:
                 continue
-            reset = poll_policy.limiting_reset_ts(usage, ("all",))
+            reset = poll_policy.limiting_reset_ts(usage, models)
             if reset is None or reset <= now:
                 all_provable = False  # could return any moment — don't oversleep
                 continue
@@ -28950,14 +29038,29 @@ def _fleet_earliest_provable_reset() -> tuple[float | None, bool, str]:
                 # is gone: its forced 5h is only cswap's override, so the
                 # wall is the week's at any stored figure.
                 labels = {l for l, ts in walled if ts == reset}
-                stored = {l: pct for l, pct, _ in
-                          oauth.relevant_windows(entry.last_good, ("all",))}
+                rows = oauth.relevant_windows(entry.last_good, models)
+                stored = {l: pct for l, pct, _ in rows}
+                if handed:
+                    stored.pop("rejected", None)
                 no_5h = "7d" in stored and _row_has_no_5h_key(entry.last_good)
                 stored_weekly = any(
                     l != "5h" and pct >= 100.0 for l, pct in stored.items())
                 claim = ("five_hour" if not no_5h and (
                     labels <= {"5h"} or "5h" in labels and not stored_weekly)
                     else "seven_day")
+                if handed and "rejected" in labels:
+                    # A refusal stored by `_hand_in` (or cswap's own probe):
+                    # the wall is the window that ends with it. A reading from
+                    # headers can hold none; past 5 h it is not the session's.
+                    ends = {l for l, pct, at in rows
+                            if (l in ("5h", "7d")
+                                or l != "rejected" and pct >= 100.0)
+                            and abs((poll_policy.parse_reset_ts(at) or 0.0)
+                                    - reset) <= 60}
+                    week = (ends - {"5h"} and (
+                        "5h" not in ends or stored_weekly)
+                        if ends else reset - now > 5 * 3600)
+                    claim = "seven_day" if no_5h or week else "five_hour"
         return earliest, all_provable, claim
     except Exception:  # noqa: BLE001 — never let this break the relay
         return None, True, "five_hour"
@@ -28969,13 +29072,15 @@ def _switch_off_walled_account(
 ) -> bool:
     """Switch cswap off the account that just 429'd, at most once per wall.
 
-    WHO DECIDES: on a host with `autoswitch.report_reply` (`_report_entry`),
-    cswap. The pin reports what it saw about the live account, never calls
-    `switch()`, and relays the answer; "switched" below then reads "cswap
-    moved". The pin does not read headroom there, a later refusal is reported
-    again, a re-decide needs no `exclude`, and cswap's mark alone says whether
-    the live account is known full (`_walled_slots` only on a roster or host
-    failure). A host without the entry is switched by the pin, as the rest of
+    WHO DECIDES: on a host with `autoswitch.report_reply` or
+    `UsageStore.adopt` (`_report_entry`), cswap; "a `report_reply` host"
+    means either, and where cswap's entries have no mark the stored reading is
+    it (`_marked_walled`). The pin reports what it saw about the live account,
+    never calls `switch()`, and relays the answer; "switched" below then reads
+    "cswap moved". The pin does not read headroom there, a later refusal is
+    reported again, a re-decide needs no `exclude`, and cswap's mark alone says
+    whether the live account is known full (`_walled_slots` only on a roster or
+    host failure). A host with neither is switched by the pin, as the rest of
     this says.
 
     ``kind="grant"`` is the same guard for an access-grant 403 on a healthy
@@ -29453,9 +29558,11 @@ def _switch_off_walled_account(
                     shown = "-" if until is None else time.strftime(
                         "%Y-%m-%dT%H:%M:%SZ", time.gmtime(until))
                 except Exception as exc:  # noqa: BLE001 (never break the relay)
+                    # The type only: a message can hold a path or an email.
+                    named = f" for slot {slot}" if report is _hand_in else ""
                     log(
                         f"{said}: the report to cswap raised "
-                        f"{exc.__class__.__name__}, relaying {relay_no}")
+                        f"{exc.__class__.__name__}{named}, relaying {relay_no}")
                     if not grant:
                         _fleet_exhausted = _FLEET_OPEN
                     _remember_walled_switch(key, False)
@@ -29844,7 +29951,7 @@ def _report_overloads() -> None:
             token = _overload_due.pop()
         try:
             report = _report_entry()
-            if report is None or hasattr(
+            if report in (None, _hand_in) or hasattr(
                     require("autoswitch"), "_message_error_burst"):
                 continue
             # Slot first: a switch between the two fails the token match. The
