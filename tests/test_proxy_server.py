@@ -28826,9 +28826,10 @@ class TestSessionAffinityOnMessages:
     """A warm session keeps the account it was on after cswap switches the
     live one: the pin sends its `/v1/messages` with the kept slot's STORED
     token. Opt-in, off by default (`_wire` arms these cases by cswap's
-    settings: `dynamic` plus `autoswitch.cacheAware`; the arming cases cover the rule). Anything the
-    pin cannot vouch for (cold, new, no headroom, expired, unknown slot)
-    forwards the client's bearer exactly as it always did.
+    settings: `dynamic` plus `pin.cacheAware`; the arming cases cover the
+    rule). Anything the pin cannot vouch for (cold, new, no headroom,
+    expired, unknown slot) forwards the client's bearer exactly as it always
+    did.
 
     Slot 1 holds `tok-A` (the account the sessions were on), slot 2 holds
     `tok-B` (live now, what Claude Code sends after the switch).
