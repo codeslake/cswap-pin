@@ -5631,7 +5631,7 @@ def _cache_aware_report(certdir) -> dict:
 # login in CLAUDE_CODE_OAUTH_TOKEN, and under a desktop entrypoint Claude Code
 # drops any settings `env` entry naming a variable the host set at spawn, so no
 # configuration reaches it. Its traffic arrives here when the Code tab's
-# HTTPS_PROXY names this proxy (README), and its User-Agent names the
+# HTTPS_PROXY names this proxy (docs/desktop-and-connectors.md), and its User-Agent names the
 # entrypoint, so this proxy can re-bill it: model routes only (`_model_route`:
 # the wall and grant arms of `_relay_response` match those, so a refusal on
 # another route could never be converted), never a pinned route.
@@ -9864,7 +9864,7 @@ def _splice_config_identity_locked(cfg, identity: dict) -> bool:
 # sets `CLAUDE_CODE_SHELL_PREFIX` THEMSELVES to this file. The pin never writes
 # that variable: it only writes the file, on request (`write_shell_prefix`), and
 # keeps an existing copy current across an upgrade (`heal`). Measured on Claude
-# Code 2.1.296; README "Keeping the programs Claude Code starts off the pin".
+# Code 2.1.296; docs/child-programs.md.
 SHELL_PREFIX_SH = """#!/bin/sh
 # the proxy the user had before the pin wired itself in: the pin writes it next to this file, or leaves it empty
 p=${0%/*}/shell-prefix.proxy; CSWAP_PIN_CHILD_PROXY=; [ -r "$p" ] && IFS= read -r CSWAP_PIN_CHILD_PROXY < "$p"; export CSWAP_PIN_CHILD_PROXY
@@ -12806,7 +12806,7 @@ def ensure_proxy(switcher) -> tuple[int, Path] | None:
     certdir.mkdir(parents=True, exist_ok=True)
 
     # The second of the sweep's two hooks; `heal` carries the other, and the
-    # README's table says which sessions each one reaches. This one is
+    # table in docs/design.md says which sessions each one reaches. This one is
     # synchronous before `execvpe`, so it never queues on the history lock.
     _carry_history_pointers(certdir)
 

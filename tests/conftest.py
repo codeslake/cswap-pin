@@ -868,7 +868,7 @@ def pytest_sessionfinish(session) -> None:
 # distribution -- so which one is CORRECT is decided by whether one is
 # installed, and a test that accepts either checks nothing:
 #
-#   uv run ...        (README, ci.yml, publish.yml)   -> a real semver
+#   uv run ...        (docs/development.md, ci.yml, publish.yml)   -> a real semver
 #   PYTHONPATH=src    (ambient interpreter)           -> 0+unknown
 #
 # Nothing else in this repo asserts the version's VALUE. `test_packaging`
