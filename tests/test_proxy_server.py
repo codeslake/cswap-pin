@@ -16909,14 +16909,14 @@ class TestRelayNamesAStreamThatFailedUnder200:
         monkeypatch.setattr(pp, "_SSE_TAP_MAX", 64)
         err = (b'event: error\r\ndata: {"type": "error", "error": '
                b'{"type": "overloaded_error"}}\r\n\r\n')
-        tap = pp._SseErrorTap(None, "c7 200 stream error", "req_x",
+        tap = pp._SseErrorTap("c7 200 stream error", "req_x",
                               self.AUTH, self.BODY)
         tap.start(200)
         tap.feed(b"event: ping\ndata: " + b"x" * 100)
         tap.feed(b"\n\n" + err)
         tap.whole()
         assert lines == [], lines
-        tap = pp._SseErrorTap(None, "c7 200 stream error", "req_x",
+        tap = pp._SseErrorTap("c7 200 stream error", "req_x",
                               self.AUTH, self.BODY)
         tap.start(200)
         tap.feed(err[:20])  # a CRLF frame cut mid-line is read once whole
@@ -29408,8 +29408,8 @@ class TestSessionAffinityOnMessages:
     def case_a_kept_token_three_minutes_from_expiry_is_kept(
             self, monkeypatch, certdir):
         """cswap refreshes only at or after expiry, so the pin's own margin is
-        a minute, not cswap's five (11 warm moves in window 3). The ping and
-        `/health` stay on cswap's buffer."""
+        a minute, not cswap's five (11 warm moves in window 3). `/health`
+        stays on cswap's buffer."""
         from cswap_pin import proxy as pp
         self._wire(monkeypatch, certdir,
                    expires=int(time.time() * 1000) + 3 * 60_000)
@@ -31233,7 +31233,7 @@ class TestSessionAffinityOnMessages:
                 def feed(self, piece):
                     fed.extend(piece)
 
-            pp._relay_response(Up(), Client(), 7, tee=Tee(), req_body=b"{}")
+            pp._relay_response(Up(), Client(), 7, tee=Tee())
             assert sent.count(b"HTTP/1.1 ") == 1, (how, "head", bytes(sent))
             assert body(sent) == body(came), (how, "not verbatim")
             assert bytes(fed) == data(bytes(came)), (how, bytes(fed))

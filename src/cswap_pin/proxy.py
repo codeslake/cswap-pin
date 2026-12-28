@@ -4650,28 +4650,25 @@ def _error_kind(frame: bytes) -> str:
 
 
 class _SseErrorTap:
-    """Wraps `_relay_response`'s tee (``inner``, None for most requests) on a
-    2xx model-route reply to say in daemon.log what the status line does
-    not: an SSE `error` event under 200 (an overloaded_error mid-stream), or a
-    stream that ended `whole` with no `message_stop`. ``head`` leads the line,
-    ``auth`` and ``body`` are the request's, for the bearer's fingerprint and
-    the model. It holds at most one open frame (`_SSE_TAP_MAX`); a body that
-    does not begin as an event stream (JSON, gzip), a frame past the bound or
-    anything unreadable stands it down, silent. A cut body never reaches
-    `whole`: `_body_cut` is that line. Never raises, changes no byte relayed."""
+    """`_relay_response`'s tee on a 2xx model-route reply, to say in
+    daemon.log what the status line does not: an SSE `error` event under 200
+    (an overloaded_error mid-stream), or a stream that ended `whole` with no
+    `message_stop`. ``head`` leads the line, ``auth`` and ``body`` are the
+    request's, for the bearer's fingerprint and the model. It holds at most one
+    open frame (`_SSE_TAP_MAX`); a body that does not begin as an event stream
+    (JSON, gzip), a frame past the bound or anything unreadable stands it down,
+    silent. A cut body never reaches `whole`: `_body_cut` is that line. Never
+    raises, changes no byte relayed."""
 
-    def __init__(self, inner, head: str, rid: str, auth: str, body: bytes):
-        self._inner, self._head, self._rid = inner, head, rid
+    def __init__(self, head: str, rid: str, auth: str, body: bytes):
+        self._head, self._rid = head, rid
         self._auth, self._req, self._buf = auth, body, bytearray()
         self._off = self._seen = self._stopped = False
 
     def start(self, code: int) -> None:
-        if self._inner is not None:
-            self._inner.start(code)
+        """The tee's interface; ``head`` already names the status."""
 
     def feed(self, data: bytes) -> None:
-        if self._inner is not None:
-            self._inner.feed(data)
         if self._off:
             return
         try:
@@ -4891,7 +4888,7 @@ def _gzip_request(certdir, path, headers, body) -> "bytes | None":
     """The gzipped wire form of a model-route body, or None to send it as is.
 
     A request naming any Content-Encoding, or under 4 KiB, passes through
-    byte for byte. The caller keeps the plaintext for tee, trace and
+    byte for byte. The caller keeps the plaintext for the error tap, trace and
     retries, and sets Content-Encoding and Content-Length itself.
     """
     if (not body or len(body) < _GZIP_REQ_MIN
@@ -26882,7 +26879,7 @@ class PinProxy:
             # exchange that is never going to settle on its own.
             _release_bridge_hold()
             if tee is not None:
-                tee.end()  # the reply it relayed, or what was cut of it
+                tee.end()  # remember the profile answer it relayed
 
     def _upstream_conn(self) -> ssl.SSLSocket:
         """The live upstream TLS socket for this MITM connection, dialing on
@@ -30092,6 +30089,8 @@ def _relay_response(
     ``req_body`` is the model-route request's body (None for any other
     request): a 2xx reply to it is read by `_SseErrorTap`, which names an error
     event or a missing `message_stop` in daemon.log and changes nothing sent.
+    It takes ``tee``'s place: no caller passes both (the profile route is not a
+    model route).
 
     ``drop_request_id`` strips the upstream's ``request-id`` header: CC 2.1.304
     stamps a profile answer by it and copies the PINNED account's plan into the
@@ -30575,7 +30574,7 @@ def _relay_response(
 
     tap = None
     if req_body is not None and 200 <= code < 300:
-        tee = tap = _SseErrorTap(tee, f"c{cid} {code} stream error", rid,
+        tee = tap = _SseErrorTap(f"c{cid} {code} stream error", rid,
                                  auth, req_body)
     if tee is not None:
         tee.start(code)
