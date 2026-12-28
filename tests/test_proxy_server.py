@@ -28826,9 +28826,10 @@ class TestSessionAffinityOnMessages:
     """A warm session keeps the account it was on after cswap switches the
     live one: the pin sends its `/v1/messages` with the kept slot's STORED
     token. Opt-in, off by default (`_wire` arms these cases by cswap's
-    settings: `dynamic` plus `autoswitch.cacheAware`; the arming cases cover the rule). Anything the
-    pin cannot vouch for (cold, new, no headroom, expired, unknown slot)
-    forwards the client's bearer exactly as it always did.
+    settings: `dynamic` plus `pin.cacheAware`; the arming cases cover the
+    rule). Anything the pin cannot vouch for (cold, new, no headroom,
+    expired, unknown slot) forwards the client's bearer exactly as it always
+    did.
 
     Slot 1 holds `tok-A` (the account the sessions were on), slot 2 holds
     `tok-B` (live now, what Claude Code sends after the switch).
@@ -30880,9 +30881,10 @@ class TestSessionAffinityOnMessages:
         assert "kept=" not in rows[1], rows
 
     def case_arming_is_dynamic_plus_cache_aware(self, monkeypatch, tmp_path):
-        """The pin's rule is dynamic plus `autoswitch.cacheAware` as the file
-        has it; the loaded settings need no `cache_aware` field. A cswap that
-        ships `cache_aware_active` is asked first."""
+        """The pin's rule is dynamic plus `pin.cacheAware` as the file has it
+        (the old name while that is absent); the loaded settings need no
+        `cache_aware` field. A cswap that ships `cache_aware_active` is asked
+        first."""
         from claude_swap import autoswitch, settings as cs_settings
         from cswap_pin import proxy as pp
         certdir = tmp_path / "pin-proxy"
@@ -30891,10 +30893,11 @@ class TestSessionAffinityOnMessages:
         monkeypatch.setattr(cs_settings, "load_settings",
                             lambda root: loaded["v"])
 
-        def read(strategy, cache_aware=None):
-            (tmp_path / "settings.json").write_text(json.dumps(
-                {} if cache_aware is None
-                else {"autoswitch": {"cacheAware": cache_aware}}))
+        def read(strategy, cache_aware=None, old=None):
+            (tmp_path / "settings.json").write_text(json.dumps({
+                section: {"cacheAware": value}
+                for section, value in (("pin", cache_aware), ("autoswitch", old))
+                if value is not None}))
             loaded["v"] = types.SimpleNamespace(
                 strategy=strategy, threshold=90.0, cache_ttl_seconds=3600.0)
             pp._AFFINITY_CACHE.clear()
@@ -30902,8 +30905,9 @@ class TestSessionAffinityOnMessages:
 
         monkeypatch.delattr(autoswitch, "cache_aware_active", raising=False)
         assert read("dynamic", True) == (3600.0, 90.0, "dynamic")
-        assert read("dynamic", "yes") == (3600.0, 90.0, "dynamic")
+        assert read("dynamic", old="yes") == (3600.0, 90.0, "dynamic")
         assert read("dynamic", False) is None
+        assert read("dynamic", False, old=True) is None
         assert read("best", True) is None
         assert read("consume-first", True) is None
         assert read("dynamic") is None, "no switch in the file"

@@ -172,7 +172,8 @@ its slot reaches that bar. A switch for an `expiring-window`, one away from an
 `overloaded` account or one made by hand moves it to the target.
 
 It is armed by cswap, not by a file here: `autoswitch.strategy` is `dynamic`
-and `autoswitch.cacheAware` is true, re-read within seconds, so turning it off
+and `pin.cacheAware` is true (the old name, `autoswitch.cacheAware`, is read
+while the new one is absent), re-read within seconds, so turning it off
 takes effect without a restart. A cswap without the `dynamic` strategy never
 arms it. The old switches, `remoteControl.sessionAffinity` in `settings.json` and the
 `session-affinity` file in `<data>/pin-proxy/`, no longer arm anything. The

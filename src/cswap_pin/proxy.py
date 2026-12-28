@@ -3923,7 +3923,7 @@ def slow_report_ms(certdir) -> "float | None":
 # /v1/messages inside `autoswitch.cacheTtlSeconds`) keeps the account it was on
 # after cswap switches the live one, so the switch does not throw away its
 # prompt cache: the request goes out with that slot's STORED token. Armed by
-# cswap's cache-aware strategy (`dynamic` with `autoswitch.cacheAware`), read
+# cswap's cache-aware strategy (`dynamic` with `pin.cacheAware`), read
 # from settings on a short cache, like `slow_report_ms`. A cswap that turns
 # `dynamic` into another strategy never arms it.
 _AFFINITY_RECHECK_S = 5.0
@@ -4103,7 +4103,7 @@ def session_affinity_config(certdir) -> "tuple[float, float, str] | None":
         if getattr(require("autoswitch"), "cache_aware_active",
                    lambda s: s.strategy == "dynamic"
                    and switch_on(Path(certdir).parent,
-                                 "autoswitch.cacheAware"))(loaded) is True:
+                                 "pin.cacheAware"))(loaded) is True:
             # shortcut: one TTL for every conversation, a 5 min tier is
             # held longer than its cache; upgrade when agents on that tier
             # cost moves
@@ -6831,13 +6831,19 @@ _BOOL_WORDS = {"true": True, "1": True, "yes": True, "on": True,
 
 def switch_on(backup_root: Path, key: str) -> bool:
     """One of the on/off settings the pin reads: `pin.desktopFollows`,
-    `pin.connectorsFollowPin` or `autoswitch.cacheAware`. Absent is off. A
-    `pin.*` key takes a real boolean only; `autoswitch.cacheAware` is read as
-    cswap's own loader reads it."""
+    `pin.connectorsFollowPin` or `pin.cacheAware`. Absent is off. A `pin.*`
+    key takes a real boolean only.
+
+    `pin.cacheAware` was `autoswitch.cacheAware`: while the new name is absent,
+    the old one answers, read as cswap's own loader reads it."""
     section, name = key.split(".")
     _settings = require("settings")
-    values = _settings._read_raw(
-        _settings.settings_path(backup_root)).get(section)
+    raw = _settings._read_raw(_settings.settings_path(backup_root))
+    values = raw.get(section)
+    if key == "pin.cacheAware" and not (
+            isinstance(values, dict) and name in values):
+        key, section = "autoswitch.cacheAware", "autoswitch"
+        values = raw.get(section)
     if not isinstance(values, dict):
         return False
     value = values.get(name, False)
@@ -10809,7 +10815,7 @@ def view_switches(switcher, strategy: str) -> list:
         return (key, name.capitalize(), group,
                 f"{name} {'on' if switch_on(root, setting) else 'off'}", flip)
 
-    cache_aware = ([row("c", "strategy", "autoswitch.cacheAware", "cache-aware",
+    cache_aware = ([row("c", "strategy", "pin.cacheAware", "cache-aware",
                         "— {} —")] if strategy == "dynamic" else [])
     return cache_aware + [
         row("d", "end", "pin.desktopFollows", "desktop follows"),
