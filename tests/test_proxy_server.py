@@ -29550,9 +29550,6 @@ class TestSessionAffinityOnMessages:
 
     def case_other_credentials_and_sessionless_requests_are_untouched(
             self, monkeypatch, certdir):
-        from cswap_pin.proxy import PinProxy
-        # the tick's own refresh would read the store whatever a request is
-        monkeypatch.setattr(PinProxy, "_affinity_refresh_tick", lambda self: None)
         seen = self._wire(monkeypatch, certdir)
         self._seed("S", "tok-A")
         _, auths = self._send(certdir, [
