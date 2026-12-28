@@ -174,17 +174,25 @@ def test_the_runtime_version_is_not_a_hand_maintained_constant():
     raise AssertionError("__version__ is not assigned at module level in __init__.py")
 
 
-def test_every_environment_variable_the_pin_reads_is_named_in_the_readme():
+def test_the_readme_stays_one_page():
+    """A detail goes into docs/: the README once held all of them, 1,800 lines."""
+    from pathlib import Path
+
+    readme = Path(__file__).resolve().parent.parent / "README.md"
+    assert len(readme.read_text(encoding="utf-8").splitlines()) <= 120
+
+
+def test_every_environment_variable_the_pin_reads_is_named_in_the_docs():
     """A knob nobody documented is a knob nobody can turn — or turn OFF.
 
-    `CSWAP_PIN_EXIT_WITH_PARENT` was added without a README line, and it is
+    `CSWAP_PIN_EXIT_WITH_PARENT` was added without a line in them, and it is
     the one that most needed one: set by accident, a holder loses its port
     within seconds of every launch. Two trace switches had been undocumented
     for longer, and the two hand-down variables appear in a daemon's
     environment where a reader will meet them and has no way to learn they
     are not settings.
 
-    BEING NAMED IS THE WHOLE ASSERTION. What the README says about a variable
+    BEING NAMED IS THE WHOLE ASSERTION. What the docs say about a variable
     is prose no test can judge; that it says anything at all is decidable, and
     it is the part that was missing.
 
@@ -211,9 +219,10 @@ def test_every_environment_variable_the_pin_reads_is_named_in_the_readme():
             read.add(value)
     assert read, "found no environment reads at all — the pattern has drifted"
 
-    readme = (root / "README.md").read_text(encoding="utf-8")
-    missing = sorted(name for name in read if name not in readme)
+    pages = [root / "README.md", *(root / "docs").glob("*.md")]
+    docs = "".join(p.read_text(encoding="utf-8") for p in pages)
+    missing = sorted(name for name in read if name not in docs)
     assert not missing, (
-        f"the pin reads {missing} from the environment and the README never "
+        f"the pin reads {missing} from the environment and no page of docs/ "
         f"names it — including, for an internal one, to say it is not a setting"
     )

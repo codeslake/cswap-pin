@@ -997,14 +997,14 @@ def test_the_wiring_writes_the_same_six_keys_and_never_the_prefix(tmp_path, monk
 
 
 def test_the_readme_installs_from_pypi_and_names_no_version():
-    """A version or a commit named in the README ages with every release."""
+    """A version or a commit named in the README or docs/ ages with every release."""
     root = Path(__file__).resolve().parent.parent
     readme = (root / "README.md").read_text(encoding="utf-8")
+    docs = readme + "".join(p.read_text(encoding="utf-8") for p in (root / "docs").glob("*.md"))
     assert readme.count("uv tool install --force --python 3.12 'claude-swap[pin]'") == 1
-    assert "cswap-pin==" not in readme and "git+https://" not in readme
+    assert "cswap-pin==" not in docs and "git+https://" not in docs
 
 
-def test_the_readme_carries_the_script_it_ships():
-    root = Path(__file__).resolve().parent.parent
-    readme = (root / "README.md").read_text(encoding="utf-8")
-    assert _proxy().SHELL_PREFIX_SH.rstrip("\n") in readme
+def test_the_docs_carry_the_script_the_pin_ships():
+    page = Path(__file__).resolve().parent.parent / "docs" / "child-programs.md"
+    assert _proxy().SHELL_PREFIX_SH.rstrip("\n") in page.read_text(encoding="utf-8")
