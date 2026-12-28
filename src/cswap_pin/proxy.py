@@ -29535,9 +29535,11 @@ def _switch_off_walled_account(
                     shown = "-" if until is None else time.strftime(
                         "%Y-%m-%dT%H:%M:%SZ", time.gmtime(until))
                 except Exception as exc:  # noqa: BLE001 (never break the relay)
+                    # The type only: a message can hold a path or an email.
+                    named = f" for slot {slot}" if report is _hand_in else ""
                     log(
                         f"{said}: the report to cswap raised "
-                        f"{exc.__class__.__name__}, relaying {relay_no}")
+                        f"{exc.__class__.__name__}{named}, relaying {relay_no}")
                     if not grant:
                         _fleet_exhausted = _FLEET_OPEN
                     _remember_walled_switch(key, False)

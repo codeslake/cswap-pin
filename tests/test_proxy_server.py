@@ -27268,8 +27268,10 @@ class TestALimitOrRefusalRescuesTheSession:
             got = host.send("1")
             assert got.startswith(b"HTTP/1.1 403"), got[:60]
             assert host.live == "1" and len(host.reports) == 2, host.reports
-            assert sum("the report to cswap raised RuntimeError" in line
-                       for line in host.log) == 2, host.log
+            # the line of a `report_reply` host names no slot
+            named = " for slot 1" if host.flavour == "handed" else ""
+            said = f"the report to cswap raised RuntimeError{named}, relaying "
+            assert sum(said in line for line in host.log) == 2, host.log
 
     def case_a_second_wall_right_after_a_move_is_not_reported(
             self, monkeypatch):
@@ -27339,6 +27341,55 @@ class TestALimitOrRefusalRescuesTheSession:
             assert list(usage) == ["rejected"], usage
             end = _epoch(usage["rejected"]["resets_at"])
             assert before + 899 < end <= time.time() + 900, end - before
+
+    def case_the_real_usage_store_keeps_the_windows_and_holds_the_slot(
+            self, monkeypatch, tmp_path):
+        """The one host piece not faked, so a rename or a new signature of
+        `adopt` in cswap fails here."""
+        from claude_swap import oauth, usage_store
+
+        from cswap_pin import proxy as pp
+
+        for host in self._handed(monkeypatch, auto=False):
+            store = usage_store.UsageStore(tmp_path)
+            ids = {n: (f"acct-{n}@example.com", "org") for n in host.nums}
+            end = time.time() + 600
+            week = _iso(end + 90000)
+            windows = {
+                "five_hour": {"pct": 60.0, "resets_at": _iso(end)},
+                "seven_day": {"pct": 20.0, "resets_at": week},
+                "scoped": [{"name": "Fable", "pct": 40.0, "resets_at": week}]}
+            store.adopt({"1": (windows, 60.0)}, ids)
+            fake = pp.require
+            switcher = fake("switcher").ClaudeAccountSwitcher
+            switcher._usage_store = store
+            switcher.usage_entries_by_account = (
+                lambda self, fetch=None: store.entries(ids))
+            monkeypatch.setattr(
+                pp, "require",
+                lambda n: usage_store if n == "usage_store" else fake(n))
+            assert pp._report_entry() is pp._hand_in
+            pp._hand_in(switcher(), "1", "limit", reset=end)
+            entry = store.entries(ids)["1"]
+            stored = dict(entry.last_good)
+            assert stored.pop("rejected")["resets_at"] == _iso(end)
+            assert stored == windows, stored
+            assert entry.held(time.time()), entry
+            left = oauth.account_headroom(entry.last_good)
+            assert left <= 0, left
+
+    def case_a_failed_store_relays_at_once_and_logs_the_slot_and_type(
+            self, monkeypatch):
+        for host in self._handed(monkeypatch):
+            host.raises = OSError("cannot write for acct-1@example.com")
+            host.fill("1", 600)
+            got, took = self._timed(host)
+            assert got.startswith(b"HTTP/1.1 429"), got[:60]
+            assert took < 1.0, took
+            assert sum("raised OSError for slot 1, relaying" in line
+                       for line in host.log) == 1, host.log
+            assert not any("cannot write" in line or "@" in line
+                           for line in host.log), host.log
 
     def case_with_no_engine_the_429_is_relayed_at_once(self, monkeypatch):
         for host in self._handed(monkeypatch, auto=False):
