@@ -217,7 +217,7 @@ permanently. It was removed.
 
 A `/v1/messages` body of 4 KiB or more that names no `Content-Encoding` goes
 upstream gzipped (level 6), with `Content-Encoding: gzip` and the new
-`Content-Length`; capture, trace and retries keep the plaintext. A request that
+`Content-Length`; trace and retries keep the plaintext. A request that
 names any encoding passes through byte for byte.
 
 ```bash

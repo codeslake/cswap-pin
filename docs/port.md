@@ -134,9 +134,8 @@ token, so the client only ever hears from the live account. A 404 is the server
 saying the thread a held send names is not on that account, and a resend on the
 live account answered 404 again every time it was measured, so it is relayed to
 the client, which replays the conversation in full and is routed to the kept
-slot again; the conversation stays on it, the account is not rested, and a main
-thread's kept body is forgotten. Each take-back
-writes a line to `daemon.log` (the slot, the status code, the rest in
+slot again; the conversation stays on it and the account is not rested. Each
+take-back writes a line to `daemon.log` (the slot, the status code, the rest in
 seconds, at most one a minute per slot and code; the take-backs it folded into
 "; N more" are written by the next snapshot rebuild once the minute is up), the
 account's usage headers on that reply always reach cswap's usage store (a 429
@@ -186,21 +185,7 @@ conversation) in `affinity-carry.json` beside `proxy.json`, written by the
 running daemon at most every 5 s while armed, and the successor lands them with
 its first snapshot, so a conversation inside the cache time keeps its account across
 the handover; the first release to carry them hands over cold, since the
-predecessor writes none. The kept bodies (see Keep-alive) cross a handover in
-memory only, never through a file: for five minutes after it starts, or until
-it releases its own listener, the successor listens on `.carry-<pid>.sock`
-(mode 0600) beside `proxy.json`, and the predecessor sends over it each `full`
-body and each `held` one whose rebuild is ready, as the slot they went out on
-(never a token; an `x-api-key` header keeps its name and loses its value) and
-the idle clock as wall time, to the process `proxy.json` names, else the newest
-socket. A release sends as it lets go of its listener, to a successor already
-listening; a hand-down releases before its successor exists, so it sends once
-that successor has published, and keeps its bodies until then. The successor
-lands one for a session it has bound to that slot and holds no body of, when
-its snapshot keeps the slot, on its own token for the slot, and starts its
-sender. A successor that is not there, or slow, gets nothing: the whole send
-stops at five seconds and the bodies are dropped, as they were before this, so
-a release is never held up longer than that.
+predecessor writes none.
 
 A snapshot older than two minutes is still used for a slot it read at least 10
 points under its keep bar, for
@@ -212,84 +197,10 @@ snapshot. A fresh reading that lacks a window which has just
 rolled (its last reading's `resets_at` has passed) counts that window as 0%
 and scores the slot on the rest; one never measured is still no reading.
 
-**Keep-alive.** While armed, the pin keeps each session's last main-thread
-`/v1/messages` body that asks for the 1 h cache tier (in memory only, never
-logged, bounded in count and bytes, dropped with the session's entry or when
-the switch goes off; a subagent's request never replaces it). A main-thread
-request that writes another cache drops it: a final breakpoint on the 5 minute
-tier, a body too big to keep, or a `message-threads-` turn with no breakpoint
-(it advances the history the server holds). A main-thread request with no
-`cache_control` at all (a title or hook-evaluation call) writes no cache and
-is ignored: the API's 1 h entry is still there. The body also records the
-bearer its request went out on; when that is on another account than the
-session is bound to (a stale snapshot sends the client's own token and leaves
-the binding), the cache is not on the bound slot and the sender drops the body
-(`sent on another account`) rather than write it there. A thread of its own
-looks once a minute for a session whose body is about 55 minutes old (the
-body's own clock: a subagent's request does not reset it, a 2xx ping does) and
-whose slot the pin would keep, and it ends when the switch goes off or the
-process hands its listener to a successor. It sends that body once more with `max_tokens` 0 and
-`stream` false, on the kept slot's stored token, so the API's cache is renewed
-before it expires: at most two per real request, and none for a prefix under
-20,000 tokens (a held body's is unknown, so its first ping goes out and the
-reply measures it; the rule is the pin's, and a cswap that ships
-`autoswitch.keepalive_due` is asked first and must agree). A body is `held` when
-it carries a `thread`
-(a `message-threads-` request whose history the server holds) and `full`
-otherwise, whatever the beta header says. A full body is replayed as it was. A
-held body is never replayed: the server refuses a `continue` it has already
-served (400 while its ~300 s thread lives, 404 after), so the pin rebuilds the
-conversation as it relays it (the last `create`, then each reply, rebuilt from
-the SSE it relayed with its thinking signatures and tool input, and each later
-`continue`'s messages) and pings that as a `create`, the form `rebuilt`: the one
-message breakpoint (`1h`) on its last block, the create's `system` and `tools`
-as they were. It reads 30864 of 30866 tokens at 56 minutes idle with the
-thread gone. The rebuild lives in memory beside the body, under the same
-bounds, and is dropped, counted by reason, when it cannot be the conversation
-the cache holds: a 404 (the thread is gone), a `continue` that does not name
-the last reply, a rebuild over the body cap, a tee that failed. A `continue`
-the API answered with a 429, a 5xx or a 400, or whose stream ended in an
-`error` event, made no message, moved no thread and renewed no cache: the
-rebuild gives it back, with the session's idle clock from before it, and its
-retry carries on from the turn before. (A 429 on a request the pin sent on a
-kept slot is another outcome: that slot refused it, the retry goes out on the
-client's account where the cache is not, and the session's entry is dropped,
-counted `taken back`.) A reply cut short (Esc, a dropped stream) leaves the
-rebuild pingable, since the cache holds the request's messages, but no
-`continue` chains to it. A held body with no rebuild is refused (`a held
-thread with no rebuild`), as is a headless session's. To read the replies the
-pin asks the upstream for an uncompressed one to an armed held request. It never refreshes,
-consumes or probes a token: an expired stored token is refused. Any answer but
-a 2xx, a 429 or a 401 included, is counted and ends that session's pings until
-its next real request; it never reaches the wall, take-back, rest or switch
-paths. A form no sandbox run has measured is refused (`form not measured`).
-Each ping writes one line to `daemon.log`: the slot, the form, the status,
-`cache_read` and `cache_creation`, whether it was a hit, and the reply's
-`utilization` headers. A ping the API refuses writes `error.type`,
-`error.details.error_code`, `error.message` (120 characters, control
-characters and backticks made spaces) and the `request-id` header instead,
-never the body as received.
-
 `/health` carries a `cache_aware` key (additive): `armed`; per slot, `warm`
-conversations, how many of them `kept`, `prefix_est` (tokens, summed; a held body
-counts 0 until a ping measures it) and `ttl_left_min_s` (the kept body's own
-clock where there is one, else the binding's); `pings` (`sent`, `hit`,
-`refused` by reason, each reason counted once per request; a session not idle
-long enough yet is the normal state and is not counted, and nor is one whose
-slot is not kept until a ping is otherwise due (one that is, and is refused for
-its slot, is, and `daemon.log` says the slot and why, once a minute at most per
-slot and reason; spent pings or a small prefix keep their own reason); `cost`,
-the `input`,
-`cache_read`, `cache_creation` and `output` tokens the answered pings used; and
-`forms`, the same four per ping form, `full` and `rebuilt`: `hit` over `sent`
-of `rebuilt` is what a held session's keep-alive achieves); `rebuilds` (`kept`,
-the held requests a rebuild took in, and `dropped` by reason); `carry`
-(`sent`, `landed`: kept bodies sent to a successor and landed from a
-predecessor, since this process started); `snapshot` (`age_s`, `last_rebuild_ms`, `failures`); `captures` (`kept`,
-and `dropped` by reason, for main-thread requests; a subagent's, and one with
-no `cache_control` at all, are neither); and `since`, when this process started
-counting. Never a session id or a byte of a
-conversation.
+conversations, how many of them `kept`, and `ttl_left_min_s` (the least cache
+time left among them); and `snapshot` (`age_s`, `last_rebuild_ms`, `failures`).
+Never a session id or a byte of a conversation.
 
 `CSWAP_PIN_LISTEN_FD` and `CSWAP_PIN_LISTEN_FROM` also appear in a daemon's
 environment. They are how a process hands its listening socket to the next

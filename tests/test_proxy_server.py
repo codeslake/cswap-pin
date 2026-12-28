@@ -32,7 +32,7 @@ import pytest
 
 from cswap_pin.proxy import ensure_ca
 
-from conftest import PIN_STAMP, run_cases, short_root
+from conftest import PIN_STAMP, run_cases
 
 
 @pytest.fixture(autouse=True)
@@ -104,8 +104,6 @@ class _FakeUpstream:
         self.seen_path: str | None = None
         self.seen_body: bytes = b""
         self.seen_head: str = ""
-        # seconds a reply's connection stays open after its last byte
-        self.linger = 0.0
         # hangup: read the whole request, answer nothing, close
         self.hangup = False
         self._ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -195,7 +193,6 @@ class _FakeUpstream:
                     tls.sendall(piece)
                     if isinstance(out, tuple):
                         time.sleep(0.2)
-                time.sleep(self.linger)
                 tls.close()
             except Exception:
                 pass
@@ -483,27 +480,6 @@ def _mkdir(p):
 @pytest.fixture
 def certdir(tmp_path):
     return _make_certdir(tmp_path)
-
-
-@pytest.fixture
-def short_certdir():
-    """A factory for a certdir short enough to bind `.carry-<pid>.sock` in: an
-    AF_UNIX path holds 103 bytes on macOS (107 on Linux) and the CI runner's
-    pytest tree is 82 before `/c<n>0/.carry-<pid>.sock`. Rooted at `/tmp/r*`
-    like the other cases that bind one (`short_root`), removed with the test.
-    Ask for the case's own `certdir` too: it is built first and fills the CA
-    cache."""
-    import shutil
-
-    made = []
-
-    def make():
-        made.append(short_root().resolve())
-        return _make_certdir(made[-1])
-
-    yield make
-    for root in made:
-        shutil.rmtree(root, ignore_errors=True)
 
 
 class _StallableBridgeUpstream:
@@ -16930,14 +16906,14 @@ class TestRelayNamesAStreamThatFailedUnder200:
         monkeypatch.setattr(pp, "_SSE_TAP_MAX", 64)
         err = (b'event: error\r\ndata: {"type": "error", "error": '
                b'{"type": "overloaded_error"}}\r\n\r\n')
-        tap = pp._SseErrorTap(None, "c7 200 stream error", "req_x",
+        tap = pp._SseErrorTap("c7 200 stream error", "req_x",
                               self.AUTH, self.BODY)
         tap.start(200)
         tap.feed(b"event: ping\ndata: " + b"x" * 100)
         tap.feed(b"\n\n" + err)
         tap.whole()
         assert lines == [], lines
-        tap = pp._SseErrorTap(None, "c7 200 stream error", "req_x",
+        tap = pp._SseErrorTap("c7 200 stream error", "req_x",
                               self.AUTH, self.BODY)
         tap.start(200)
         tap.feed(err[:20])  # a CRLF frame cut mid-line is read once whole
@@ -28941,7 +28917,7 @@ class TestSessionAffinityOnMessages:
                       pp._affinity_rest, pp._affinity_logged,
                       pp._affinity_dropped, pp._affinity_why,
                       pp._affinity_declined, pp._AFFINITY_CACHE,
-                      pp._affinity_last, pp._affinity_carried,
+                      pp._affinity_carried,
                       pp._affinity_unseen, pp._affinity_hooks_warned,
                       pp._usage_header_seen, pp._usage_header_spawn_seen):
             state.clear()
@@ -28949,15 +28925,6 @@ class TestSessionAffinityOnMessages:
         pp._affinity_snap.update(
             tried=float("-inf"), at=float("-inf"), busy=False, stuck=0,
             failures=0, ms=None, switch=None)
-        pp._affinity_pings.update(sent=0, hit=0)
-        pp._affinity_ping_cost.update(dict.fromkeys(pp._affinity_ping_cost, 0))
-        pp._affinity_pings["refused"].clear()
-        pp._affinity_captures.update(kept=0)
-        pp._affinity_captures["dropped"].clear()
-        pp._rebuild_counts.update(kept=0)
-        pp._rebuild_counts["dropped"].clear()
-        pp._form_pings.clear()
-        pp._affinity_carry.update(sent=0, landed=0)
         # ARMED BY CSWAP'S SETTINGS: dynamic + cacheAware. The CI host's
         # claude-swap turns `dynamic` into `best`, so the loaded settings and
         # the pin's reader are faked; `seen.loaded` is what a case flips.
@@ -29038,7 +29005,6 @@ class TestSessionAffinityOnMessages:
                         bearer=c[0], extra_headers=(
                             {"x-claude-code-session-id": c[1]}
                             if c[1] else None)))))
-                cls._await_settled()  # as `_turns` does
         finally:
             proxy.stop()
             upstream.stop()
@@ -29439,8 +29405,8 @@ class TestSessionAffinityOnMessages:
     def case_a_kept_token_three_minutes_from_expiry_is_kept(
             self, monkeypatch, certdir):
         """cswap refreshes only at or after expiry, so the pin's own margin is
-        a minute, not cswap's five (11 warm moves in window 3). The ping and
-        `/health` stay on cswap's buffer."""
+        a minute, not cswap's five (11 warm moves in window 3). `/health`
+        stays on cswap's buffer."""
         from cswap_pin import proxy as pp
         self._wire(monkeypatch, certdir,
                    expires=int(time.time() * 1000) + 3 * 60_000)
@@ -29466,8 +29432,7 @@ class TestSessionAffinityOnMessages:
         measured (12 of 12, then 0 of 40 came back 200): the thread the 404
         names is not on the live account either. The client hears the 404 and
         sends the full replay itself, which routes to the kept slot, where the
-        cache is. The session stays bound, the slot is not rested, and the
-        kept body (it names a thread that is gone) is forgotten."""
+        cache is. The session stays bound and the slot is not rested."""
         from cswap_pin import proxy as pp
         seen = self._wire(monkeypatch, certdir)
         body = json.dumps({"type": "error", "error": {
@@ -29476,9 +29441,6 @@ class TestSessionAffinityOnMessages:
                        "`previous_message_id`."}}).encode()
         self._seed("S1", "tok-A")
         self._seed("S2", "tok-A")
-        pp._affinity_last["S1"] = [
-            [], b"a kept body", 3600.0, 0, time.monotonic(), 0, None,
-            "/v1/messages", "tok-A", "full", None, None]
         statuses, auths = self._send(
             certdir, [("tok-B", "S1"), ("tok-B", "S1"), ("tok-B", "S2")],
             reject_bearer="tok-A", reject_status=404, reject_body=body)
@@ -29487,7 +29449,6 @@ class TestSessionAffinityOnMessages:
         assert not seen.walled and not seen.switched, seen
         assert not pp._affinity_rest, pp._affinity_rest
         assert pp._affinity["S1"][0] == "tok-A", pp._affinity["S1"]
-        assert "S1" not in pp._affinity_last
         (line,) = [l for l in seen.logs if "session affinity" in l]
         assert "404" in line and "relayed" in line and "resent" not in line, line
 
@@ -29920,8 +29881,8 @@ class TestSessionAffinityOnMessages:
         row = json.loads(text)["rows"]["S"]
         assert row[:2] == list(self.IDENT), row
         assert abs(row[2] - (time.time() - 100)) < 5, row
-        for state in (pp._affinity, pp._affinity_idents, pp._affinity_kept,
-                      pp._affinity_last):  # a new process holds none of it
+        for state in (pp._affinity, pp._affinity_idents,
+                      pp._affinity_kept):  # a new process holds none of it
             state.clear()
         pp._affinity_snap.update(tried=float("-inf"), at=float("-inf"))
         seen.logs.clear()
@@ -30270,35 +30231,23 @@ class TestSessionAffinityOnMessages:
                 headers, "kept on the subagent's slot", auths)
             assert pp._affinity["S"][0] == "tok-A2", pp._affinity["S"]
 
-    def case_a_held_body_survives_a_subagents_decline_and_is_pinged_when_the_slot_is_back(
+    def case_a_declined_subagent_leaves_the_parent_to_take_the_slot_when_it_is_back(
             self, monkeypatch, certdir):
-        """The parent left bound to slot 1, the keep-alive tick still sees its
-        body as sent on the binding: it is not dropped as sent on another
-        account, and once slot 1 is kept again the ping goes out on its
-        stored token."""
+        """The parent left bound to slot 1 while its stored token had expired goes
+        out on slot 1's new stored token once it is kept again, though its client
+        sends the live account's."""
         from cswap_pin import proxy as pp
-        usage = {"cache_read_input_tokens": 30000,
-                 "cache_creation_input_tokens": 0}
-        seen = self._armed(monkeypatch, certdir, expires=1)
+        seen = self._wire(monkeypatch, certdir, expires=1)
+        self._send(certdir, [("tok-A", "S")])
         at = pp._affinity["S"]
-        sub = dict(bearer="tok-B", extra_headers={
-            "x-claude-code-session-id": "S", "x-claude-code-agent-id": "a-1"})
-        _, auths = self._send(certdir, [sub], body=self._body(pad=10))
+        _, auths = self._send(certdir, [self._agent("tok-B")])
         assert auths == ["Bearer tok-B"], auths
         assert pp._affinity["S"] == at, "a subagent moved its parent"
-        with self._pair(certdir, reply=self._reply(usage)) as (proxy, up):
-            proxy._keepalive_tick()
-        assert up.bodies_seen == [], "pinged a slot that is not kept"
-        assert "S" in pp._affinity_last, "the body was dropped as sent elsewhere"
-        assert pp._affinity_pings["refused"] == {"its slot is not kept": 1}
         monkeypatch.setattr(type(self), "TOKENS", {"1": "tok-A2", "2": "tok-B"})
         seen.expires1 = None
         pp._affinity_snap.update(tried=float("-inf"), at=float("-inf"))
-        with self._pair(certdir, reply=self._reply(usage)) as (proxy, up):
-            proxy._keepalive_tick()  # the stale snapshot is rebuilt first
-            proxy._keepalive_tick()
-        assert len(up.bodies_seen) == 1, up.bodies_seen
-        assert up.seen_auth == "Bearer tok-A2", up.seen_auth
+        _, auths = self._send(certdir, [("tok-B", "S")])
+        assert auths == ["Bearer tok-A2"], auths
 
     @staticmethod
     def _agent(token, session="S", agent="agent-1"):
@@ -30363,7 +30312,7 @@ class TestSessionAffinityOnMessages:
         assert auths == ["Bearer tok-B"] * 2, auths
         assert pp._affinity["S"] == parent, "the agent moved its parent"
 
-    def case_a_subagents_take_back_leaves_the_parents_binding_and_body(
+    def case_a_subagents_take_back_leaves_the_parents_binding(
             self, monkeypatch, certdir):
         from cswap_pin import proxy as pp
         for code in (401, 403, 429):
@@ -30375,13 +30324,12 @@ class TestSessionAffinityOnMessages:
                 reject_status=code,
                 reject_headers=self._wall() if code == 429 else b"")
             assert auths == ["Bearer tok-A", "Bearer tok-B"], (code, auths)
-            assert "S" in pp._affinity_last, (code, "the parent's body is gone")
             pp._affinity_rest.clear()
             _, auths = self._send(certdir, [
                 self._agent("tok-B"), ("tok-B", "S")])
             assert auths == ["Bearer tok-B", "Bearer tok-A"], (code, auths)
 
-    def case_a_subagents_kept_404_leaves_the_parents_body(
+    def case_a_subagents_kept_404_leaves_the_parents_binding(
             self, monkeypatch, certdir):
         from cswap_pin import proxy as pp
         self._wire(monkeypatch, certdir)
@@ -30391,7 +30339,7 @@ class TestSessionAffinityOnMessages:
             certdir, [self._agent("tok-B")], reject_bearer="tok-A",
             reject_status=404)
         assert (statuses, auths) == ([404], ["Bearer tok-A"]), (statuses, auths)
-        assert "S" in pp._affinity_last, "the parent's body is gone"
+        assert pp._affinity["S"][0] == "tok-A", pp._affinity["S"]
 
     def case_a_switch_that_moves_the_work_moves_a_warm_subagent_too(
             self, monkeypatch, certdir):
@@ -31015,46 +30963,6 @@ class TestSessionAffinityOnMessages:
             first = "tok-A" if armed else "tok-B"
             assert auths == [f"Bearer {first}", "Bearer tok-A"], (switch, auths)
             assert bool(seen.reads or seen.fetches) is armed, (switch, seen)
-            assert bool(pp._affinity_last) is armed, switch
-
-    def case_keepalive_due_answers_reason_for_reason(self, monkeypatch):
-        """The pin's rule, reason for reason and in its order. A cswap that
-        ships `keepalive_due` is asked first and must agree."""
-        from claude_swap import autoswitch
-        from cswap_pin import proxy as pp
-        ok = dict(idle_s=3300.0, pings_since_request=0, ttl_s=3600.0,
-                  prefix_est=20000, slot_kept=True)
-        worst = dict(idle_s=0.0, pings_since_request=9, prefix_est=0)
-        tier = "a 5 min cache tier is not worth a ping"
-        rows = [
-            (ok, (True, "")),
-            (dict(ok, idle_s=99999.0, ttl_s=3599.9), (False, tier)),
-            (dict(ok, ttl_s=300.0, slot_kept=False, **worst), (False, tier)),
-            (dict(ok, slot_kept=False, **worst),
-             (False, "its slot is not kept")),
-            (dict(ok, **worst), (False, "not idle long enough")),
-            (dict(ok, idle_s=3299.9), (False, "not idle long enough")),
-            (dict(ok, pings_since_request=2, prefix_est=0),
-             (False, "pings since its last request are spent")),
-            (dict(ok, pings_since_request=1), (True, "")),
-            (dict(ok, prefix_est=19999),
-             (False, "its prefix is too small to pay")),
-            (dict(ok, idle_s=7200.0, ttl_s=86400.0), (True, "")),
-            (dict(ok, ttl_s=300.0), (False, tier)),
-            (dict(ok, ttl_s=3599.9), (False, tier)),
-            (dict(ok, pings_since_request=2),
-             (False, "pings since its last request are spent")),
-            (dict(ok, slot_kept=False), (False, "its slot is not kept")),
-        ]
-        cswaps = getattr(autoswitch, "keepalive_due", None)
-        monkeypatch.delattr(autoswitch, "keepalive_due", raising=False)
-        for kw, want in rows:
-            assert pp._keepalive_due(**kw) == want, (kw, want)
-            if cswaps:  # a cswap copy must agree
-                assert cswaps(**kw) == want, (kw, want)
-        monkeypatch.setattr(autoswitch, "keepalive_due",
-                            lambda **kw: (False, "cswap said"), raising=False)
-        assert pp._keepalive_due(**ok) == (False, "cswap said")
 
     @staticmethod
     def _body(ttl="1h", pad=0, tail="x"):
@@ -31074,156 +30982,26 @@ class TestSessionAffinityOnMessages:
         return dict(bearer="tok-A", extra_headers={
             "x-claude-code-session-id": session, **headers})
 
-    def case_the_last_main_thread_body_is_kept_while_armed(
+    def case_the_binding_table_is_bounded_through_a_real_request(
             self, monkeypatch, certdir):
         from cswap_pin import proxy as pp
-        self._wire(monkeypatch, certdir)
-        body = self._body(pad=4000)
-        before = time.monotonic()
-        self._send(certdir, [self._call("S")], body=body)
-        (headers, kept, ttl_s, est, at, pings, why, path,
-         sent_on, form, rebuild, mark) = pp._affinity_last["S"]
-        assert kept == body.encode(), "the body is kept byte for byte"
-        assert sent_on == "tok-A", "the bearer the request went out on"
-        assert ttl_s == 3600.0 and est == len(body.encode()) // 4, (ttl_s, est)
-        assert before <= at <= time.monotonic() and pings == 0, (at, pings)
-        assert why is None and path == "/v1/messages", (why, path)
-        assert form == "full" and rebuild is None, (form, rebuild)
-        assert not mark, "no request before it to give back"
-        names = {k.lower() for k, _ in headers}
-        assert "authorization" not in names, "a kept body carries no bearer"
-        assert "x-claude-code-session-id" in names, names
-        pp._affinity_last["S"][5] = 2  # pings sent since that request
-        newer = self._body(pad=10, tail="newer")
-        self._send(certdir, [self._call("S")], body=newer)
-        assert pp._affinity_last["S"][1] == newer.encode(), (
-            "the newest main-thread body replaces the last")
-        assert pp._affinity_last["S"][5] == 0, (
-            "a real request did not reset the pings sent since the last one")
-
-    def case_the_kept_body_is_the_plaintext_when_the_wire_copy_is_gzipped(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        self._wire(monkeypatch, certdir)
-        body = self._body(pad=5000)
-        self._send(certdir, [self._call("S")], body=body)
-        assert "content-encoding: gzip" in self.heads[0].lower(), self.heads
-        assert pp._affinity_last["S"][1] == body.encode(), "capture is plaintext"
-
-    def case_only_a_main_thread_1h_request_replaces_the_body(
-            self, monkeypatch, certdir):
-        """A subagent (CC names it in `x-claude-code-agent-id`, and
-        `x-claude-code-parent-agent-id` for a nested one) shares the main
-        thread's session id and often asks for the 1 h tier too, so the tier
-        alone does not say which conversation a body belongs to."""
-        from cswap_pin import proxy as pp
-        first = self._body(tail="first")
-        mixed = json.loads(self._body())
-        mixed["messages"][0]["content"][0]["cache_control"].pop("ttl")
-
-        def after(second, headers=None, armed=True):
-            self._wire(monkeypatch, certdir, armed=armed)
-            self._send(certdir, [self._call("S")], body=first)
-            if second is not None:
-                self._send(certdir, [self._call("S", **(headers or {}))],
-                           body=second)
-            entry = pp._affinity_last.get("S")
-            return entry and entry[1]
-
-        newer = self._body(tail="newer")
-        assert after(None) == first.encode()
-        assert after(newer) == newer.encode()
-        assert after(newer, armed=False) is None, "unarmed keeps nothing"
-        for name in ("x-claude-code-agent-id", "x-claude-code-parent-agent-id"):
-            assert after(newer, {name: "a1"}) == first.encode(), (
-                f"a subagent request ({name}) replaced the main thread's body")
-        for name, other in (  # main thread, but not capturable: it is the last
-                ("a 5 min request", self._body(ttl=None, tail="5m")),
-                ("a final breakpoint with no ttl", json.dumps(mixed)),
-                ("message text that spells a ttl",
-                 self._body(ttl=None, tail='"ttl":"1h"')),
-                ("a body that is not JSON but spells a breakpoint",
-                 '{"cache_control" 1h')):
-            assert after(other) is None, (
-                f"{name} left a superseded 1 h body to be pinged")
-        for name, other in (  # no breakpoint: a side call, writes no cache
-                ("no breakpoint at all",
-                 json.dumps({"model": "m", "messages": []})),
-                ("a body that is not JSON and spells no breakpoint", "{1h")):
-            assert after(other) == first.encode(), (
-                f"{name} dropped the body the API's 1 h entry still holds")
-        held = {"anthropic-beta": "message-threads-2026-08-12"}
-        cont = {"model": "m", "messages": [], "thread": {
-            "type": "continue", "previous_message_id": "msg_1"}}
-        assert after(json.dumps(cont), held) is None, (
-            "a held-form request with no breakpoint advances the server's "
-            "thread and must drop the body")
-        assert after(json.dumps({"model": "m", "messages": []}),
-                     held) == first.encode(), (
-            "a beta request with no `thread` is a full body: no breakpoint, "
-            "a side call")
-        monkeypatch.setattr(pp, "_AFFINITY_BODY_MAX", len(first.encode()) + 5)
-        assert after(self._body(pad=200)) is None, (
-            "a 1 h body over the cap is not kept and drops the stale one")
-
-    def case_the_body_table_is_bounded_in_count_and_bytes(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        size = len(self._body(pad=900).encode())
-        self._wire(monkeypatch, certdir)
-        monkeypatch.setattr(pp, "_AFFINITY_BODY_TOTAL", 2 * size + size // 2)
-        for n in range(3):
-            self._send(certdir, [self._call(f"S{n}")],
-                       body=self._body(pad=900, tail=str(n)))
-        assert list(pp._affinity_last) == ["S1", "S2"], list(pp._affinity_last)
         self._wire(monkeypatch, certdir)
         monkeypatch.setattr(pp, "_AFFINITY_MAX", 2)
         for n in range(3):
-            self._send(certdir, [self._call(f"S{n}")],
-                       body=self._body(tail=str(n)))
+            self._send(certdir, [self._call(f"S{n}")], body=self._body(tail=str(n)))
         assert list(pp._affinity) == ["S1", "S2"], list(pp._affinity)
-        assert list(pp._affinity_last) == ["S1", "S2"], (
-            "a body outlived its session's binding", list(pp._affinity_last))
 
-    def case_the_body_goes_with_the_session(self, monkeypatch, certdir):
+    def case_a_429_unbinds_the_session_and_a_404_does_not(
+            self, monkeypatch, certdir):
         from cswap_pin import proxy as pp
-        body = self._body()
         for status, goes in ((429, True), (404, False)):
             self._wire(monkeypatch, certdir)
             self._seed("S", "tok-A")
-            self._send(certdir, [("tok-B", "S")], body=body,
+            self._send(certdir, [("tok-B", "S")], body=self._body(),
                        reject_bearer="tok-A", reject_status=status,
                        reject_headers=self._wall() if status == 429 else b"")
             assert ("S" not in pp._affinity) is goes, (status, pp._affinity)
-            assert "S" not in pp._affinity_last, (
-                status, list(pp._affinity_last))
             assert bool(pp._affinity_rest) is goes, (status, pp._affinity_rest)
-        seen = self._wire(monkeypatch, certdir)
-        self._send(certdir, [self._call("S")], body=body)
-        assert "S" in pp._affinity_last
-        seen.loaded.cache_aware = False
-        pp._AFFINITY_CACHE.clear()
-        self._send(certdir, [self._call("S")], body=body)
-        assert not pp._affinity_last, "switching off kept the conversation"
-
-    def case_a_body_that_is_not_json_is_unreadable_not_a_5_min_tier(
-            self, monkeypatch, certdir):
-        """Only a body that parses can say its final breakpoint is the 5 min
-        one; the label must not come from the bytes alone."""
-        from cswap_pin import proxy as pp
-        self._wire(monkeypatch, certdir)
-        junk = '{"cache_control": not json'
-        five = json.dumps({"model": "m", "messages": [{"role": "user", "content": [
-            {"type": "text", "text": "x",
-             "cache_control": {"type": "ephemeral"}}]}]})
-        assert b'"1h"' not in junk.encode() + five.encode()
-        assert pp._final_cache_ttl_s(junk.encode()) is None
-        assert pp._final_cache_ttl_s(five.encode()) == 300.0
-        for body in (junk, five):
-            self._send(certdir, [self._call("S")], body=body)
-        assert self._health(certdir)["captures"] == {
-            "kept": 0, "dropped": {"unreadable": 1, "5 min tier": 1}}, (
-            pp._affinity_captures)
 
     def _health(self, certdir):
         from cswap_pin.proxy import PinProxy
@@ -31239,22 +31017,13 @@ class TestSessionAffinityOnMessages:
         return body["cache_aware"]
 
     def case_health_carries_the_cache_aware_key(self, monkeypatch, certdir):
-        import datetime as dt
         from cswap_pin import proxy as pp
-        shape = {"sent": 0, "refused": {}, "hit": 0, "forms": {},
-                 "cost": dict.fromkeys(
-                     ("input", "cache_read", "cache_creation", "output"), 0)}
         self._wire(monkeypatch, certdir, armed=False)
         got = self._health(certdir)
+        assert set(got) == {"armed", "slots", "snapshot"}, got
         assert got["armed"] is False and got["slots"] == {}, got
         assert got["snapshot"] == {
             "age_s": None, "last_rebuild_ms": None, "failures": 0}, got
-        assert got["pings"] == shape, got
-        assert got["captures"] == {"kept": 0, "dropped": {}}, got
-        assert got["rebuilds"] == {"kept": 0, "dropped": {}}, got
-        assert got["carry"] == {"sent": 0, "landed": 0}, got
-        since = dt.datetime.strptime(got["since"], "%Y-%m-%dT%H:%M:%SZ")
-        assert since <= dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
 
         self._wire(monkeypatch, certdir)
         now = time.monotonic()
@@ -31263,395 +31032,54 @@ class TestSessionAffinityOnMessages:
         for ident, tok in ((one, "tok-A"), (two, "tok-B")):
             pp._affinity_kept[ident] = (tok, self.FAR, 90.0, None, 10.0)
         pp._affinity_rest[two] = now + 100
-        for session, tok, age, est in (
-                ("S1", "tok-A", 60, 1000), ("S2", "tok-A", 120, 500),
-                ("S3", "tok-A", 7200, 9999), ("S4", "tok-B", 30, 200),
-                ("S5", "tok-Z", 10, 77), ("S6", "tok-A", 5, None)):
+        for session, tok, age in (
+                ("S1", "tok-A", 60), ("S2", "tok-A", 120), ("S3", "tok-A", 7200),
+                ("S4", "tok-B", 30), ("S5", "tok-Z", 10), ("S6", "tok-A", 5)):
             pp._affinity[session] = (tok, now - age)
-            if est is not None:
-                pp._affinity_last[session] = [[], b"", 3600.0, est, now - age, 0]
         got = self._health(certdir)
-        assert got["armed"] is True and got["pings"] == shape, got
-        assert set(got["slots"]) == {"1", "2"}, got
+        assert got["armed"] is True and set(got["slots"]) == {"1", "2"}, got
         one_, two_ = got["slots"]["1"], got["slots"]["2"]
-        assert (one_["warm"], one_["kept"], one_["prefix_est"]) == (3, 3, 1500)
+        assert set(one_) == set(two_) == {"warm", "kept", "ttl_left_min_s"}, got
+        assert (one_["warm"], one_["kept"]) == (3, 3)
         assert 3470 <= one_["ttl_left_min_s"] <= 3480, one_
-        assert (two_["warm"], two_["kept"], two_["prefix_est"]) == (1, 0, 200)
+        assert (two_["warm"], two_["kept"]) == (1, 0)
         assert 3560 <= two_["ttl_left_min_s"] <= 3570, two_
         pp._affinity_kept[one] = ("tok-A", 1, 90.0, None, 10.0)
         assert self._health(certdir)["slots"]["1"]["kept"] == 0, (
             "an expired stored token is not kept")
 
-    def case_health_counts_the_captures_by_reason(self, monkeypatch, certdir):
-        """The sandbox reads from here how often each kind of main-thread
-        request keeps a body or drops one. A request that is ignored (a
-        subagent's, or one with no breakpoint at all) is neither."""
-        from cswap_pin import proxy as pp
-        self._wire(monkeypatch, certdir)
-        held = {"anthropic-beta": "message-threads-2026-08-12"}
-        bare = json.dumps({"model": "m", "messages": []})
-        for body, headers in (
-                (self._body(tail="kept"), {}),
-                (self._body(ttl=None, tail="5m"), {}),
-                (json.dumps({"model": "m", "messages": [],
-                             "thread": {"type": "create"}}), held),
-                (bare, held),
-                (bare, {}),
-                (self._body(tail="agent"), {"x-claude-code-agent-id": "a1"})):
-            self._send(certdir, [self._call("S", **headers)], body=body)
-        monkeypatch.setattr(pp, "_AFFINITY_BODY_MAX", 100)
-        self._send(certdir, [self._call("S")], body=self._body(pad=200))
-        assert self._health(certdir)["captures"] == {
-            "kept": 1, "dropped": {"5 min tier": 1, "no breakpoint": 1,
-                                   "over the body cap": 1}}, pp._affinity_captures
-
-    def case_health_ttl_left_reads_the_bodys_clock_where_there_is_one(
+    def case_no_request_of_the_pins_own_leaves_for_an_idle_conversation(
             self, monkeypatch, certdir):
-        """A request that keeps no body renews the binding, not the kept
-        body's cache: the least TTL left is the clock the sender acts on."""
+        """An armed pin serves one main-thread 1 h request and the conversation
+        then sits idle past 55 minutes: the upstream has that request alone."""
         from cswap_pin import proxy as pp
         self._wire(monkeypatch, certdir)
-        now = time.monotonic()
-        pp._affinity_idents["tok-A"] = self.IDENT
-        pp._affinity_kept[self.IDENT] = ("tok-A", self.FAR, 90.0, None, 10.0)
-        pp._affinity["S1"] = ("tok-A", now - 10)  # a side call, just now
-        pp._affinity_last["S1"] = [[], b"", 3600.0, 100, now - 3000, 0]
-        pp._affinity["S2"] = ("tok-A", now - 100)  # no body: the binding's
-        left = self._health(certdir)["slots"]["1"]
-        assert left["warm"] == 2 and 590 <= left["ttl_left_min_s"] <= 600, left
-        pp._affinity["S3"] = ("tok-A", now - 10)
-        pp._affinity_last["S3"] = [[], b"", 3600.0, 100, now - 4000, 0]
-        assert self._health(certdir)["slots"]["1"]["ttl_left_min_s"] == 0, (
-            "a body past its TTL has none left")
-
-    # ---- the keep-alive sender -------------------------------------------
-
-    RL = (b"anthropic-ratelimit-unified-5h-utilization: 0.31\r\n"
-          b"anthropic-ratelimit-unified-7d-utilization: 0.12\r\n")
-    IDENT = ("1", EMAIL.format("1"))
-
-    @staticmethod
-    def _reply(usage=None, status=b"200 OK", extra=b""):
-        """A canned upstream answer carrying ``usage`` the way the API does."""
-        body = json.dumps({} if usage is None else {"usage": usage}).encode()
-        return (b"HTTP/1.1 " + status + b"\r\n" + extra
-                + b"Content-Type: application/json\r\nContent-Length: %d\r\n\r\n"
-                % len(body) + body)
-
-    def _armed(self, monkeypatch, certdir, body=None, beta=None,
-               path="/v1/messages", forms=("full", "rebuilt"), headers=None,
-               **wire):
-        """Wire, then one real armed request, so the pin holds `S`'s body and
-        a fresh snapshot. The session is idle 3400 s afterwards."""
-        from cswap_pin import proxy as pp
-        seen = self._wire(monkeypatch, certdir, **wire)
-        monkeypatch.setattr(pp, "_KEEPALIVE_FORMS", frozenset(forms))
-        extra = {**({"anthropic-beta": beta} if beta else {}), **(headers or {})}
-        self._send(certdir, [self._call("S", **{
-            "anthropic-version": "2023-06-01", "accept-encoding": "gzip",
-            **extra})], body=body or self._body(pad=90000), path=path)
-        self._age(3400)
-        return seen
-
-    @staticmethod
-    def _age(idle_s):
-        """`S`'s last main-thread request was ``idle_s`` ago: the session's
-        binding and the kept body's own clock both say so."""
-        from cswap_pin import proxy as pp
-        pp._affinity["S"] = ("tok-A", time.monotonic() - idle_s)
-        if "S" in pp._affinity_last:  # a refused ping drops it
-            pp._affinity_last["S"][4] = time.monotonic() - idle_s
-
-    @contextlib.contextmanager
-    def _pair(self, certdir, started=False, **upstream_kw):
-        """A pin pointed at a fake upstream; started only when a case needs
-        its threads."""
-        from cswap_pin.proxy import PinProxy
-        up = _FakeUpstream(certdir, **upstream_kw)
-        proxy = PinProxy(certdir=certdir, pin_token_provider=lambda: "PIN-TOKEN",
-                         upstream=("127.0.0.1", up.port))
-        if started:
-            proxy.start()
+        ahead = [0.0]
+        clock = types.SimpleNamespace(**vars(time))
+        clock.monotonic = lambda: time.monotonic() + ahead[0]
+        monkeypatch.setattr(pp, "time", clock)
+        # any timer of the pin's own that waits on a module figure runs at once
+        monkeypatch.setattr(pp, "_KEEPALIVE_TICK_S", 0.02, raising=False)
+        up = _FakeUpstream(certdir)
+        proxy = pp.PinProxy(certdir=certdir,
+                            pin_token_provider=lambda: "PIN-TOKEN",
+                            upstream=("127.0.0.1", up.port))
+        proxy.start()
         try:
-            yield proxy, up
+            assert _request_through_proxy(
+                proxy.port, certdir / "ca.pem", "/v1/messages",
+                body=self._body(pad=90000), **self._call("S")) == 200
+            ahead[0] = 3400.0  # past 55 minutes idle, inside the 1 h cache
+            end = time.monotonic() + 1.0
+            while len(up.bodies_seen) == 1 and time.monotonic() < end:
+                time.sleep(0.02)
+            assert len(up.bodies_seen) == 1, (
+                "the pin sent a request of its own", up.heads_seen[1:])
         finally:
-            if started:
-                proxy.stop()
+            proxy.stop()
             up.stop()
 
-    def case_a_due_ping_replays_the_last_body_on_the_stored_token(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        sent = json.loads(self._body(pad=90000))
-        sent.update(max_tokens=32000, stream=True, temperature=1,
-                    thinking={"type": "adaptive"})
-        seen = self._armed(monkeypatch, certdir, body=json.dumps(sent),
-                           beta="oauth-2025-04-20,x-1", path="/v1/messages?beta=true")
-        usage = {"cache_read_input_tokens": 30000,
-                 "cache_creation_input_tokens": 100, "input_tokens": 5}
-        before = time.monotonic() - 3400
-        walled = dict(pp._walled_switch_seen)
-        base = [list(x) for x in (
-            seen.walled, seen.consumed, seen.switched, seen.recorded)]
-        with self._pair(certdir, reply=self._reply(usage, extra=self.RL)) as (
-                proxy, up):
-            proxy._keepalive_tick()
-            proxy._keepalive_tick()  # idle 0 now: nothing more is due
-        assert len(up.bodies_seen) == 1, "one ping, not one a tick"
-        assert json.loads(up.seen_body) == {**sent, "max_tokens": 0,
-                                            "stream": False}, up.seen_body[:200]
-        head = up.seen_head.split("\r\n")
-        low = [l.lower() for l in head]
-        assert head[0] == "POST /v1/messages?beta=true HTTP/1.1", head[0]
-        assert up.seen_auth == "Bearer tok-A", "the snapshot's stored token"
-        assert low.count("anthropic-beta: oauth-2025-04-20,x-1") == 1, head
-        assert "x-claude-code-session-id: s" in low, head
-        assert "accept-encoding: identity" in low and not any(
-            "gzip" in l for l in low if "content-encoding" not in l), head
-        assert f"content-length: {len(up.raw_bodies_seen[-1])}" in low, head
-        assert "connection: close" in low, head
-        assert pp._affinity_pings == {"sent": 1, "hit": 1, "refused": {}}, (
-            "an idle that is not long enough yet is the normal state, "
-            "not a refusal", pp._affinity_pings)
-        bearer, at = pp._affinity["S"]
-        assert bearer == "tok-A" and at > before + 3399, (
-            "a ping renews the clock the API's cache keeps", at - before)
-        assert pp._affinity_last["S"][4] > before + 3399, (
-            "a 2xx ping renews the body's own clock")
-        assert pp._affinity_last["S"][5] == 1, "one ping since the request"
-        (line,) = [l for l in seen.logs if "keep-alive" in l]
-        for part in ("slot 1", "form full", "status 200", "cache_read 30000",
-                     "cache_creation 100", "hit True",
-                     "anthropic-ratelimit-unified-5h-utilization=0.31",
-                     "anthropic-ratelimit-unified-7d-utilization=0.12"):
-            assert part in line, (part, line)
-        assert "tok-A" not in line and "x" * 40 not in line, line
-        assert [seen.walled, seen.consumed, seen.switched,
-                seen.recorded] == base, "a ping reached the store or a switch"
-        assert pp._walled_switch_seen == walled
-
-    def case_a_helper_shaped_body_is_pinged_on_one_credential(
-            self, monkeypatch, certdir):
-        """The kept headers hold the key the client sent as `x-api-key`. After
-        the slot's token moved on, a ping on the stored token with that old key
-        beside it is two credentials (the API answered 401 to 5 of them). The
-        ping's key is its bearer, and only when the client sent one."""
-        from cswap_pin import proxy as pp
-        for key in ("tok-A", None):
-            self._armed(monkeypatch, certdir,
-                        headers={"x-api-key": key} if key else None)
-            pp._affinity_kept[self.IDENT] = (
-                "tok-A2", *pp._affinity_kept[self.IDENT][1:])  # refreshed
-            with self._pair(certdir, reply=self._reply({})) as (proxy, up):
-                proxy._keepalive_tick()
-            assert len(up.bodies_seen) == 1, (key, "no ping")
-            assert self._creds(up.seen_head) == {
-                "authorization": "Bearer tok-A2",
-                **({"x-api-key": "tok-A2"} if key else {})}, (key, up.seen_head)
-
-    def case_a_ping_that_misses_is_counted_and_two_are_the_most(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        self._armed(monkeypatch, certdir)
-        miss = {"cache_read_input_tokens": 0,
-                "cache_creation_input_tokens": 30000}
-        with self._pair(certdir, reply=self._reply(miss)) as (proxy, up):
-            proxy._keepalive_tick()
-            self._age(3400)
-            proxy._keepalive_tick()
-            self._age(3400)
-            proxy._keepalive_tick()
-        assert len(up.bodies_seen) == 2
-        assert pp._affinity_pings == {
-            "sent": 2, "hit": 0,
-            "refused": {"pings since its last request are spent": 1}}, (
-                pp._affinity_pings)
-
-    def case_a_ping_is_refused_by_each_reason_once(self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        ident = self.IDENT
-        spent = "pings since its last request are spent"
-        rows = [  # (reason, forms enabled, what makes the session so)
-            ("form not measured", (), lambda e: None),
-            ("form not measured", ("rebuilt",), lambda e: None),
-            ("its slot is not kept", ("full",),
-             lambda e: pp._affinity_kept.pop(ident)),
-            ("its slot is not kept", ("full",), lambda e:
-             pp._affinity_rest.update({ident: time.monotonic() + 99})),
-            ("its slot is not kept", ("full",), lambda e:
-             pp._affinity_kept.update({ident: ("tok-A", 1, 90.0, None, 10.0)})),
-            ("a 5 min cache tier is not worth a ping", ("full",),
-             lambda e: e.__setitem__(2, 300.0)),
-            (spent, ("full",), lambda e: e.__setitem__(5, 2)),
-            ("its prefix is too small to pay", ("full",),
-             lambda e: e.__setitem__(3, 100)),
-            ("past its cache ttl", ("full",), lambda e: self._age(4000)),
-        ]
-        for reason, forms, make in rows:
-            self._armed(monkeypatch, certdir, forms=forms)
-            make(pp._affinity_last["S"])
-            with self._pair(certdir) as (proxy, up):
-                proxy._keepalive_tick()
-                proxy._keepalive_tick()
-            assert up.bodies_seen == [], (reason, "a refused ping was sent")
-            assert pp._affinity_pings == {
-                "sent": 0, "hit": 0, "refused": {reason: 1}}, (
-                    reason, pp._affinity_pings)
-        self._armed(monkeypatch, certdir)
-        pp._affinity_last["S"][5] = 2
-        with self._pair(certdir) as (proxy, up):
-            proxy._keepalive_tick()
-        assert self._health(certdir)["pings"]["refused"] == {spent: 1}
-        # an expired token is caught again at the send, for the caller that
-        # skips the rule: the harness
-        self._armed(monkeypatch, certdir, forms=())
-        pp._affinity_kept[ident] = ("tok-A", 1, 90.0, None, 10.0)
-        with self._pair(certdir) as (proxy, up):
-            got = proxy._keepalive_ping("S", force_form=True)
-        assert got["refused"] == "token expired" and got["status"] is None, got
-        assert up.bodies_seen == []
-        assert pp._affinity_pings["refused"] == {"token expired": 1}
-
-    def case_only_a_snapshot_that_is_fresh_may_rule(self, monkeypatch, certdir):
-        """A snapshot older than its bound is rebuilt on its thread and the
-        ping waits a tick; a session that is not due costs no rebuild."""
-        from cswap_pin import proxy as pp
-        seen = self._armed(monkeypatch, certdir)
-        stale = dict(tried=float("-inf"), at=float("-inf"))
-        with self._pair(certdir, reply=self._reply({})) as (proxy, up):
-            pp._affinity_snap.update(stale)
-            self._age(100)
-            fetches = len(seen.fetches)
-            proxy._keepalive_tick()
-            assert len(seen.fetches) == fetches, "nothing due, nothing rebuilt"
-            self._age(3400)
-            proxy._keepalive_tick()
-            assert up.bodies_seen == [], "ruled on a snapshot it could not trust"
-            assert len(seen.fetches) == fetches + 1, "no rebuild was started"
-            proxy._keepalive_tick()
-        assert len(up.bodies_seen) == 1, "the tick after the rebuild pinged"
-
-    def case_a_pings_refusal_never_reaches_a_switch_or_a_rest(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        for status in (401, 403, 429, 529):
-            seen = self._armed(monkeypatch, certdir)
-            kept = dict(pp._affinity_kept)
-            base = [list(x) for x in (
-                seen.walled, seen.consumed, seen.switched, seen.recorded)]
-            walled = (dict(pp._walled_switch_seen),
-                      dict(pp._walled_switch_seen_by_session))
-            reply = self._reply(
-                {}, status=b"%d No" % status,
-                extra=b"anthropic-ratelimit-unified-reset: 4102444800\r\n")
-            with self._pair(certdir, reply=reply) as (proxy, up):
-                proxy._keepalive_tick()
-                proxy._keepalive_tick()
-                self._age(3400)
-                proxy._keepalive_tick()
-            assert len(up.bodies_seen) == 1, (status, "pinged again")
-            assert pp._affinity_pings == {
-                "sent": 0, "hit": 0, "refused": {f"http {status}": 1}}, (
-                    status, pp._affinity_pings)
-            assert (dict(pp._walled_switch_seen),
-                    dict(pp._walled_switch_seen_by_session)) == walled
-            assert [seen.walled, seen.consumed, seen.switched,
-                    seen.recorded] == base, (status, seen)
-            assert not (pp._affinity_rest or pp._affinity_dropped), status
-            assert pp._affinity_kept == kept and "S" in pp._affinity, status
-            assert "S" not in pp._affinity_last
-            self._send(certdir, [self._call("S")], body=self._body(pad=90000))
-            assert pp._affinity_last["S"][5] == 0, "a real request pings again"
-            assert pp._affinity_last["S"][6] is None
-
-    def case_a_ping_that_cannot_be_sent_is_counted_and_not_retried(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        self._armed(monkeypatch, certdir)
-        with self._pair(certdir) as (proxy, up):
-            up.stop()  # nothing listens now
-            proxy._keepalive_tick()
-            self._age(3400)
-            proxy._keepalive_tick()
-        (reason, n), = pp._affinity_pings["refused"].items()
-        assert reason.startswith("error ") and n == 1, pp._affinity_pings
-        assert pp._affinity_pings["sent"] == 0 and "S" not in pp._affinity_last
-
-    def case_a_failed_ping_logs_the_api_error_and_no_secret(
-            self, monkeypatch, certdir):
-        """31 of 65 held pings answered 404 and the line said only the code.
-        What the API said is logged field by field: never the raw body, the
-        request, or a header but `request-id` and the utilization ones."""
-        from cswap_pin import proxy as pp
-        seen = self._armed(monkeypatch, certdir)
-        err = json.dumps({"type": "error", "error": {
-            "type": "not_found_error", "details": {"error_code": "thread_gone"},
-            "message": "No thread state was found for the requested "
-                       "`previous_message_id`.\nReplay\tthe \x1b[31mfull conversation "
-                       + "z" * 200}}).encode()
-        reply = (b"HTTP/1.1 404 Not Found\r\nrequest-id: req_abc123\r\n"
-                 b"set-cookie: sid=hunter2\r\n" + self.RL
-                 + b"Content-Length: %d\r\n\r\n" % len(err) + err)
-        with self._pair(certdir, reply=reply) as (proxy, up):
-            proxy._keepalive_tick()
-        (line,) = [l for l in seen.logs if "keep-alive" in l]
-        for part in ("slot 1", "http 404", "not_found_error", "thread_gone",
-                     "No thread state", "request-id req_abc123",
-                     "anthropic-ratelimit-unified-5h-utilization=0.31",
-                     "anthropic-ratelimit-unified-7d-utilization=0.12"):
-            assert part in line, (part, line)
-        assert "tok-" not in line and "x" * 40 not in line, line
-        assert "hunter2" not in line and '"type"' not in line, line
-        assert "`" not in line and "\n" not in line and "z" * 100 not in line, line
-        assert not any(c < " " or c == "\x7f" for c in line), repr(line)
-        assert pp._affinity_pings["refused"] == {"http 404": 1}, (
-            "the counter's key is the status alone")
-
-    def case_a_hit_ping_adds_its_usage_to_the_cost(self, monkeypatch, certdir):
-        self._armed(monkeypatch, certdir)
-        usage = {"input_tokens": 5, "cache_read_input_tokens": 30000,
-                 "cache_creation_input_tokens": 100, "output_tokens": 1}
-        with self._pair(certdir, reply=self._reply(usage)) as (proxy, up):
-            proxy._keepalive_tick()
-        assert self._health(certdir)["pings"]["cost"] == {
-            "input": 5, "cache_read": 30000, "cache_creation": 100,
-            "output": 1}
-
-    # ---- the rebuilt create ping (T2927) ----------------------------------
-    # A held (`message-threads-`) session's server thread lives ~300 s, so a
-    # ping that replays its last `continue` is refused (400 while the thread
-    # lives, 404 after: 0 of 33 answered 200). The pin rebuilds the session's
-    # whole conversation instead (the last create, each relayed reply, each
-    # later continue's messages) and pings with that as a `create`.
-
-    HELD_BETA = "claude-code-20250219,message-threads-2026-08-12"
-    HEADLESS = "a headless session's held thread"
-    NO_REBUILD = "a held thread with no rebuild"
-    CC1H = {"type": "ephemeral", "ttl": "1h"}
-    SYS = [{"type": "text", "text": "x-billing-header: cch=1"},
-           {"type": "text", "text": "the system prompt", "cache_control": CC1H}]
-    TOOLS = [{"name": "Bash", "description": "run a command",
-              "input_schema": {"type": "object",
-                               "properties": {"command": {"type": "string"}}}}]
-
-    @classmethod
-    def _held(cls, thread, content, **top):
-        """A held body: a create carries the system and tools, a continue its
-        new turn only. ``content`` is the last user message (a string, or the
-        blocks of it); the 1 h breakpoint sits on its last block, as the
-        client puts it. ``top`` overrides any top-level field."""
-        blocks = ([{"type": "text", "text": content}]
-                  if isinstance(content, str) else [dict(b) for b in content])
-        blocks[-1]["cache_control"] = cls.CC1H
-        body = {"model": "claude-opus-5-5", "max_tokens": 32000, "stream": True,
-                "thinking": {"type": "adaptive"}, "metadata": {"user_id": "u0"},
-                "diagnostics": {"previous_message_id":
-                                thread.get("previous_message_id")},
-                "thread": thread,
-                "messages": [{"role": "user", "content": blocks}]}
-        if thread["type"] == "create":
-            body.update(system=cls.SYS, tools=cls.TOOLS)
-        return json.dumps({**body, **top})
+    IDENT = ("1", EMAIL.format("1"))
 
     @staticmethod
     def _sse(msg_id, blocks, stop=True, frame="chunked", status=b"200 OK",
@@ -31712,241 +31140,46 @@ class TestSessionAffinityOnMessages:
         return (head + b"Transfer-Encoding: chunked\r\n\r\n" + b"".join(
             b"%x\r\n%s\r\n" % (len(c), c) for c in cuts) + b"0\r\n\r\n")
 
-    def _talk(self):
-        """Three turns of one held session, as (bodies, replies, the messages
-        a rebuild of it must hold): a create, a continue answering a tool
-        call, a continue with a new question. The replies carry signed
-        thinking, a tool call with streamed input, and text."""
-        r1 = [{"type": "thinking", "thinking": "I should run ls",
-               "signature": "sig-one"},
-              {"type": "tool_use", "id": "toolu_1", "name": "Bash",
-               "input": {"command": "ls", "description": "list"},
-               "caller": {"type": "direct"}}]
-        r2 = [{"type": "thinking", "thinking": "one file", "signature": "sig-two"},
-              {"type": "text", "text": "There is one file, a.txt."}]
-        res = [{"type": "tool_result", "tool_use_id": "toolu_1",
-                "content": "a.txt"}]
-        bodies = [
-            self._held({"type": "create"}, "list the files"),
-            self._held({"type": "continue", "previous_message_id": "msg_1"},
-                       res, metadata={"user_id": "u1"}),
-            self._held({"type": "continue", "previous_message_id": "msg_2"},
-                       "and its size?", metadata={"user_id": "u2"})]
-        replies = [self._sse("msg_1", r1), self._sse("msg_2", r2),
-                   self._sse("msg_3", [{"type": "text", "text": "Four."}])]
-        messages = [
-            {"role": "user", "content": "list the files"},
-            {"role": "assistant", "content": r1},
-            {"role": "user", "content": res},
-            {"role": "assistant", "content": r2},
-            {"role": "user", "content": [{
-                "type": "text", "text": "and its size?",
-                "cache_control": self.CC1H}]}]
-        return bodies, replies, messages
-
-    @classmethod
-    def _held_call(cls, session, **headers):
-        return cls._call(session, **{
-            "anthropic-version": "2023-06-01", "accept-encoding": "gzip",
-            "anthropic-beta": cls.HELD_BETA,
-            "user-agent": "claude-cli/2.1.310 (external, cli)", **headers})
-
-    @staticmethod
-    def _await_settled():
-        """A reply with no `message_stop` (a plain body, a cut stream) is
-        settled just after the client has it: wait for every request that
-        awaits one (a held body's rebuild, a full body's entry)."""
-        from cswap_pin import proxy as pp
-        end = time.monotonic() + 5
-        while any(
-                (e[10] is not None and e[10].body is not None)
-                or e[11] is not None for e in list(pp._affinity_last.values())):
-            assert time.monotonic() < end, (
-                "the pin never settled a reply: a request still awaits one 5 s "
-                "after the client had it")
-            time.sleep(0.01)
-
-    @classmethod
-    def _turns(cls, certdir, bodies, replies, session="S", got=None,
-               between=None, paths=None, await_settle=True, **headers):
-        """Each of ``bodies`` through a real MITM on `tok-A` as one held
-        client session, answered by ``replies`` in order. Returns the
-        statuses and the (stopped) upstream, whose heads and bodies it kept;
-        ``got`` (a list) gets each reply body the client read, ``between``
-        (a callable) runs after each request but the last, ``await_settle``
-        False sends the next request as soon as the client has its reply."""
-        from cswap_pin.proxy import PinProxy
-        up = _FakeUpstream(certdir, replies=replies)
-        proxy = PinProxy(certdir=certdir, pin_token_provider=lambda: "PIN-TOKEN",
-                         upstream=("127.0.0.1", up.port))
-        proxy.start()
-        try:
-            statuses = []
-            for n, b in enumerate(bodies):
-                if n and between:
-                    between()
-                statuses.append(_request_through_proxy(
-                    proxy.port, certdir / "ca.pem",
-                    paths[n] if paths else "/v1/messages?beta=true",
-                    body=b, body_out=got, **cls._held_call(session, **headers)))
-                # EVERY TURN, or the next one overtakes the settle of a reply
-                # with no `message_stop`.
-                if await_settle:
-                    cls._await_settled()
-        finally:
-            proxy.stop()
-            up.stop()
-        return statuses, up
-
-    def case_a_continue_sent_on_message_stop_chains(self, monkeypatch, certdir):
-        """The client sends its next continue on another connection as soon as
-        it has read `message_stop`: the reply is settled by then, however long
-        the settle takes, or the continue finds no reply to name and the
-        session's pings stop."""
-        from cswap_pin import proxy as pp
-        bodies, replies, _ = self._talk()
-        self._wire(monkeypatch, certdir)
-        settle = pp._rebuild_settle
-
-        def slow(*args):
-            time.sleep(0.5)
-            settle(*args)
-
-        monkeypatch.setattr(pp, "_rebuild_settle", slow)
-        statuses, _ = self._turns(
-            certdir, bodies[:2], replies[:2], await_settle=False)
-        self._await_settled()
-        assert statuses == [200, 200], statuses
-        assert pp._rebuild_counts["dropped"] == {}, pp._rebuild_counts
-        rb = pp._affinity_last["S"][10]
-        assert rb.ready() and rb.reply and rb.reply[0] == "msg_2", rb.reply
-
-    def case_a_failed_continue_retried_on_its_head_chains(
-            self, monkeypatch, certdir):
-        """A failed continue is settled before its head goes out: the retry,
-        sent at once, names the reply the rebuild still holds, however long
-        the settle takes."""
-        from cswap_pin import proxy as pp
-        bodies, replies, _ = self._talk()
-        self._wire(monkeypatch, certdir)
-        settle = pp._rebuild_settle
-
-        def slow(rb, entry, body, code, message):
-            if code == 529:
-                time.sleep(0.5)
-            settle(rb, entry, body, code, message)
-
-        monkeypatch.setattr(pp, "_rebuild_settle", slow)
-        statuses, _ = self._turns(
-            certdir, [bodies[0], bodies[1], bodies[1]],
-            [replies[0], self._reply({}, status=b"529 Overloaded"),
-             replies[1]], await_settle=False)
-        self._await_settled()
-        assert statuses == [200, 529, 200], statuses
-        assert pp._rebuild_counts["dropped"] == {}, pp._rebuild_counts
-
-    def case_only_a_write_that_can_settle_a_reply_waits_for_the_tee(
+    def case_every_write_reaches_the_client_before_the_tee_is_fed(
             self, monkeypatch):
-        """On every framing: at the write that completes `message_stop` or an
-        `error` event the reply is settled already, a write that cannot settle
-        it reaches the client before the tee is fed (a head that holds no such
-        word, nor both sides of one that chunk framing cut, before the tee is
-        even started), and the relay never waits on the upstream while it holds
-        bytes the client has not had (a partial chunk streams). A non-2xx is
-        settled before its head, which goes out once."""
+        """On every framing: the head goes out once and before the tee is
+        started, each write before the tee is fed what it carries, and the relay
+        never waits on the upstream while it holds bytes the client has not had (a
+        partial chunk streams)."""
         from cswap_pin import proxy as pp
         monkeypatch.setattr(pp, "_log_lifecycle", lambda line: None)
-        settled = []
-        monkeypatch.setattr(pp, "_full_settle",
-                            lambda entry, session, code: settled.append(code))
         ok = b"HTTP/1.1 200 OK\r\n"
         chunked = ok + b"Transfer-Encoding: chunked\r\n\r\n"
         eof = ok + b"Content-Type: text/event-stream\r\n\r\n"
-        markers = (b"message_stop", b"error")
 
-        def event(kind, **more):
-            return b"data: %s\n\n" % json.dumps({"type": kind, **more}).encode()
+        def event(kind):
+            return b"data: %s\n\n" % json.dumps({"type": kind}).encode()
 
         def chunk(piece):
             return b"%x\r\n%s\r\n" % (len(piece), piece)
 
-        start = event("message_start", message={"id": "msg_1"})
-        table = []
-        for marker, code in zip(markers, (200, 529)):
-            final = event(marker.decode())
-            cut = final.index(marker) + 3
-            for how, tail in (("whole", [final]),
-                              ("split", [final[:cut], final[cut:]]),
-                              ("late newline", [final[:-1], final[-1:]])):
-                events = [start, *tail]
-                stream = b"".join(events)
-                length = ok + b"Content-Length: %d\r\n\r\n" % len(stream)
-                chunks = [*map(chunk, events), b"0\r\n\r\n"]
-                for framing, pieces in (
-                        ("length", [length, *events]),
-                        ("length, head and body",
-                         [length + events[0], *events[1:]]),
-                        ("length, one read", [length + stream]),
-                        ("eof", [eof, *events, b""]),
-                        ("eof, head and body",
-                         [eof + events[0], *events[1:], b""]),
-                        ("chunked", [chunked, *chunks]),
-                        ("chunked, head and body",
-                         [chunked + chunks[0], *chunks[1:]]),
-                        ("chunked, one read", [chunked + b"".join(chunks)]),
-                        ("chunked, one chunk in pieces",
-                         [chunked, b"%x\r\n" % len(stream) + events[0],
-                          *events[1:], b"\r\n0\r\n\r\n"]),
-                        ("chunked, late CRLF",
-                         [chunked, *(x for e in events for x in (
-                             b"%x\r\n%s" % (len(e), e), b"\r\n")),
-                          b"0\r\n\r\n"])):
-                    table.append((f"{marker.decode()} {how}, {framing}",
-                                  final, code, pieces))
-            # every place the head's read can cut the word across two chunks
-            for at in range(1, len(marker)):
-                cut = final.index(marker) + at
-                table.append((
-                    f"{marker.decode()} cut at {at}, chunked, one read", final,
-                    code, [chunked + b"".join(map(chunk, (
-                        start, final[:cut], final[cut:]))) + b"0\r\n\r\n"]))
-            at = final.index(marker) + 2
-            for how, cut_up in (
-                    ("chunk extension", chunk(final[:at]) + b"%x;a=b\r\n%s\r\n"
-                     % (len(final) - at, final[at:])),
-                    ("one-byte chunks", b"".join(
-                        chunk(final[i:i + 1]) for i in range(len(final)))),
-                    ("cut into three", b"".join(map(chunk, (
-                        final[:at], final[at:at + 2], final[at + 2:]))))):
-                table.append((
-                    f"{marker.decode()} {how}, chunked, one read", final, code,
-                    [chunked + chunk(start) + cut_up + b"0\r\n\r\n"]))
-        # one size in 16 ends in `e`, which is also how `error` starts
-        plain = event("message_start", message={"id": "msg_1"}, pad="")
-        plain = event("message_start", message={"id": "msg_1"},
-                      pad="x" * ((14 - len(plain)) % 16))
-        assert chunk(plain).partition(b"\r\n")[0].endswith(b"e")
-        final = event("message_stop")
-        table += [
-            ("chunked, plain head, size ends in e", final, 200,
-             [chunked + chunk(plain), chunk(final), b"0\r\n\r\n"]),
-            ("chunked, head and two chunks", final, 200,
-             [chunked + chunk(start) + chunk(event("ping")),
-              chunk(final), b"0\r\n\r\n"]),
-            ("chunked, cut mid-chunk", None, None,
-             [chunked, b"a\r\nhel", b""]),
-            ("chunked, bad size line", None, None, [chunked, b"zz\r\n"])]
-        busy = b"HTTP/1.1 529 Overloaded\r\n"
-        err = event("error")
-        for framing, header, rest in (
-                ("length", b"Content-Length: %d\r\n\r\n" % len(err), [err]),
-                ("eof", b"\r\n", [err, b""]),
-                ("chunked", b"Transfer-Encoding: chunked\r\n\r\n",
-                 [chunk(err), b"0\r\n\r\n"])):
-            table += [
-                (f"529, {framing}", None, 529, [busy + header, *rest]),
-                (f"529, {framing}, head and body", None, 529,
-                 [busy + header + rest[0], *rest[1:]])]
+        events = [event("message_start"), event("message_stop")]
+        stream = b"".join(events)
+        length = ok + b"Content-Length: %d\r\n\r\n" % len(stream)
+        chunks = [*map(chunk, events), b"0\r\n\r\n"]
+        table = [
+            ("length", [length, *events]),
+            ("length, head and body", [length + events[0], *events[1:]]),
+            ("length, one read", [length + stream]),
+            ("eof", [eof, *events, b""]),
+            ("eof, head and body", [eof + events[0], *events[1:], b""]),
+            ("chunked", [chunked, *chunks]),
+            ("chunked, head and body", [chunked + chunks[0], *chunks[1:]]),
+            ("chunked, one read", [chunked + b"".join(chunks)]),
+            ("chunked, one chunk in pieces",
+             [chunked, b"%x\r\n" % len(stream) + events[0], *events[1:],
+              b"\r\n0\r\n\r\n"]),
+            ("chunked, one-byte chunks",
+             [chunked + b"".join(chunk(stream[i:i + 1])
+                                 for i in range(len(stream))) + b"0\r\n\r\n"]),
+            ("chunked, cut mid-chunk", [chunked, b"a\r\nhel", b""]),
+            ("chunked, bad size line", [chunked, b"zz\r\n"]),
+        ]
 
         def body(wire):
             return wire.partition(b"\r\n\r\n")[2]
@@ -31967,10 +31200,9 @@ class TestSessionAffinityOnMessages:
                     break
             return out
 
-        for how, final, code, pieces in table:
+        for how, pieces in table:
             came, sent, fed = bytearray(), bytearray(), bytearray()
             left = list(pieces)
-            settled.clear()
             started = []
 
             class Up:
@@ -31985,1350 +31217,92 @@ class TestSessionAffinityOnMessages:
 
             class Client:
                 def sendall(self, wire):
-                    head, before = not sent, data(bytes(sent))
-                    sent.extend(wire)
-                    had = data(bytes(sent))
-                    if came.startswith(busy):
-                        assert settled == [529], (
-                            how, "sent before the reply was settled", settled)
-                        return
-                    if head and not any(m in had for m in markers):
+                    if not sent:
                         assert not started, (how, "the head waited for the tee")
-                    if final and final in had:
-                        assert settled == [code], (
-                            how, "sent before the reply was settled", settled)
-                    elif not any(m in had for m in markers):
-                        assert bytes(fed) == before, (
-                            how, "parsed before it was sent", bytes(fed),
-                            before)
+                    assert bytes(fed) == data(bytes(sent)), (
+                        how, "parsed before it was sent", bytes(fed))
+                    sent.extend(wire)
 
-            tee = pp._ReplyTee([None] * 11, "S", b"body")
-            feed = tee.feed
+            class Tee:
+                def start(self, code):
+                    started.append(code)
 
-            def spy(piece, feed=feed):
-                fed.extend(piece)
-                feed(piece)
+                def feed(self, piece):
+                    fed.extend(piece)
 
-            def spy_start(status, start=tee.start):
-                started.append(status)
-                start(status)
-
-            tee.feed, tee.start = spy, spy_start
-            pp._relay_response(Up(), Client(), 7, tee=tee, req_body=b"{}")
+            pp._relay_response(Up(), Client(), 7, tee=Tee())
             assert sent.count(b"HTTP/1.1 ") == 1, (how, "head", bytes(sent))
             assert body(sent) == body(came), (how, "not verbatim")
             assert bytes(fed) == data(bytes(came)), (how, bytes(fed))
-            assert settled == ([code] if code else []), (how, settled)
-            assert left == [], (how, left)
+            assert started == [200] and left == [], (how, started, left)
 
-    def case_an_idle_held_session_is_pinged_with_a_create_rebuilt_from_its_replies(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        bodies, replies, messages = self._talk()
-        seen = self._wire(monkeypatch, certdir)
-        statuses, real = self._turns(certdir, bodies, replies)
-        self._age(3400)
-        assert statuses == [200, 200, 200], statuses
-        assert all("accept-encoding: identity" in h.lower()
-                   for h in real.heads_seen), (
-            "the tee reads plain SSE, so an armed held request asks the "
-            "upstream for identity whatever the client accepts")
-        assert pp._affinity_last["S"][9] == "held"
-        usage = {"cache_read_input_tokens": 30000,
-                 "cache_creation_input_tokens": 0, "input_tokens": 2}
-        with self._pair(certdir, reply=self._reply(usage)) as (proxy, up):
-            proxy._keepalive_tick()
-        assert len(up.bodies_seen) == 1, "one ping"
-        sent = json.loads(up.seen_body)
-        assert sent["messages"] == messages, sent["messages"]
-        assert sent["system"] == self.SYS and sent["tools"] == self.TOOLS, (
-            "the create's, whole: a continue carries no tools")
-        assert sent["thread"] == {"type": "create"}, sent["thread"]
-        assert sent["max_tokens"] == 0 and sent["stream"] is False
-        assert sent["metadata"] == {"user_id": "u2"} and (
-            sent["model"] == "claude-opus-5-5"), "the latest request's fields"
-        assert up.seen_body.count(b'"cache_control"') == 2, (
-            "the system prompt's and the last block's, no other")
-        assert up.seen_auth == "Bearer tok-A", "the slot's stored token"
-        assert "message-threads-2026-08-12" in up.seen_head
-        assert pp._affinity_last["S"][3] == 30000, "the reply measures it"
-        (line,) = [l for l in seen.logs if "keep-alive" in l]
-        assert "form rebuilt status 200 cache_read 30000" in line, line
-        got = self._health(certdir)
-        cost = {"input": 2, "cache_read": 30000, "cache_creation": 0,
-                "output": 0}
-        assert got["pings"]["sent"] == 1 and got["pings"]["hit"] == 1, got
-        assert got["pings"]["forms"] == {"rebuilt": {
-            "sent": 1, "hit": 1, "refused": {}, "cost": cost}}, got["pings"]
-        assert got["rebuilds"] == {"kept": 3, "dropped": {}}, got["rebuilds"]
-
-    def case_a_threads_url_continue_is_kept_and_pinged_on_the_create_route(
-            self, monkeypatch, certdir):
-        """T4765. The continue turns go to the threads URL; the ping is a
-        `create`, which that URL does not take."""
-        from cswap_pin import proxy as pp
-        bodies, replies, messages = self._talk()
-        self._wire(monkeypatch, certdir)
-        turn = _THREADS_URL + "?beta=true"
-        statuses, _ = self._turns(certdir, bodies, replies, paths=[
-            "/v1/messages?beta=true", turn, turn])
-        assert statuses == [200, 200, 200], statuses
-        assert pp._affinity_last["S"][7] == turn
-        self._age(3400)
-        with self._pair(certdir, reply=self._reply(
-                {"cache_read_input_tokens": 30000})) as (proxy, up):
-            proxy._keepalive_tick()
-        assert up.seen_head.startswith("POST /v1/messages?beta=true HTTP/1.1"), (
-            up.seen_head[:100])
-        assert json.loads(up.seen_body)["messages"] == messages
-
-    def case_a_safeguards_call_is_picked_but_its_body_is_not_kept(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        main = self._body(tail="main")
-        for path, kept in ((_THREADS_URL, True),
-                           ("/v1/messages/evaluate_safeguards", False)):
+    def case_a_safeguards_call_is_picked_like_a_turn(self, monkeypatch, certdir):
+        for path in (_THREADS_URL, "/v1/messages/evaluate_safeguards"):
             self._wire(monkeypatch, certdir)
             self._seed("S", "tok-A")
-            self._send(certdir, [self._call("S")], body=main)
             _, auths = self._send(certdir, [("tok-B", "S")], path=path,
                                   body=self._body(tail="other"))
             assert auths == ["Bearer tok-A"], (path, "not picked", auths)
-            assert (pp._affinity_last["S"][1] != main.encode()) is kept, path
 
-    def case_a_reply_is_rebuilt_whatever_frames_it(self, monkeypatch, certdir):
-        bodies, replies, messages = self._talk()
-        usage = {"cache_read_input_tokens": 30000}
-        for frame in ("chunked", "length", "close"):
-            self._wire(monkeypatch, certdir)
-            replies = [self._sse(f"msg_{n}", b, frame=frame) for n, b in (
-                (1, [{"type": "text", "text": "one"}]),
-                (2, [{"type": "text", "text": "two"}]))]
-            self._turns(certdir, bodies[:2], replies)
-            self._age(3400)
-            with self._pair(certdir, reply=self._reply(usage)) as (proxy, up):
-                got = proxy._keepalive_ping("S")
-            assert got["form"] == "rebuilt" and got["status"] == 200, (
-                frame, got)
-            assert [m["content"] for m in json.loads(up.seen_body)["messages"]
-                    ][:2] == ["list the files", "one"], frame
-
-    def case_a_rebuild_that_cannot_be_trusted_is_dropped_and_nothing_is_sent(
-            self, monkeypatch, certdir):
-        """A rebuild that may not be the conversation the cache holds would
-        write the whole prefix again, on a ping: it is dropped under its
-        reason, counted once, and the ping is refused under its own."""
-        from cswap_pin import proxy as pp
-        bodies, replies, _ = self._talk()
-        cut = self._sse("msg_1", [{"type": "text", "text": "cut"}], stop=False)
-        for reason, sent, answers in (
-                ("continue does not chain", bodies[:2], [cut, replies[1]]),
-                ("continue does not chain", [bodies[0], bodies[2]],
-                 [replies[0], replies[2]])):
-            self._wire(monkeypatch, certdir)
-            statuses, _ = self._turns(certdir, sent, answers)
-            assert statuses[0] == 200, (reason, statuses)
-            self._age(3400)
-            assert self._health(certdir)["rebuilds"]["dropped"] == {
-                reason: 1}, (reason, pp._rebuild_counts)
-            with self._pair(certdir, reply=self._reply(
-                    {"cache_read_input_tokens": 30000})) as (proxy, up):
-                proxy._keepalive_tick()
-                proxy._keepalive_tick()
-            assert up.bodies_seen == [], (reason, "a ping went out")
-            assert pp._affinity_pings["refused"] == {self.NO_REBUILD: 1}, (
-                reason, pp._affinity_pings)
-            assert "S" not in pp._affinity_last, (reason, "asked every tick")
-            assert self._health(certdir)["pings"]["forms"] == {"rebuilt": {
-                "sent": 0, "hit": 0, "refused": {self.NO_REBUILD: 1},
-                "cost": dict.fromkeys(
-                    ("input", "cache_read", "cache_creation", "output"), 0)}}
-
-    def case_a_continue_that_fails_leaves_the_rebuild_for_its_retry(
-            self, monkeypatch, certdir):
-        """A 429, 5xx or 400 makes no assistant message and moves no thread:
-        the retry names the same previous id and the rebuild carries on."""
-        from cswap_pin import proxy as pp
-        bodies, replies, messages = self._talk()
-        usage = {"cache_read_input_tokens": 30000}
-        for code in (b"429 Too Many Requests", b"529 Overloaded",
-                     b"500 Internal Server Error", b"502 Bad Gateway",
-                     b"400 Bad Request"):
-            self._wire(monkeypatch, certdir)
-            statuses, _ = self._turns(
-                certdir, [bodies[0], bodies[1], bodies[1], bodies[2]],
-                [replies[0], self._reply({}, status=code), replies[1],
-                 replies[2]])
-            assert statuses == [200, int(code[:3]), 200, 200], (code, statuses)
-            assert pp._rebuild_counts["dropped"] == {}, (code, pp._rebuild_counts)
-            self._age(3400)
-            with self._pair(certdir, reply=self._reply(usage)) as (proxy, up):
-                proxy._keepalive_tick()
-            assert json.loads(up.seen_body)["messages"] == messages, code
-        # and with no retry at all: what the last 2xx request left
-        self._wire(monkeypatch, certdir)
-        self._turns(certdir, bodies[:2], [replies[0], self._reply(
-            {}, status=b"529 Overloaded")])
-        self._age(3400)
-        with self._pair(certdir, reply=self._reply(usage)) as (proxy, up):
-            proxy._keepalive_tick()
-        assert json.loads(up.seen_body)["messages"] == [{
-            "role": "user", "content": [{
-                "type": "text", "text": "list the files",
-                "cache_control": self.CC1H}]}]
-        assert json.loads(up.seen_body)["metadata"] == {"user_id": "u0"}, (
-            "the fields of the request that was answered")
-
-    def case_a_stream_that_ends_in_an_error_event_is_a_failed_request(
-            self, monkeypatch, certdir):
-        """An `overloaded_error` event under HTTP 200 made no message either:
-        its retry names the same previous id, so the rebuild must have given
-        the request back, not settled it as a reply that was cut."""
-        from cswap_pin import proxy as pp
-        bodies, replies, messages = self._talk()
-        failed = self._sse("msg_2", [{"type": "text", "text": "Ov"}],
-                           error=True)
-        self._wire(monkeypatch, certdir)
-        statuses, _ = self._turns(
-            certdir, [bodies[0], bodies[1], bodies[1], bodies[2]],
-            [replies[0], failed, replies[1], replies[2]])
-        assert statuses == [200, 200, 200, 200], statuses
-        assert pp._rebuild_counts["dropped"] == {}, pp._rebuild_counts
-        self._age(3400)
-        with self._pair(certdir, reply=self._reply(
-                {"cache_read_input_tokens": 30000})) as (proxy, up):
-            proxy._keepalive_tick()
-        assert json.loads(up.seen_body)["messages"] == messages
-
-    def case_a_failed_continue_does_not_restart_the_idle_clock(
-            self, monkeypatch, certdir):
-        """The API's cache was last refreshed by the last request that
-        succeeded, however long after it the continue failed: the ping is due,
-        and refused as past its ttl, by that clock and never by the failed
-        attempt's, or a ping goes out on a cold cache and writes it whole."""
-        from cswap_pin import proxy as pp
-        bodies, replies, _ = self._talk()
-        usage = {"cache_read_input_tokens": 30000}
-        failures = {
-            "429": self._reply({}, status=b"429 Too Many Requests"),
-            "an error event": self._sse(
-                "msg_2", [{"type": "text", "text": "Ov"}], error=True)}
-        for idle, pinged in ((3400, 1), (3700, 0)):
-            for how, failure in failures.items():
-                self._wire(monkeypatch, certdir)
-                self._turns(certdir, bodies[:2], [replies[0], failure],
-                            between=lambda: self._age(idle))
-                with self._pair(certdir, reply=self._reply(usage)) as (
-                        proxy, up):
-                    proxy._keepalive_tick()
-                assert len(up.bodies_seen) == pinged, (idle, how)
-                assert pp._affinity_pings["refused"] == (
-                    {} if pinged else {"past its cache ttl": 1}), (
-                    idle, how, pp._affinity_pings)
-
-    def case_a_failed_full_request_does_not_restart_the_idle_clock(
-            self, monkeypatch, certdir):
-        """A full body is kept when it is captured, before its reply is known.
-        A request that then fails wrote no cache: the cache holds the last 2xx
-        request's body, on that request's clock. The ping is due by that
-        clock, carries that body, and is refused as past its ttl by it, never
-        by the failed attempt's, or a ping goes out on a cold cache (or of a
-        turn that was never cached) and writes the whole prefix."""
-        from cswap_pin import proxy as pp
-        first = self._body(pad=90000, tail="first")
-        second = self._body(pad=90000, tail="second")
-        answered = self._sse("msg_1", [{"type": "text", "text": "ok"}])
-        failures = {
-            "429": self._reply({}, status=b"429 Too Many Requests"),
-            "400": self._reply({}, status=b"400 Bad Request"),
-            "529": self._reply({}, status=b"529 Overloaded"),
-            "an error event": self._sse(
-                "msg_2", [{"type": "text", "text": "Ov"}], error=True)}
-        for idle, pinged in ((2300, 1), (2700, 0)):
-            for how, failure in failures.items():
-                self._wire(monkeypatch, certdir)
-                self._turns(certdir, [first, second], [answered, failure],
-                            between=lambda: self._age(1000))
-                pp._affinity_last["S"][4] -= idle  # 1000 s + idle: 3300, 3700
-                with self._pair(certdir, reply=self._reply(
-                        {"cache_read_input_tokens": 30000})) as (proxy, up):
-                    proxy._keepalive_tick()
-                assert len(up.bodies_seen) == pinged, (idle, how)
-                assert pp._affinity_pings["refused"] == (
-                    {} if pinged else {"past its cache ttl": 1}), (
-                    idle, how, pp._affinity_pings)
-                if pinged:
-                    assert json.loads(up.seen_body) == {
-                        **json.loads(first), "max_tokens": 0,
-                        "stream": False}, (how, "the 2xx request's body")
-
-    def case_a_full_request_answered_2xx_replaces_the_body_and_the_clock(
-            self, monkeypatch, certdir):
-        """Whatever a 2xx reply looks like (whole JSON, a stream, one cut
-        short), the request it answers wrote the cache: its body and its
-        capture's clock are the entry's, and nothing is left to give back."""
-        from cswap_pin import proxy as pp
-        first = self._body(pad=90000, tail="first")
-        second = self._body(pad=90000, tail="second")
-        text = [{"type": "text", "text": "ok"}]
-        for how, answer in (
-                ("json", self._reply({})), ("a stream", self._sse("m2", text)),
-                ("a cut stream", self._sse("m2", text, stop=False))):
-            self._wire(monkeypatch, certdir)
-            self._turns(certdir, [first, second],
-                        [self._sse("m1", text), answer],
-                        between=lambda: self._age(1000))
-            entry = pp._affinity_last["S"]
-            assert entry[1] == second.encode() and entry[11] is None, how
-            assert 0 <= time.monotonic() - entry[4] < 60, (
-                how, "the clock is the new request's")
-
-    def case_a_failed_first_full_request_keeps_no_body(
-            self, monkeypatch, certdir):
-        """No request before it answered: its body was never cached, and a
-        ping of it would write it at the 1 h rate. Its retry is kept."""
-        from cswap_pin import proxy as pp
-        body = self._body(pad=90000)
-        for how, failure in (
-                ("429", self._reply({}, status=b"429 Too Many Requests")),
-                ("an error event", self._sse(
-                    "m1", [{"type": "text", "text": "Ov"}], error=True))):
-            self._wire(monkeypatch, certdir)
-            self._turns(certdir, [body], [failure])
-            assert "S" not in pp._affinity_last, how
-            self._turns(certdir, [body, body], [failure, self._reply({})])
-            assert pp._affinity_last["S"][1] == body.encode(), how
-            assert pp._affinity_last["S"][11] is None, how
-
-    def case_a_kept_401s_resend_is_the_tee_that_settles_the_request(
-            self, monkeypatch, certdir):
-        """A kept 401 returns before the tee has a status, and the resend on
-        the rotated token is the same body: that resend's tee settles it, and
-        the first settled nothing (a failure would give the old body back)."""
-        from cswap_pin import proxy as pp
-        self._prime_then_rotate(monkeypatch, certdir)
-        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", lambda fn:
-                            threading.Thread(target=fn, daemon=True).start())
-        old = self._body(pad=90000, tail="old")
-        new = self._body(pad=90000, tail="new")
-        pp._affinity_last["S"] = [
-            [], old.encode(), 3600.0, 22500, time.monotonic() - 1000, 0, None,
-            "/v1/messages", "tok-A", "full", None, None]
-        statuses, auths = self._send(
-            certdir, [("tok-B", "S")], body=new, reject_bearer="tok-A",
-            reject_status=401)
-        assert (statuses, auths) == ([200], ["Bearer tok-A", "Bearer tok-A2"])
-        self._await_settled()
-        entry = pp._affinity_last["S"]
-        assert entry[1] == new.encode() and entry[11] is None, entry[11]
-        assert 0 <= time.monotonic() - entry[4] < 60, "the new request's clock"
-
-    def case_a_full_request_gives_back_the_last_answered_one(
-            self, monkeypatch, certdir):
-        """A request that comes in while another awaits its reply gives back
-        what that one would have: the last answered. A request that has been
-        replaced settles nothing."""
-        from cswap_pin import proxy as pp
-        self._wire(monkeypatch, certdir)
-        self._seed("S", "tok-A")
-        headers = [("x-claude-code-session-id", "S")]
-
-        def capture(tail):
-            body = self._body(pad=100, tail=tail).encode()
-            assert pp._affinity_capture(certdir, headers, body, "/v1/messages")
-            return pp._affinity_last["S"]
-
-        a = capture("a")
-        assert a[11] == [], "nothing before it"
-        pp._full_settle(a, "S", 200)
-        assert a[11] is None
-        b = capture("b")
-        assert b[11] == a[:9], "the answered request, whole"
-        c = capture("c")
-        assert c[11] is b[11], "b is not answered yet: c gives back a"
-        pp._full_settle(b, "S", 529)
-        assert pp._affinity_last["S"] is c and c[11] is not None, (
-            "a replaced request settles nothing")
-        c[5] = 1
-        pp._full_settle(c, "S", 429)
-        assert c[:9] == a[:9] and c[11] is None, "a, whole, as it was"
-        pp._full_settle(c, "S", 429)
-        assert c[:9] == a[:9], "settled once"
-
-    def case_a_cut_reply_leaves_the_rebuild_pingable_but_not_chainable(
-            self, monkeypatch, certdir):
-        """The cache holds what the last request sent whether or not its
-        reply was read to the end (Esc, a dropped stream): a ping needs no
-        reply, only a continue naming one does."""
-        import gzip
-
-        from cswap_pin import proxy as pp
-        bodies, replies, _ = self._talk()
-        cut = self._sse("msg_1", [{"type": "text", "text": "cut"}], stop=False)
-        zipped = gzip.compress(b"".join(self._sse(
-            "msg_1", [{"type": "text", "text": "z"}],
-            frame="close").partition(b"\r\n\r\n")[2:]))
-        gz = (b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-              b"Content-Encoding: gzip\r\nContent-Length: %d\r\n\r\n"
-              % len(zipped) + zipped)
-        usage = {"cache_read_input_tokens": 30000}
-        first = [{"role": "user", "content": [{
-            "type": "text", "text": "list the files",
-            "cache_control": self.CC1H}]}]
-        for answer in (cut, gz):
-            self._wire(monkeypatch, certdir)
-            self._turns(certdir, bodies[:1], [answer])
-            self._age(3400)
-            assert pp._rebuild_counts["dropped"] == {}, pp._rebuild_counts
-            with self._pair(certdir, reply=self._reply(usage)) as (proxy, up):
-                proxy._keepalive_tick()
-            assert json.loads(up.seen_body)["messages"] == first
-        # a create re-bases
-        replay = self._held({"type": "create"}, "ignored", messages=[
-            {"role": "user", "content": "list the files"},
-            {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
-            {"role": "user", "content": [{
-                "type": "text", "text": "size?", "cache_control": self.CC1H}]}])
-        self._wire(monkeypatch, certdir)
-        self._turns(certdir, [bodies[0], replay], [cut, self._sse(
-            "msg_9", [{"type": "text", "text": "fine"}])])
-        assert pp._rebuild_counts["dropped"] == {}, pp._rebuild_counts
-        self._age(3400)
-        with self._pair(certdir, reply=self._reply(usage)) as (proxy, up):
-            proxy._keepalive_tick()
-        assert [m["content"] for m in json.loads(up.seen_body)["messages"]] == [
-            "list the files", "ok", [{"type": "text", "text": "size?",
-                                      "cache_control": self.CC1H}]]
-
-    def case_a_reply_settles_when_its_message_stop_is_read(
-            self, monkeypatch, certdir):
-        """The client's next continue can come on another connection while
-        this relay waits for the upstream to end the body: it must find the
-        reply it names."""
-        from cswap_pin import proxy as pp
-        from cswap_pin.proxy import PinProxy
-        bodies, _, _ = self._talk()
-        self._wire(monkeypatch, certdir)
-        up = _FakeUpstream(certdir, replies=[self._sse(
-            "msg_1", [{"type": "text", "text": "hi"}], frame="close")])
-        up.linger = 3.0
-        proxy = PinProxy(certdir=certdir, pin_token_provider=lambda: "PIN-TOKEN",
-                         upstream=("127.0.0.1", up.port))
-        proxy.start()
-        client = threading.Thread(target=lambda: _request_through_proxy(
-            proxy.port, certdir / "ca.pem", "/v1/messages?beta=true",
-            body=bodies[0], **self._held_call("S")))
-        client.start()
-        try:
-            end = time.monotonic() + 2
-            while time.monotonic() < end and not (
-                    "S" in pp._affinity_last and pp._affinity_last["S"][10]
-                    and pp._affinity_last["S"][10].reply):
-                time.sleep(0.01)
-            assert client.is_alive(), "the relay was still waiting for the end"
-            rb = pp._affinity_last["S"][10]
-            assert rb.reply and rb.reply[0] == "msg_1", rb.reply
-            parts = pp._rebuild_parts(json.loads(bodies[1]))
-            assert pp._rebuild_stage(
-                rb, parts, bodies[1], None, time.monotonic()) is rb, (
-                "the continue chains")
-        finally:
-            client.join(10)
-            proxy.stop()
-            up.stop()
-
-    def case_the_bytes_a_client_reads_are_the_upstreams_under_a_tee(
+    def case_the_bytes_a_client_reads_are_the_upstreams_while_armed(
             self, monkeypatch, certdir):
         from cswap_pin import proxy as pp
-        bodies, _, _ = self._talk()
         blocks = [{"type": "thinking", "thinking": "I should run ls",
                    "signature": "sig-one"}, {"type": "text", "text": "done"}]
         want = self._sse("msg_1", blocks, frame="length").partition(
             b"\r\n\r\n")[2]
         for frame in ("chunked", "length", "close"):
             self._wire(monkeypatch, certdir)
+            up = _FakeUpstream(certdir, reply=self._sse(
+                "msg_1", blocks, frame=frame))
+            proxy = pp.PinProxy(certdir=certdir,
+                                pin_token_provider=lambda: "PIN-TOKEN",
+                                upstream=("127.0.0.1", up.port))
+            proxy.start()
             got = []
-            self._turns(certdir, bodies[:1], [self._sse(
-                "msg_1", blocks, frame=frame)], got=got)
-            assert got == [want], frame
-            assert pp._affinity_last["S"][10].ready(), frame
-
-    def case_a_tee_that_raises_never_touches_the_relay(
-            self, monkeypatch, certdir):
-        """The tee is a statistic: whatever it does, the client reads the
-        upstream's bytes, once. It is off for the rest of that request, and the
-        rebuild it fed is dropped and counted."""
-        from cswap_pin import proxy as pp
-        bodies, _, _ = self._talk()
-        blocks = [{"type": "text", "text": "done"}]
-        want = self._sse("msg_1", blocks, frame="length").partition(
-            b"\r\n\r\n")[2]
-        calls, real = [], pp._SseReply
-        for where in ("init", "feed", "message"):
-            class Boom(real):
-                def __init__(self, cap):
-                    calls.append("init")
-                    if where == "init":
-                        raise RuntimeError("boom")
-                    super().__init__(cap)
-
-                def feed(self, data):
-                    calls.append("feed")
-                    if where == "feed":
-                        raise RuntimeError("boom")
-                    super().feed(data)
-
-                @property
-                def message(self):
-                    if where == "message":
-                        raise RuntimeError("boom")
-                    return super().message
-
-            monkeypatch.setattr(pp, "_SseReply", Boom)
-            self._wire(monkeypatch, certdir)
-            got, calls[:] = [], []
-            statuses, _ = self._turns(certdir, bodies[:1], [self._sse(
-                "msg_1", blocks, frame="chunked")], got=got)
-            assert statuses == [200] and got == [want], (where, statuses, got)
-            assert pp._rebuild_counts["dropped"] == {"tee failed": 1}, (
-                where, pp._rebuild_counts)
-            if where == "feed":
-                assert calls == ["init", "feed"], (
-                    "off after the first failure", calls)
-            self._age(3400)
-            with self._pair(certdir) as (proxy, up):
-                proxy._keepalive_tick()
-            assert up.bodies_seen == [], (where, "a ping went out")
-
-    def case_a_404_drops_the_rebuild_and_the_clients_create_replay_starts_another(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        bodies, replies, _ = self._talk()
-        replay = self._held({"type": "create"}, "ignored", messages=[
-            {"role": "user", "content": "list the files"},
-            {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
-            {"role": "user", "content": [{
-                "type": "text", "text": "size?", "cache_control": self.CC1H}]}])
-        self._wire(monkeypatch, certdir)
-        statuses, _ = self._turns(
-            certdir, [bodies[0], bodies[1], replay],
-            [replies[0], self._reply({}, status=b"404 Not Found"),
-             self._sse("msg_9", [{"type": "text", "text": "fine"}])])
-        assert statuses == [200, 404, 200], statuses
-        assert pp._rebuild_counts["dropped"] == {"not 2xx": 1}
-        self._age(3400)
-        with self._pair(certdir, reply=self._reply(
-                {"cache_read_input_tokens": 30000})) as (proxy, up):
-            proxy._keepalive_tick()
-        assert [m["content"] for m in json.loads(up.seen_body)["messages"]] == [
-            "list the files", "ok", [{"type": "text", "text": "size?",
-                                      "cache_control": self.CC1H}]], (
-            "the replay is the new base: nothing of the old thread is in it")
-
-    def case_a_rebuild_over_the_body_cap_is_dropped_and_counted(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        bodies, replies, _ = self._talk()
-        self._wire(monkeypatch, certdir)
-        big = [{"type": "text", "text": "the system prompt " * 200}]
-        self._turns(certdir, [self._held({"type": "create"}, "go", system=big),
-                              ], replies[:1])
-        base = pp._affinity_last["S"][10].size
-        monkeypatch.setattr(pp, "_AFFINITY_BODY_MAX", base + 50)
-        self._turns(certdir, bodies[1:2], replies[1:2])
-        assert len(bodies[1]) < pp._AFFINITY_BODY_MAX, "each body fits"
-        assert pp._rebuild_counts["dropped"] == {
-            "rebuild over the body cap": 1}, pp._rebuild_counts
-        assert pp._affinity_last["S"][10] is None
-        assert pp._rebuild_counts["kept"] == 1, (
-            "the continue that did not fit was never kept")
-
-    def case_a_held_body_over_the_cap_is_never_parsed_and_loses_the_rebuild(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        bodies, replies, _ = self._talk()
-        self._wire(monkeypatch, certdir)
-        self._turns(certdir, bodies[:1], replies[:1])
-        monkeypatch.setattr(pp, "_AFFINITY_BODY_MAX", 2000)
-        big = self._held({"type": "continue", "previous_message_id": "msg_1"},
-                         "x" * 3000)
-        self._turns(certdir, [big], replies[1:2])
-        assert pp._affinity_captures["dropped"] == {"over the body cap": 1}
-        assert pp._rebuild_counts["dropped"] == {"over the body cap": 1}, (
-            pp._rebuild_counts)
-
-    def case_a_session_taken_back_or_told_404_loses_its_rebuild_counted(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        bodies, replies, _ = self._talk()
-        for reason, lose in (
-                ("taken back", lambda: pp._affinity_take_back(
-                    "S", self.IDENT, 429, None)),
-                ("404 relayed", lambda: pp._affinity_relay_404(
-                    "S", self.IDENT))):
-            self._wire(monkeypatch, certdir)
-            self._turns(certdir, bodies[:2], replies[:2])
-            assert pp._affinity_last["S"][10].ready()
-            lose()
-            assert "S" not in pp._affinity_last, reason
-            assert pp._rebuild_counts["dropped"] == {reason: 1}, (
-                reason, pp._rebuild_counts)
-
-    def case_the_total_cap_counts_the_rebuilds_bytes(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        bodies, replies, _ = self._talk()
-        self._wire(monkeypatch, certdir)
-        self._turns(certdir, bodies[:2], replies[:2], session="S0")
-        e = pp._affinity_last["S0"]
-        one = len(e[1]) + e[10].size
-        monkeypatch.setattr(pp, "_AFFINITY_BODY_TOTAL", one + one // 2)
-        self._turns(certdir, bodies[:2], replies[:2], session="S1")
-        assert list(pp._affinity_last) == ["S1"], (
-            "the oldest session's body and rebuild went first",
-            list(pp._affinity_last))
-
-    def case_the_total_cap_sees_a_settled_replys_bytes(
-            self, monkeypatch, certdir):
-        """A reply adds its bytes when it settles, after the capture that
-        checked the total: the settle checks it again."""
-        from cswap_pin import proxy as pp
-        bodies, replies, _ = self._talk()
-        self._wire(monkeypatch, certdir)
-        self._turns(certdir, bodies[:1], replies[:1], session="S0")
-        e = pp._affinity_last["S0"]
-        one, reply = len(e[1]) + e[10].size, len(e[10].reply[1])
-        # S1's capture fits (its reply is not in yet); its settled reply does not
-        monkeypatch.setattr(pp, "_AFFINITY_BODY_TOTAL", 2 * one - reply + 1)
-        self._turns(certdir, bodies[:1], replies[:1], session="S1")
-        assert list(pp._affinity_last) == ["S1"], list(pp._affinity_last)
-        assert pp._rebuild_counts["dropped"] == {"over the total cap": 1}, (
-            pp._rebuild_counts)
-
-    def case_a_beta_body_with_no_thread_is_a_full_body(
-            self, monkeypatch, certdir):
-        """`held_stateless`: the client keeps the beta and drops `thread` for
-        the rest of the conversation. The form is the body's."""
-        from cswap_pin import proxy as pp
-        body = self._body(pad=90000)
-        seen = self._armed(monkeypatch, certdir, body=body, beta=self.HELD_BETA)
-        assert pp._affinity_last["S"][9] == "full"
-        assert all("accept-encoding: identity" in h.lower() for h in self.heads), (
-            "a full request is watched too, as plain SSE")
-        with self._pair(certdir, reply=self._reply(
-                {"cache_read_input_tokens": 30000})) as (proxy, up):
-            proxy._keepalive_tick()
-        assert json.loads(up.seen_body) == {
-            **json.loads(body), "max_tokens": 0, "stream": False}
-        (line,) = [l for l in seen.logs if "keep-alive" in l]
-        assert "form full status 200" in line, line
-
-    def case_only_a_request_with_a_tee_is_asked_for_identity(
-            self, monkeypatch, certdir):
-        """The tee reads plain SSE, so the upstream is asked for identity
-        whatever the client accepts, for the request it watches (an armed
-        main-thread body that is kept) and no other."""
-        self._wire(monkeypatch, certdir)
-        gz = {"accept-encoding": "gzip"}
-        for call, body, want in (
-                (self._call("S", **gz), self._body(pad=100), "identity"),
-                (self._call("S", **gz, **{"x-claude-code-agent-id": "a1"}),
-                 self._body(pad=100), "gzip"),
-                (self._call("S", **gz), self._body(ttl=None), "gzip")):
-            self._send(certdir, [call], body=body)
-            assert f"accept-encoding: {want}" in self.heads[-1].lower(), (
-                want, self.heads[-1])
-
-    def case_a_headless_sessions_held_body_is_refused_once_due_and_dropped(
-            self, monkeypatch, certdir):
-        """T2925: an `sdk-cli` session is a `claude -p` that has exited by
-        the time a ping is due. Refused only when it would otherwise have
-        been pinged, rebuild or no."""
-        from cswap_pin import proxy as pp
-        bodies, replies, _ = self._talk()
-        self._wire(monkeypatch, certdir)
-        self._turns(certdir, bodies[:2], replies[:2], **{
-            "user-agent": "claude-cli/2.1.310 (external, sdk-cli)"})
-        assert pp._affinity_last["S"][10].ready(), "a complete rebuild"
-        self._age(100)
-        with self._pair(certdir) as (proxy, up):
-            proxy._keepalive_tick()
-            assert "S" in pp._affinity_last and pp._affinity_pings["refused"] == {}, (
-                "not due yet: the new reason is not counted early")
-            self._age(3400)
-            proxy._keepalive_tick()
-            proxy._keepalive_tick()
-        assert up.bodies_seen == [], "no ping goes out"
-        assert "S" not in pp._affinity_last, "dropped: never asked again"
-        assert pp._affinity_pings["refused"] == {self.HEADLESS: 1}
-
-    def case_an_unknown_held_prefix_passes_the_floor_once(
-            self, monkeypatch, certdir):
-        """A held body's prefix is unknown until a ping reply measures it, so
-        ping 1 is allowed; a reply that measures nothing leaves ping 2 to the
-        floor."""
-        from cswap_pin import proxy as pp
-        bodies, replies, _ = self._talk()
-        self._wire(monkeypatch, certdir)
-        self._turns(certdir, bodies[:2], replies[:2])
-        self._age(3400)
-        assert pp._affinity_last["S"][3] == 0
-        miss = {"cache_read_input_tokens": 0,
-                "cache_creation_input_tokens": 30000}
-        with self._pair(certdir, reply=self._reply(miss)) as (proxy, up):
-            proxy._keepalive_tick()
-            self._age(3400)
-            proxy._keepalive_tick()
-        assert len(up.bodies_seen) == 1, "an unmeasured prefix was pinged twice"
-        assert pp._affinity_pings["refused"] == {
-            "its prefix is too small to pay": 1}, pp._affinity_pings
-
-    def case_a_headless_sessions_full_body_is_still_pinged(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        self._armed(monkeypatch, certdir,
-                    headers={"user-agent": "claude-cli/2.1.310 (external, sdk-cli)"})
-        with self._pair(certdir, reply=self._reply(
-                {"cache_read_input_tokens": 30000})) as (proxy, up):
-            proxy._keepalive_tick()
-        assert len(up.bodies_seen) == 1 and pp._affinity_pings["refused"] == {}
-
-    def case_the_headless_gate_matches_the_entrypoint_token_alone(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        for ua in ("claude-cli/2.1.310 (external, sdk-cli, agent-sdk/0.2.1)",
-                   "claude-cli/2.1.310 (external,sdk-cli)"):
-            assert pp._keepalive_headless([("User-Agent", ua)]), ua
-        for ua in ("claude-cli/2.1.309 (external, cli)", "sdk-cli/1.0",
-                   "claude-cli/2.1.310 (external, not-sdk-cli)",
-                   "claude-cli/2.1.310 (external, sdk-cli-x)", "sdk-cli (x"):
-            assert not pp._keepalive_headless([("User-Agent", ua)]), ua
-        assert not pp._keepalive_headless([("X-Other", "(sdk-cli)")])
-        assert not pp._keepalive_headless([])
-
-    def case_the_one_shot_returns_the_reply_and_skips_only_the_form_gate(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        self._armed(monkeypatch, certdir, forms=())
-        usage = {"cache_read_input_tokens": 20, "cache_creation_input_tokens": 9}
-        with self._pair(certdir, reply=self._reply(usage, extra=self.RL)) as (
-                proxy, up):
-            got = proxy._keepalive_ping("S")
-            assert got["refused"] == "form not measured" and got["status"] is None
-            assert up.bodies_seen == [] and got["form"] == "full"
-            assert proxy._keepalive_ping("nobody")["refused"] == "no body held"
-            got = proxy._keepalive_ping("S", force_form=True)
-        assert got == {
-            "form": "full", "status": 200, "refused": None, "hit": False,
-            "usage": usage,
-            "ratelimit": {"anthropic-ratelimit-unified-5h-utilization": "0.31",
-                          "anthropic-ratelimit-unified-7d-utilization": "0.12"},
-        }, got
-        assert pp._affinity_pings["sent"] == 1
-
-    def case_a_ping_acts_only_on_the_body_it_was_asked_about(
-            self, monkeypatch, certdir):
-        """The tick hands its entry over: a real request that replaced the
-        body since is not the one to ping, to renew or to drop."""
-        from cswap_pin import proxy as pp
-        self._armed(monkeypatch, certdir)
-        old = pp._affinity_last["S"]
-        new = list(old)
-        new[1] = b"newer"
-        pp._affinity_last["S"] = new
-        with self._pair(certdir) as (proxy, up):
-            got = proxy._keepalive_ping("S", force_form=True, entry=old)
-        assert got["refused"] == "no body held" and up.bodies_seen == [], got
-        assert pp._affinity_last["S"] is new
-        for status in (500, 200):  # replaced while the exchange was in flight
-            with self._pair(certdir) as (proxy, up):
-                def swap(*a, status=status):
-                    pp._affinity_last["S"] = new
-                    return status, [], b"{}"
-
-                pp._affinity_last["S"] = old
-                at = new[4]
-                monkeypatch.setattr(proxy, "_keepalive_exchange", swap)
-                proxy._keepalive_ping("S", force_form=True, entry=old)
-            assert pp._affinity_last["S"] is new, (
-                status, "a ping dropped the body that replaced its own")
-            assert new[4] == at and new[5] == 0, "it renewed a body it never sent"
-
-    def case_a_forced_ping_still_respects_a_resting_slot(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        self._armed(monkeypatch, certdir, forms=())
-        pp._affinity_rest[self.IDENT] = time.monotonic() + 99
-        with self._pair(certdir) as (proxy, up):
-            got = proxy._keepalive_ping("S", force_form=True)
-        assert got["refused"] == "its slot is not kept" and up.bodies_seen == []
-
-    def case_the_sender_thread_runs_only_while_armed_and_ends_with_the_pin(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        seen = self._wire(monkeypatch, certdir, armed=False)
-        monkeypatch.setattr(pp, "_KEEPALIVE_TICK_S", 0.05)
-        monkeypatch.setattr(pp, "_KEEPALIVE_FORMS", frozenset({"full"}))
-        body = self._body(pad=90000)
-
-        def real(proxy):
-            return _request_through_proxy(
-                proxy.port, certdir / "ca.pem", "/v1/messages", body=body,
-                **self._call("S"))
-
-        def arm(on):
-            seen.loaded.cache_aware = on
-            pp._AFFINITY_CACHE.clear()
-
-        def until(what):
-            end = time.monotonic() + 10
-            while not what() and time.monotonic() < end:
-                time.sleep(0.02)
-            assert what(), "timed out"
-
-        with self._pair(certdir, started=True) as (proxy, up):
-            real(proxy)
-            assert getattr(proxy, "_keepalive_thread", None) is None, (
-                "a thread was started for a switch that is off")
-            assert proxy._keepalive_tick() is False
-            arm(True)
-            real(proxy)
-            thread = proxy._keepalive_thread
-            assert thread.is_alive() and thread.daemon
-            real(proxy)
-            assert proxy._keepalive_thread is thread, "one thread per pin"
-            self._age(3400)
-            until(lambda: pp._affinity_pings["sent"] == 1)
-            arm(False)
-            until(lambda: not thread.is_alive())  # off: it ends by itself
-            assert not pp._affinity_last, (
-                "the bodies outlived the switch on a pin with no traffic")
-            arm(True)
-            real(proxy)
-            thread = proxy._keepalive_thread
-            assert thread.is_alive(), "armed again, a new thread"
-            assert len(up.bodies_seen) == 5  # four real requests, one ping
-            assert json.loads(up.bodies_seen[3])["max_tokens"] == 0
-        thread.join(5)
-        assert not thread.is_alive(), "the sender outlived its pin"
-
-    def case_idle_is_the_bodys_own_clock(self, monkeypatch, certdir):
-        """A request that keeps no body refreshes the session's binding, not
-        the kept body's cache: the session is pinged on ITS body's age, and a
-        body past its TTL is not pinged however fresh the binding."""
-        from cswap_pin import proxy as pp
-        usage = {"cache_read_input_tokens": 30000,
-                 "cache_creation_input_tokens": 0}
-        self._armed(monkeypatch, certdir)
-        pp._affinity["S"] = ("tok-A", time.monotonic())  # a side call, just now
-        with self._pair(certdir, reply=self._reply(usage)) as (proxy, up):
-            proxy._keepalive_tick()
-        assert len(up.bodies_seen) == 1, (
-            "a fresh binding hid the body's idle time")
-        self._armed(monkeypatch, certdir)
-        pp._affinity["S"] = ("tok-A", time.monotonic())
-        pp._affinity_last["S"][4] = time.monotonic() - 4000
-        with self._pair(certdir, reply=self._reply(usage)) as (proxy, up):
-            proxy._keepalive_tick()
-        assert up.bodies_seen == [], "a ping wrote a cache that had expired"
-        assert pp._affinity_pings["refused"] == {"past its cache ttl": 1}
-
-    def case_the_shipped_gate_holds_the_measured_forms_and_a_closed_one_costs_no_rebuild(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        assert pp._KEEPALIVE_FORMS == frozenset({"full", "rebuilt"}), (
-            "the two forms the sandbox measured")
-        seen = self._armed(monkeypatch, certdir, forms=())
-        pp._affinity_snap.update(tried=float("-inf"), at=float("-inf"))
-        fetches = len(seen.fetches)
-        with self._pair(certdir) as (proxy, up):
-            assert proxy._keepalive_tick() is True
-        assert up.bodies_seen == [], "a ping went out through the closed gate"
-        assert len(seen.fetches) == fetches, (
-            "a store rebuild was started for pings that are all refused")
-        assert pp._affinity_pings == {
-            "sent": 0, "hit": 0, "refused": {"form not measured": 1}}
-
-    def case_switching_off_forgets_the_bodies_on_an_idle_pin(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        seen = self._armed(monkeypatch, certdir)
-        assert "S" in pp._affinity_last
-        seen.loaded.cache_aware = False
-        pp._AFFINITY_CACHE.clear()
-        with self._pair(certdir) as (proxy, up):
-            assert proxy._keepalive_tick() is False
-        assert not pp._affinity_last, "the tick kept the conversation"
-
-    def case_a_released_generation_stops_pinging_and_drops_its_bodies(
-            self, monkeypatch, certdir):
-        """`release_listener` hands the port to a successor; the draining
-        process may live for ever, and it must not ping on for sessions the
-        successor now serves."""
-        from cswap_pin import proxy as pp
-        self._wire(monkeypatch, certdir)
-        monkeypatch.setattr(pp, "_KEEPALIVE_TICK_S", 0.05)
-        monkeypatch.setattr(pp, "_KEEPALIVE_FORMS", frozenset({"full"}))
-        with self._pair(certdir, started=True) as (proxy, up):
-            _request_through_proxy(
-                proxy.port, certdir / "ca.pem", "/v1/messages",
-                body=self._body(pad=90000), **self._call("S"))
-            thread = proxy._keepalive_thread
-            assert thread.is_alive() and "S" in pp._affinity_last
-            proxy.release_listener()
-            thread.join(5)
-            assert not thread.is_alive(), "a released generation kept pinging"
-            assert not pp._affinity_last, "it kept the bodies it no longer serves"
-
-    def case_a_handover_carries_the_kept_bodies_memory_to_memory(
-            self, monkeypatch, certdir, short_certdir):
-        """A session idle across a handover kept no body in the successor: a
-        held one was refused `a held thread with no rebuild`, a full one had
-        no entry. The predecessor sends its `full` bodies and its held ones
-        with a ready rebuild over a unix socket the successor listens on, as
-        the slot they went out on (never a bearer, no `x-api-key` value) and
-        the idle clock as wall time. The successor lands them for sessions it
-        has not captured itself, on ITS token for the slot, and starts its
-        sender. The conversation is written nowhere and logged nowhere."""
-        import stat
-        from cswap_pin import proxy as pp
-        from cswap_pin.proxy import PinProxy
-        tree, certdir = certdir.parent, short_certdir()
-        marker = "BODY-MARKER-9c1e7f"
-        seen = self._wire(monkeypatch, certdir)
-        monkeypatch.setattr(pp, "_KEEPALIVE_FORMS",
-                            frozenset({"full", "rebuilt"}))
-        self._turns(certdir, [self._held({"type": "create"}, "list " + marker)],
-                    [self._sse("msg_1", [{"type": "text", "text": "ok " + marker}])],
-                    session="H")
-        for session, extra in (("F", {"x-api-key": "tok-A"}), ("C", {})):
-            self._send(certdir, [self._call(session, **extra)],
-                       body=self._body(pad=90000, tail=marker + session))
-        for session in "HFC":
-            pp._affinity[session] = ("tok-A", time.monotonic() - 3400)
-            pp._affinity_last[session][4] = time.monotonic() - 3400
-        assert {s: e[9] for s, e in pp._affinity_last.items()} == {
-            "H": "held", "F": "full", "C": "full"}
-        lines = list(pp._carry_lines())
-        assert len(lines) == 3 and all(marker.encode() in l for l in lines)
-        assert not any(b"tok-" in l for l in lines), "a bearer is on the wire"
-        usage = {"cache_read_input_tokens": 30000,
-                 "cache_creation_input_tokens": 0}
-        with self._pair(certdir, reply=self._reply(usage)) as (succ, up):
-            umask = os.umask(0o022)
-            succ._carry_in_held_start()
-            assert os.umask(umask) == 0o022, "the bind left the umask changed"
-            sock = succ._carry_in_path
-            assert stat.S_IMODE(sock.stat().st_mode) == 0o600, sock.stat()
-            assert len(str(sock)) < 104, sock
-            # the successor's first snapshot has not landed: the bodies wait
-            pp._affinity_snap["at"] = float("-inf")
-            started = time.monotonic()
-            PinProxy(certdir=certdir, pin_token_provider=lambda: None
-                     ).release_listener()
-            assert time.monotonic() - started < 2, "the carry held up the release"
-            assert pp._affinity_carry == {"sent": 3, "landed": 0}, pp._affinity_carry
-            # the predecessor is gone: what is left is a new process's own
-            # tables, its token for the slot the rotated one, and a capture of
-            # its own for `C`
-            pp._affinity_last.clear()
-            pp._affinity_idents.clear()
-            pp._affinity_idents["tok-A2"] = self.IDENT
-            pp._affinity_kept[self.IDENT] = (
-                "tok-A2", *pp._affinity_kept[self.IDENT][1:])
-            for session in "HFC":
-                pp._affinity[session] = ("tok-A2", time.monotonic() - 3400)
-            own = [[], b"own", 3600.0, 22500, time.monotonic(), 0, None,
-                   "/v1/messages", "tok-A2", "full", None, None]
-            pp._affinity_last["C"] = own
-            pp._affinity_snap["at"] = time.monotonic()
-            end = time.monotonic() + 5
-            # the sender starts after the count moves, on the carry thread
-            while ((pp._affinity_carry["landed"] < 2
-                    or getattr(succ, "_keepalive_thread", None) is None)
-                   and time.monotonic() < end):
-                time.sleep(0.02)
-            assert pp._affinity_carry == {"sent": 3, "landed": 2}, pp._affinity_carry
-            assert pp._affinity_last["C"] is own, "its own capture lost"
-            assert not sock.exists(), "the carry socket outlived the carry"
-            for session, form in (("H", "held"), ("F", "full")):
-                e = pp._affinity_last[session]
-                assert e[9] == form and e[8] == "tok-A2", (session, e[8], e[9])
-                assert 3399 < time.monotonic() - e[4] < 3430, "the idle clock"
-                assert (e[10] is not None and e[10].ready()) == (form == "held")
-                assert not any(k.lower() == "authorization" for k, _ in e[0])
-                assert {v for k, v in e[0] if k.lower() == "x-api-key"} <= {""}
-            assert succ._keepalive_thread.is_alive(), "no sender for the bodies"
-            succ._keepalive_tick()
-            assert len(up.bodies_seen) == 2, "one ping for each carried body"
-            held, full = sorted(up.bodies_seen, key=lambda b: b'"thread"' not in b)
-            assert json.loads(held)["thread"] == {"type": "create"}
-            assert marker.encode() in held and (marker + "F").encode() in full
-            assert json.loads(full)["max_tokens"] == 0
-            creds = sorted(map(self._creds, up.heads_seen), key=len)
-            assert creds == [{"authorization": "Bearer tok-A2"},
-                             {"authorization": "Bearer tok-A2",
-                              "x-api-key": "tok-A2"}], (
-                "the ping is on the successor's token, as the client sent it", creds)
-            assert self._health(certdir)["carry"] == {"sent": 3, "landed": 2}
-            succ._trace_tick_stop.set()
-            succ._keepalive_thread.join(5)
-        roots = {tree, certdir}
-        if str(Path.home()).startswith(tempfile.gettempdir()):
-            roots.add(Path.home())  # the suite runs under a scratch HOME
-        for root in roots:
-            for f in root.rglob("*"):
-                assert not f.is_file() or marker.encode() not in f.read_bytes(), (
-                    "the conversation was written to", f)
-        assert not any(marker in l for l in seen.logs), "the conversation was logged"
-        assert any("carried 3 kept" in l for l in seen.logs), seen.logs
-
-    def case_a_carried_body_lands_only_where_the_successor_can_ping_it(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        self._armed(monkeypatch, certdir, forms=("full",))
-        (line,) = pp._carry_lines()
-        row = json.loads(line)
-        pp._affinity_last.clear()
-        gone = dict(row, i=["9", "gone@example.com"])
-        cold = dict(row, w=row["w"] - 4000)
-        elsewhere = dict(row, i=["2", self.EMAIL.format("2")])
-        for why, r in (("a slot the successor does not keep", gone),
-                       ("a body past its ttl", cold),
-                       ("a session bound to another slot", elsewhere)):
-            assert pp._carry_land([r]) == 0 and not pp._affinity_last, why
-        del pp._affinity["S"]
-        assert pp._carry_land([row]) == 0, "a session the successor never bound"
-        pp._affinity["S"] = ("tok-A", time.monotonic())
-        assert pp._carry_land([row, {"junk": 1}]) == 1
-        assert pp._affinity_last["S"][8] == "tok-A"
-
-    def case_an_unreachable_or_stalled_successor_does_not_hold_up_the_release(
-            self, monkeypatch, certdir, short_certdir):
-        from cswap_pin import proxy as pp
-        from cswap_pin.proxy import PinProxy
-        certdir = short_certdir()
-        self._armed(monkeypatch, certdir, forms=("full",),
-                    body=self._body(pad=1500000))
-        monkeypatch.setattr(pp, "_CARRY_OUT_S", 0.5)
-        end = time.monotonic() + 3  # the request's pin, stopped, ends its listener
-        while list(certdir.glob(".carry-*.sock")) and time.monotonic() < end:
-            time.sleep(0.02)
-        dead = socket.socket(socket.AF_UNIX)  # a successor that died: its file stays
-        dead.bind(str(certdir / ".carry-1.sock"))
-        dead.close()
-        started = time.monotonic()
-        PinProxy(certdir=certdir, pin_token_provider=lambda: None
-                 ).release_listener()
-        assert time.monotonic() - started < 1, "a dead socket held up the release"
-        (certdir / ".carry-1.sock").unlink()
-        stuck = socket.socket(socket.AF_UNIX)  # listens, never reads
-        stuck.bind(str(certdir / ".carry-2.sock"))
-        stuck.listen(1)
-        try:
-            proxy = PinProxy(certdir=certdir, pin_token_provider=lambda: None)
-            started = time.monotonic()
-            proxy.release_listener()
-            assert time.monotonic() - started < 3, "a stalled successor held it up"
-        finally:
-            stuck.close()
-        assert proxy._stop and pp._affinity_carry["sent"] == 0
-
-    @staticmethod
-    def _carry_sink(certdir, pid, mtime=None):
-        """A stand-in successor: listens on `.carry-<pid>.sock` and collects
-        the lines one connection sends. Returns (listener, lines, thread)."""
-        path = certdir / f".carry-{pid}.sock"
-        srv = socket.socket(socket.AF_UNIX)
-        srv.bind(str(path))
-        srv.listen(1)
-        if mtime is not None:
-            os.utime(path, (mtime, mtime))
-        got = []
-
-        def serve():
             try:
-                conn = srv.accept()[0]
-            except OSError:
-                return
-            with conn, conn.makefile("rb") as f:
-                got.extend(f)
-
-        t = threading.Thread(target=serve, daemon=True)
-        t.start()
-        return srv, got, t
-
-    def case_a_deploy_carries_the_bodies_across_both_handovers(
-            self, monkeypatch, certdir, short_certdir):
-        """A fleet deploy is two handovers. The holder ask: gen1 releases its
-        listener to gen2, which the holder spawned and which has bound its carry
-        socket. Then gen2's watchdog finds the holder on old code, retires it,
-        and is an orphan: the hand-down arm releases BEFORE its successor
-        exists, so nobody listens until `_spawn_daemon` returns. It carries
-        then, to the process it spawned, and a sender tick that falls in the
-        spawn's wait (a minute apart) must not drop the bodies first."""
-        from cswap_pin import proxy as pp
-        from cswap_pin.proxy import PinProxy
-        certdir = short_certdir()
-        self._armed(monkeypatch, certdir, forms=("full",))
-        for env in (pp._HELD_BY_ENV, pp._SELF_HEAL_ENV):
-            monkeypatch.delenv(env, raising=False)
-        monkeypatch.setattr(pp, "_retire_stale_holder", lambda *a, **k: False)
-        order, gen3 = [], {}
-
-        def spawn(account_num, email, cdir, listen_fd=None):
-            order.append("spawn")
-            gen2._keepalive_tick()
-            gen3["held"] = "S" in pp._affinity_last
-            gen3["sink"] = self._carry_sink(cdir, 424242)
-            pp.write_daemon_state(cdir, 1234, 424242, pp._OWN_FINGERPRINT,
-                                  ungated=True)
-            return 1234
-
-        with self._pair(certdir, started=True) as (gen2, _):
-            release = gen2.release_listener
-            gen2.release_listener = lambda hand_down=False: (
-                order.append("release"), release(hand_down))[1]
-            pp._affinity_snap["at"] = float("-inf")  # gen2 lands only when told
-            PinProxy(certdir=certdir, pin_token_provider=lambda: None
-                     ).release_listener()  # gen1, asked by the holder
-            pp._affinity_last.clear()  # gen1 is gone: gen2 lands what it sent
-            pp._affinity_snap["at"] = time.monotonic()
-            end = time.monotonic() + 5
-            while not pp._affinity_carry["landed"] and time.monotonic() < end:
-                time.sleep(0.02)
-            assert pp._affinity_carry == {"sent": 1, "landed": 1}, pp._affinity_carry
-            assert "S" in pp._affinity_last
-            monkeypatch.setattr(pp, "_spawn_daemon", spawn)
-            pp._watch_own_code(
-                gen2, "1", self.EMAIL.format("1"), certdir, threading.Event(),
-                lambda *a: None, interval=0.01, _own_fingerprint="never-matches")
-            with contextlib.suppress(OSError, TypeError):
-                os.close(gen2._handed_fd)  # the fd a real successor inherits
-            srv, got, t = gen3["sink"]
-            t.join(5)
-            srv.close()
-            assert order == ["release", "spawn"], order
-            assert gen3["held"], "a tick in the spawn's wait dropped the bodies"
-            assert len(got) == 1 and json.loads(got[0])["s"] == "S", (
-                "the hand-down arm carried nothing to its successor", got)
-            assert pp._affinity_carry == {"sent": 2, "landed": 1}, pp._affinity_carry
-            gen2._keepalive_tick()
-            assert not pp._affinity_last, "bodies kept once the carry is over"
-
-    def case_a_failed_spawn_owes_nothing_so_a_later_switch_off_still_clears(
-            self, monkeypatch, certdir):
-        """The hand-down arm marks the bodies owed to the successor it is about
-        to spawn. When that spawn fails the daemon resumes serving with nothing
-        owed: left set, a switch-off hit the owed branch of every tick and the
-        sender never cleared the bodies nor ended."""
-        from cswap_pin import proxy as pp
-        seen = self._armed(monkeypatch, certdir, forms=("full",))
-        for env in (pp._HELD_BY_ENV, pp._SELF_HEAL_ENV):
-            monkeypatch.delenv(env, raising=False)
-        monkeypatch.setattr(pp, "_retire_stale_holder", lambda *a, **k: False)
-        monkeypatch.setattr(pp, "_spawn_daemon", lambda *a, **k: None)
-        with self._pair(certdir, started=True) as (proxy, _):
-            pp._watch_own_code(
-                proxy, "1", self.EMAIL.format("1"), certdir, threading.Event(),
-                lambda *a: None, interval=0.01, _own_fingerprint="never-matches")
-            assert not proxy._stop and "S" in pp._affinity_last, (
-                "premise: the failed spawn resumed serving with its bodies")
-            seen.loaded.cache_aware = False
-            pp._AFFINITY_CACHE.clear()
-            assert proxy._keepalive_tick() is False, "the sender never ends"
-            assert not pp._affinity_last, "a stale debt kept the bodies up"
-
-    def case_a_released_process_takes_no_carry_and_a_sender_picks_its_target(
-            self, monkeypatch, certdir, short_certdir):
-        """A process that released its listener is no longer the server, and
-        one that listened for five minutes on its carry socket was a target a
-        later handover could hand the bodies to. The sender goes to the
-        process `proxy.json` names, else the newest socket, never the first
-        of the sorted names."""
-        from cswap_pin import proxy as pp
-        certdir = short_certdir()
-        self._armed(monkeypatch, certdir, forms=("full",))
-        with self._pair(certdir, started=True) as (draining, _):
-            sock = draining._carry_in_path
-            assert sock.exists()
-            draining.release_listener()
-            assert not sock.exists(), "a released process kept its carry socket"
-            probe = socket.socket(socket.AF_UNIX)
-            with pytest.raises(OSError):
-                probe.connect(str(sock))
-            probe.close()
-        for named, want in ((None, 222), (111, 111)):
-            if named:
-                pp.write_daemon_state(certdir, 1234, named, "fp", ungated=True)
-            sinks = {pid: self._carry_sink(certdir, pid, time.time() - age)
-                     for pid, age in ((111, 60), (222, 0))}
-            try:
-                assert pp._carry_out(certdir) == 1
-                sinks[want][2].join(5)
-                assert [len(sinks[p][1]) for p in sinks] == [
-                    int(p == want) for p in sinks], (named, sinks)
+                assert _request_through_proxy(
+                    proxy.port, certdir / "ca.pem", "/v1/messages", body_out=got,
+                    body=self._body(), **self._call("S")) == 200
             finally:
-                for pid, (srv, _, _) in sinks.items():
-                    srv.close()
-                    (certdir / f".carry-{pid}.sock").unlink(missing_ok=True)
+                proxy.stop()
+                up.stop()
+            assert got == [want], frame
 
-    def case_a_carried_body_is_decoded_outside_the_affinity_lock(
+    def case_an_armed_request_keeps_the_clients_accept_encoding(
             self, monkeypatch, certdir):
-        """The request path waits on `_affinity_lock`: turning up to 256 MB of
-        rows back into bytes under it stalls every request for as long."""
-        from cswap_pin import proxy as pp
-        self._armed(monkeypatch, certdir, forms=("full",))
-        (line,) = pp._carry_lines()
-        pp._affinity_last.clear()
-        held, real = [], pp._carry_bytes
-        monkeypatch.setattr(pp, "_carry_bytes", lambda s: (
-            held.append(pp._affinity_lock.locked()), real(s))[1])
-        assert pp._carry_land([json.loads(line)]) == 1
-        assert held == [False], held
+        """The pin asks the upstream for no encoding of its own."""
+        self._wire(monkeypatch, certdir)
+        self._send(certdir, [self._call("S", **{"accept-encoding": "gzip"})],
+                   body=self._body(pad=100))
+        assert "accept-encoding: gzip" in self.heads[-1].lower(), self.heads[-1]
 
-    def case_a_slot_is_refused_as_not_kept_only_once_the_session_is_due(
+    def case_a_session_whose_slot_is_dropped_is_rebound_to_the_live_account(
             self, monkeypatch, certdir):
-        """The due rule asks `slot_kept` before idle, so the counter held every
-        tick of a session on a slot that is not kept (78 on one host, none of
-        them readable as a session that needed a ping). Only a session that is
-        otherwise due is refused as not kept, and `daemon.log` says which slot
-        and why, once, with no session in the line."""
-        from cswap_pin import proxy as pp
-        ident = self.IDENT
-        refused = {"its slot is not kept": 1}
-        for make, slot, why in (
-                (lambda: (pp._affinity_kept.pop(ident),
-                          pp._affinity_why.update(
-                              {ident: "at its keep bar, 90%"})),
-                 "1", "at its keep bar, 90%"),
-                (lambda: pp._affinity_rest.update(
-                    {ident: time.monotonic() + 99}), "1", "resting"),
-                (lambda: pp._affinity_kept.update(
-                    {ident: ("tok-A", 1, 90.0, None, 10.0)}), "1",
-                 "expiry buffer"),
-                (lambda: pp._affinity_idents.clear(), "?", "no slot")):
-            seen = self._armed(monkeypatch, certdir, forms=("full",))
-            make()
-            self._age(100)
-            with self._pair(certdir) as (proxy, up):
-                proxy._keepalive_tick()
-                assert pp._affinity_pings["refused"] == {}, (
-                    why, "a session that is not due was counted")
-                assert not [l for l in seen.logs if "is not kept" in l], seen.logs
-                self._age(3400)
-                proxy._keepalive_tick()
-                proxy._keepalive_tick()
-            assert pp._affinity_pings["refused"] == refused, (
-                why, pp._affinity_pings)
-            (line,) = [l for l in seen.logs if "is not kept" in l]
-            assert f"slot {slot} is not kept" in line and why in line, line
-            assert up.bodies_seen == [] and "session S" not in line
-        # A session whose pings are spent, or whose prefix is too small, needs
-        # no ping on any slot: it keeps its own reason, and the slot is never
-        # named for it (the keep-alive rule asks the slot first; this asks last).
-        for field, value, reason in (
-                (5, 2, "pings since its last request are spent"),
-                (3, 100, "its prefix is too small to pay")):
-            seen = self._armed(monkeypatch, certdir, forms=("full",))
-            pp._affinity_kept.pop(self.IDENT)
-            self._age(3400)
-            pp._affinity_last["S"][field] = value
-            with self._pair(certdir) as (proxy, up):
-                proxy._keepalive_tick()
-            assert pp._affinity_pings["refused"] == {reason: 1}, (
-                reason, pp._affinity_pings)
-            assert not [l for l in seen.logs if "is not kept" in l], seen.logs
-
-    def case_a_body_sent_on_another_slot_than_the_binding_is_not_pinged(
-            self, monkeypatch, certdir):
-        """A request that moves the session to a slot that is not kept leaves
-        its body's cache on the old slot: a ping would write the whole prefix
-        on an account that never held it. The pick does not judge it; the
-        sender does, on the bearer the body went out on."""
         from cswap_pin import proxy as pp
         other = [("Authorization", "Bearer tok-B"),
                  ("x-claude-code-session-id", "S")]
-        self._armed(monkeypatch, certdir)
+        self._wire(monkeypatch, certdir)
+        self._send(certdir, [("tok-A", "S")])
         assert pp._affinity_pick(certdir, other)[0] == "tok-A", "kept"
-        assert "S" in pp._affinity_last and pp._affinity["S"][0] == "tok-A"
-        gone = pp._affinity_kept.pop(self.IDENT)  # a reply read it at its bar
+        assert pp._affinity["S"][0] == "tok-A"
+        del pp._affinity_kept[self.IDENT]  # a reply read it at its bar
         assert pp._affinity_pick(certdir, other) is None
         assert pp._affinity["S"][0] == "tok-B", "rebound to the live account"
-        assert "S" in pp._affinity_last, "the pick judged a body it did not own"
-        self._age(3400)
-        pp._affinity["S"] = ("tok-B", time.monotonic() - 3400)
-        pp._affinity_kept[self.IDENT] = gone
-        with self._pair(certdir) as (proxy, up):
-            proxy._keepalive_tick()
-        assert up.bodies_seen == [], "a ping wrote the prefix on slot 2"
-        assert pp._affinity_pings["refused"] == {
-            "sent on another account": 1}, pp._affinity_pings
-        assert "S" not in pp._affinity_last, "it would be asked every tick"
 
-    def case_a_body_sent_on_the_clients_bearer_is_not_pinged_on_the_bound_slot(
+    def case_a_request_under_a_stale_snapshot_leaves_the_binding(
             self, monkeypatch, certdir):
-        """A stale snapshot (or a client token it has not seen) sends the
-        request on the CLIENT's bearer and leaves the binding where it was; the
-        body's cache is on the client's account. A ping on the binding's
-        stored token would write it whole on an account that never held it.
-        The same account under a rotated token is the same cache."""
+        """A stale snapshot sends the request on the CLIENT's bearer and leaves the
+        binding where it was."""
         from cswap_pin import proxy as pp
-        usage = {"cache_read_input_tokens": 30000,
-                 "cache_creation_input_tokens": 0}
-
-        def stale_send(bearer, stale=True):
-            self._wire(monkeypatch, certdir)
-            monkeypatch.setattr(pp, "_KEEPALIVE_FORMS", frozenset({"full"}))
-            self._send(certdir, [("tok-A", "P")])  # a snapshot to rule on
-            pp._affinity_idents["tok-A2"] = self.IDENT  # slot 1, rotated
-            self._seed("S", "tok-A")
-            with monkeypatch.context() as m:
-                if stale:  # the client's bearer goes out
-                    pp._affinity_snap["at"] = float("-inf")
-                    m.setattr(pp, "_affinity_kick", lambda *a: None)
-                self._send(certdir, [dict(self._call("S"), bearer=bearer)],
-                           body=self._body(pad=90000))
-            assert pp._affinity["S"][0] == "tok-A", "the binding moved"
-            assert pp._affinity_last["S"][8] == (bearer if stale else "tok-A")
-            self._age(3400)
-            pp._affinity_snap["at"] = time.monotonic()
-
-        stale_send("tok-B")
-        with self._pair(certdir, reply=self._reply(usage)) as (proxy, up):
-            got = proxy._keepalive_ping("S", force_form=True)
-        assert got["refused"] == "sent on another account" and got["status"] is None
-        assert up.bodies_seen == [], "pinged an account that never held it"
-        assert "S" not in pp._affinity_last, "kept to be asked again"
-        stale_send("tok-B")
-        with self._pair(certdir, reply=self._reply(usage)) as (proxy, up):
-            proxy._keepalive_tick()
-        assert up.bodies_seen == [], "the tick pinged an account that never held it"
-        assert pp._affinity_pings == {
-            "sent": 0, "hit": 0, "refused": {"sent on another account": 1}}, (
-                pp._affinity_pings)
-        assert "S" not in pp._affinity_last
-        for bearer, stale, what in (
-                ("tok-A2", True, "the same slot under a rotated token"),
-                ("tok-B", False, "the kept slot's stored token")):
-            stale_send(bearer, stale)
-            with self._pair(certdir, reply=self._reply(usage)) as (proxy, up):
-                proxy._keepalive_tick()
-            assert len(up.bodies_seen) == 1 and up.seen_auth == "Bearer tok-A", (
-                f"{what} holds the same cache")
-            assert pp._affinity_pings["refused"] == {}
-
-    def case_a_ping_moves_its_session_to_the_end_of_the_bounded_table(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-        self._armed(monkeypatch, certdir)
-        pp._affinity["T"] = ("tok-A", time.monotonic())
-        with self._pair(certdir, reply=self._reply({})) as (proxy, up):
-            proxy._keepalive_tick()
-        assert len(up.bodies_seen) == 1
-        assert list(pp._affinity) == ["T", "S"], (
-            "a ping renewed the clock but not the place in the table",
-            list(pp._affinity))
+        self._wire(monkeypatch, certdir)
+        self._send(certdir, [("tok-A", "P")])  # a snapshot to rule on
+        self._seed("S", "tok-A")
+        pp._affinity_snap["at"] = float("-inf")
+        monkeypatch.setattr(pp, "_affinity_kick", lambda *a: None)
+        _, auths = self._send(certdir, [("tok-B", "S")])
+        assert auths == ["Bearer tok-B"], auths
+        assert pp._affinity["S"][0] == "tok-A", "the binding moved"
 
     def case_health_answers_when_the_report_cannot_be_built(
             self, monkeypatch, certdir):
@@ -33336,32 +31310,13 @@ class TestSessionAffinityOnMessages:
         self._wire(monkeypatch, certdir)
         pp._affinity_idents["tok-A"] = self.IDENT
         pp._affinity["S"] = ("tok-A", time.monotonic())
-        pp._affinity_last["S"] = [[], b""]  # a row the report cannot read
+
+        def unreadable(ident, now):
+            raise ValueError("a row the report cannot read")
+
+        monkeypatch.setattr(pp, "_affinity_slot_kept", unreadable)
         got = self._health(certdir)
         assert got["armed"] is True and got["slots"] == {}, got
-        assert set(got["pings"]) == {"sent", "refused", "hit", "cost",
-                                     "forms"}, got
-
-    def case_a_thread_that_cannot_start_does_not_fail_the_request(
-            self, monkeypatch, certdir):
-        from cswap_pin import proxy as pp
-
-        real_start = threading.Thread.start
-
-        def start(self):  # the sender's thread only: the pin needs its own
-            if getattr(self._target, "__name__", "") == "_keepalive_loop":
-                raise RuntimeError("can't start new thread")
-            real_start(self)
-
-        self._wire(monkeypatch, certdir)
-        with self._pair(certdir, started=True) as (proxy, up):
-            with monkeypatch.context() as m:
-                m.setattr(threading.Thread, "start", start)
-                status = _request_through_proxy(
-                    proxy.port, certdir / "ca.pem", "/v1/messages",
-                    body=self._body(pad=90000), **self._call("S"))
-        assert status == 200 and "S" in pp._affinity_last
-        assert getattr(proxy, "_keepalive_thread", None) is None
 
     def case_the_session_table_is_bounded(self, monkeypatch, certdir):
         from cswap_pin import proxy as pp
