@@ -4006,12 +4006,10 @@ _affinity_declined: dict[str, tuple] = {}
 # (slot, email) -> monotonic time until which a slot that refused is not kept
 _affinity_rest: dict[tuple, float] = {}
 # when the current rebuild started (`tried`: its identity), when the landed
-# snapshot's read started (`at`), whether one is running, how many
-# abandoned ones have still not returned, and the engine's record a switch by
-# hand was last read against (`hand`: `_state_file_switch`)
+# snapshot's read started (`at`), whether one is running, and how many
+# abandoned ones have still not returned
 _affinity_snap = {"tried": -math.inf, "at": -math.inf, "busy": False,
-                  "stuck": 0, "failures": 0, "ms": None, "switch": None,
-                  "hand": None}
+                  "stuck": 0, "failures": 0, "ms": None, "switch": None}
 # (slot, code) -> (monotonic time of its last lifecycle line, take-backs
 # folded into the next one)
 _affinity_logged: dict[tuple, tuple] = {}
@@ -4063,27 +4061,39 @@ def _row_has_no_5h_key(last_good) -> bool:
     return isinstance(last_good, dict) and "five_hour" not in last_good
 
 
-def _state_file_switch(sw) -> "tuple[str, object] | None":
+def _state_file_switch(sw) -> "tuple | None":
     """`last_engine_switch` for a cswap without it: (target slot, trigger) of
     the latest switch, or None. Its engine's state file records the engine's
-    own switches only, the early move as `consume-first` (the pick's
-    `expiring-window`). Every switch writes the roster's `activeAccountNumber`
-    and a `/login` does not, so an active account that record does not name
-    was switched to by hand or by the pin: `manual`. So was the way back to
-    the record's own slot, until the engine records another switch."""
-    # the roster first: the engine switches before it records, and a read
-    # between the two says `manual`
-    active = (sw._get_sequence_data() or {}).get("activeAccountNumber")
+    own switches, the early move as `consume-first` (the pick's
+    `expiring-window`), and in `engineAccount` the account it last landed on
+    or accepted from a `/login`. An active account other than that one (without
+    it, other than `lastSwitchTo`) was switched to by hand or by the pin:
+    `manual`. So was the way back to it, until the state file records another
+    switch or account; a `manual` answer carries that record as a third item."""
+    # the state file first: a switch writes the roster before it, so a read
+    # between the two pairs the old record with the new roster, which the next
+    # rebuild clears
+    # shortcut: an accepted `/login` writes in the other order, so a read
+    # between its two writes says `manual` and is carried on; upgrade when
+    # cswap records a switch by hand itself
     state = _read_json(Path(sw.backup_dir) / "autoswitch_state.json") or {}
+    data = sw._get_sequence_data() or {}
+    active = data.get("activeAccountNumber")
     to, trigger = state.get("lastSwitchTo"), state.get("leftTrigger")
     named = isinstance(to, (str, int))
     if active is not None:
-        record = (to, state.get("lastSwitchAt"))
-        if (not named or str(to) != str(active)
-                or _affinity_snap["hand"] == record):
-            # in memory only: a daemon restart forgets the way back
-            _affinity_snap["hand"] = record
-            return str(active), "manual"
+        entry, at = state.get("engineAccount"), state.get("lastSwitchAt")
+        if isinstance(entry, list) and entry[2:] == [at]:
+            row = (data.get("accounts") or {}).get(str(active)) or {}
+            by_hand = entry[:2] != [row.get("email"),
+                                    row.get("organizationUuid") or ""]
+        else:
+            by_hand = not named or str(to) != str(active)
+        record = (to, at, entry)
+        # the landed switch, so a daemon restart forgets the way back
+        landed = _affinity_snap["switch"]
+        if by_hand or (landed and landed[1:] == ("manual", record)):
+            return str(active), "manual", record
     if not named:
         return None
     return str(to), "expiring-window" if trigger == "consume-first" else trigger
@@ -4128,8 +4138,9 @@ def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
                 "is_account_disabled": (sw, "no slot disabled"),
                 "proactive_switch_bar_pct": (require("autoswitch"),
                                              "the threshold as the bar"),
-                "last_engine_switch": (require("autoswitch"),
-                                       "the engine's state file"),
+                "last_engine_switch": (
+                    require("autoswitch"),
+                    "the engine's state file and the roster"),
                 "PRIMARY_WALL_PCT": (require("autoswitch"),
                                      "99% under dynamic"),
                 "parse_reset_ts": (require("poll_policy"),

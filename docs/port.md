@@ -171,10 +171,12 @@ its slot reaches that bar. A switch for an `expiring-window`, one away from an
 `overloaded` account or one made by hand moves it to the target. In a cswap
 without `last_engine_switch` the pin reads the engine's
 `autoswitch_state.json`, where that first move is named `consume-first` and a
-switch made by hand or by the pin is not recorded there. The pin reads it from
-the account cswap records as active (`activeAccountNumber` in `sequence.json`,
-which a `/login` does not write), and takes a switch by hand back to the
-engine's last target as one too, until the engine switches again or the daemon
+switch made by hand or by the pin is not recorded. The pin sees one when the
+account cswap records as active (in `sequence.json`) is not the one that file
+holds as the engine's (`engineAccount`, else `lastSwitchTo`). A `/login`
+reaches `sequence.json` only once the engine accepts it, and then
+`engineAccount` too. A switch by hand back to the engine's account counts as
+well, until the engine records another switch or account, or the daemon
 restarts.
 
 It is armed by cswap, not by a file here: `autoswitch.strategy` is `dynamic`

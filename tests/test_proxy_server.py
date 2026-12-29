@@ -29363,7 +29363,7 @@ class TestSessionAffinityOnMessages:
         (certdir / pp._AFFINITY_CARRY_FILE).unlink(missing_ok=True)
         pp._affinity_snap.update(
             tried=float("-inf"), at=float("-inf"), busy=False, stuck=0,
-            failures=0, ms=None, switch=None, hand=None)
+            failures=0, ms=None, switch=None)
         # ARMED BY CSWAP'S SETTINGS: dynamic + cacheAware. The CI host's
         # claude-swap turns `dynamic` into `best`, so the loaded settings and
         # the pin's reader are faked; `seen.loaded` is what a case flips.
@@ -30044,7 +30044,8 @@ class TestSessionAffinityOnMessages:
                 ("account_policies", "the global bar for every slot"),
                 ("is_account_disabled", "no slot disabled"),
                 ("parse_reset_ts", "no window roll known"),
-                ("last_engine_switch", "the engine's state file"),
+                ("last_engine_switch",
+                 "the engine's state file and the roster"),
                 ("PRIMARY_WALL_PCT", "99% under dynamic")):
             assert f"{hook} (falls back to {fallback})" in line, line
         assert "proactive_switch_bar_pct" not in line, line
@@ -30216,32 +30217,58 @@ class TestSessionAffinityOnMessages:
 
     def case_a_host_without_the_switch_hook_reads_a_hand_switch_off_the_roster(
             self, monkeypatch, certdir):
-        """Such a cswap records only its engine's switches. Every switch writes
-        the roster's `activeAccountNumber` and a `/login` does not, so an
-        active account the engine's record does not name was switched to by
-        hand, and so was the way back from it. A `/login` moves nothing: the
-        client's slot is not the recorded one."""
+        """Such a cswap records only its engine's switches. An active account
+        other than the one the engine's record holds (`engineAccount`, else
+        `lastSwitchTo`) was switched to by hand, and so was the way back from
+        it. A `/login` the engine accepted rewrites `engineAccount`, and one it
+        did not accept leaves the roster alone: neither moves anything."""
         from claude_swap import autoswitch
         from cswap_pin import proxy as pp
 
         seen = self._wire(monkeypatch, certdir)
         monkeypatch.delattr(autoswitch, "last_engine_switch")
         sw = pp.require("switcher").ClaudeAccountSwitcher()
-        accounts = sw._get_sequence_data()["accounts"]
+        # slots 1 and 2 differ by their organization alone
+        rows = {"1": {"email": "a@x"},
+                "2": {"email": "a@x", "organizationUuid": "org-2"},
+                "3": {"email": "c@x", "organizationUuid": ""}}
+        roster = {"accounts": rows}
+        # the engine's next write, landing right after the pin's next read
+        race = []
+
+        def read(value):
+            if race:
+                race.pop()()
+            return value
+
+        sw._get_sequence_data = lambda: read(dict(roster))
+        real_read = pp._read_json
         state = certdir / "autoswitch_state.json"
+        monkeypatch.setattr(pp, "_read_json", lambda path: (
+            read(real_read(path)) if Path(path) == state else real_read(path)))
         state.unlink(missing_ok=True)
 
-        def engine(to, trigger, at):  # the file as the engine writes it
-            state.write_text(json.dumps({
-                "lastSwitchTo": str(to), "lastSwitchFrom": 3 - to,
-                "lastSwitchAt": at, "leftTrigger": trigger}))
+        def identity(slot, at):
+            row = rows[str(slot)]
+            return [row["email"], row.get("organizationUuid", ""), at]
 
-        def ask(active, on, client, line=None):
+        def engine(to, trigger, at, account=True):  # as the engine writes it
+            rec = {"lastSwitchTo": str(to), "lastSwitchFrom": 3 - to,
+                   "lastSwitchAt": at, "leftTrigger": trigger}
+            if account:
+                rec["engineAccount"] = identity(to, at)
+            state.write_text(json.dumps(rec))
+
+        def login(slot):  # accepted: the account is rewritten, no switch is
+            rec = json.loads(state.read_text())
+            rec["engineAccount"] = identity(slot, rec["lastSwitchAt"])
+            state.write_text(json.dumps(rec))
+
+        def ask(active, on, client, line=None, accounts=rows):
             """A warm conversation on ``on`` whose client now sends
             ``client``: the bearer it goes out on. ``line``: what the one
             decline line says, None for no decline."""
-            sw._get_sequence_data = lambda: {
-                "accounts": accounts, "activeAccountNumber": active}
+            roster.update(activeAccountNumber=active, accounts=accounts)
             pp._affinity_snap["tried"] = float("-inf")
             pp._affinity_declined.clear()
             seen.logs.clear()
@@ -30252,30 +30279,77 @@ class TestSessionAffinityOnMessages:
                 else not lines, seen.logs
             return auths[-1].removeprefix("Bearer ")
 
+        def rebuild(active, started):
+            """A rebuild run directly; one that is not `tried` is abandoned."""
+            roster["activeAccountNumber"] = active
+            pp._affinity_snap["tried"] = max(started, 0.0)
+            pp._affinity_rebuild(90.0, "dynamic", started)
+
+        hand2 = "a hand switch moved to slot 2"
         # by hand, the engine never having switched
-        assert ask(2, "tok-A", "tok-B",
-                   "a hand switch moved to slot 2") == "tok-B"
-        # a `/login` into slot 2, then the way back
+        assert ask(2, "tok-A", "tok-B", hand2) == "tok-B"
+        # a `/login` into slot 2 nobody accepted, then the way back
         assert ask(1, "tok-A", "tok-B") == "tok-A"
         assert ask(1, "tok-A", "tok-A") == "tok-A"
         # by hand off the engine's slot, and by hand back to it
         engine(1, "at-limit", 100.0)
-        assert ask(2, "tok-A", "tok-B",
-                   "a hand switch moved to slot 2") == "tok-B"
+        assert ask(2, "tok-A", "tok-B", hand2) == "tok-B"
         assert ask(1, "tok-B", "tok-A",
                    "a hand switch moved to slot 1") == "tok-A"
-        # the engine's next record ends it: its own moves rule again
-        engine(2, "at-limit", 200.0)
+        # an accepted `/login`
+        engine(1, "at-limit", 200.0)
+        assert ask(1, "tok-A", "tok-A") == "tok-A"
+        login(2)
+        assert ask(2, "tok-A", "tok-B") == "tok-A"
+        # and one after a hand switch, which it ends
+        engine(1, "at-limit", 300.0)
+        assert ask(3, "tok-A", "tok-B") == "tok-A"
+        assert pp._affinity_snap["switch"][:2] == ("3", "manual")
+        login(2)
+        assert ask(2, "tok-A", "tok-B") == "tok-A"
+        # `swap` or `move` renumbers the engine's account: it did not change
+        engine(1, "at-limit", 400.0)
+        assert ask(2, "tok-A", "tok-B",
+                   accounts={**rows, "1": rows["2"], "2": rows["1"]}) == "tok-A"
+        # the engine's next record ends a hand switch
+        engine(1, "at-limit", 500.0)
+        assert ask(2, "tok-A", "tok-B", hand2) == "tok-B"
+        engine(2, "at-limit", 600.0)
         assert ask(2, "tok-A", "tok-B") == "tok-A"
         assert ask(2, "tok-A", "tok-A") == "tok-A"  # the way back stays
-        engine(2, "consume-first", 300.0)
+        engine(2, "consume-first", 700.0)
         assert ask(2, "tok-A", "tok-B",
                    "the engine moved to slot 2 for an expiring") == "tok-B"
-        # a `/login` while the roster and the engine's record agree
-        engine(1, "consume-first", 400.0)
-        assert ask(1, "tok-A", "tok-B") == "tok-A"
+        # no `engineAccount`, or one of another switch: by the numbers
+        engine(1, "at-limit", 800.0, account=False)
+        assert ask(2, "tok-A", "tok-B", hand2) == "tok-B"
+        assert ask(1, "tok-B", "tok-A",
+                   "a hand switch moved to slot 1") == "tok-A"
+        engine(1, "at-limit", 900.0)
+        rec = json.loads(state.read_text())
+        state.write_text(json.dumps(
+            {**rec, "engineAccount": identity(2, 850.0)}))
+        assert ask(2, "tok-A", "tok-B", hand2) == "tok-B"
+        # the engine switching as the pin reads latches nothing
+        engine(1, "at-limit", 1000.0)
+        assert ask(1, "tok-A", "tok-A") == "tok-A"
+
+        def switches():
+            roster["activeAccountNumber"] = 2
+            engine(2, "at-limit", 1100.0)
+
+        race.append(switches)
+        rebuild(1, 0.0)
+        assert not race
+        assert ask(2, "tok-A", "tok-B") == "tok-A"
+        assert pp._affinity_snap["switch"] == ("2", "at-limit")
+        # an abandoned rebuild leaves the landed switch as it was
+        pp._affinity_snap["stuck"] = 1
+        rebuild(1, -1.0)
+        assert pp._affinity_snap["switch"] == ("2", "at-limit")
+        assert ask(2, "tok-A", "tok-B") == "tok-A"
         # a cswap with the hook: its answer rules, not the roster
-        engine(1, "at-limit", 500.0)
+        engine(1, "at-limit", 1200.0)
         monkeypatch.setattr(autoswitch, "last_engine_switch",
                             lambda _dir: ("2", "at-limit"), raising=False)
         assert ask(2, "tok-A", "tok-B") == "tok-A"
