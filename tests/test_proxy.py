@@ -3,8 +3,8 @@
 The proxy MITMs api.anthropic.com and swaps the Authorization bearer to a
 pinned account's token, but ONLY on the Remote-Control and Artifact routes;
 inference (/v1/messages) and everything else must pass through untouched,
-except that armed session affinity (cswap's `dynamic` strategy with
-`cache_aware` on; off by default) keeps a warm session's /v1/messages on the
+except that armed session affinity (cswap's `dynamic` strategy)
+keeps a warm session's /v1/messages on the
 account it was on.
 """
 
@@ -37824,11 +37824,10 @@ class TestAClearOnASharedSettingsFileUnpinsOnlyThisMachine:
 
 
 class TestThePinsOwnSwitches:
-    """`switch_on` and `set_switch`: the three on/off settings the pin reads and
+    """`switch_on` and `set_switch`: the two on/off settings the pin reads and
     writes itself, through the host's generic file access only."""
 
-    KEYS = ("pin.desktopFollows", "pin.connectorsFollowPin",
-            "autoswitch.cacheAware", "pin.cacheAware")
+    KEYS = ("pin.desktopFollows", "pin.connectorsFollowPin")
 
     @staticmethod
     def _put(root, raw, name="settings.json"):
@@ -37870,48 +37869,6 @@ class TestThePinsOwnSwitches:
         self._put(tmp_path, {"pin": {name: value}})
         assert self._read(tmp_path, f"pin.{name}", caplog) == (False, [
             f"settings.json: pin.{name} {value!r} is not true or false; "
-            "using False"])
-
-    @pytest.mark.parametrize("value, on", [
-        (True, True), (False, False), ("true", True), (" ON ", True),
-        ("1", True), ("yes", True), ("off", False), ("no", False),
-        ("0", False), (None, False), (0, False), (1, True), ([], False),
-        (["x"], True)])
-    def test_cache_aware_reads_as_cswaps_loader_does(
-            self, tmp_path, caplog, value, on):
-        self._put(tmp_path, {"autoswitch": {"cacheAware": value}})
-        assert self._read(tmp_path, "autoswitch.cacheAware", caplog) == (on, [])
-
-    @pytest.mark.parametrize("key", ["autoswitch.cacheAware",
-                                     "pin.cacheAware"])
-    def test_an_unknown_word_for_cache_aware_is_off_and_said(
-            self, tmp_path, caplog, key):
-        self._put(tmp_path, {"autoswitch": {"cacheAware": "maybe"}})
-        assert self._read(tmp_path, key, caplog) == (
-            False, ["settings.json: autoswitch.cacheAware expects a boolean, "
-                    "got 'maybe'; using False"])
-
-    @pytest.mark.parametrize("new, old", [(False, True), (True, False)])
-    def test_the_new_cache_aware_name_wins_over_the_old_one(
-            self, tmp_path, caplog, new, old):
-        self._put(tmp_path, {"pin": {"cacheAware": new},
-                             "autoswitch": {"cacheAware": old}})
-        assert self._read(tmp_path, "pin.cacheAware", caplog) == (new, [])
-
-    @pytest.mark.parametrize("raw", [{}, {"pin": True}, {"pin": []},
-                                     {"pin": {"desktopFollows": False}}])
-    def test_the_old_cache_aware_name_is_read_while_the_new_is_absent(
-            self, tmp_path, caplog, raw):
-        self._put(tmp_path, {**raw, "autoswitch": {"cacheAware": "on"}})
-        assert self._read(tmp_path, "pin.cacheAware", caplog) == (True, [])
-
-    @pytest.mark.parametrize("value", ["yes", None])
-    def test_a_mistyped_new_cache_aware_name_does_not_fall_back(
-            self, tmp_path, caplog, value):
-        self._put(tmp_path, {"pin": {"cacheAware": value},
-                             "autoswitch": {"cacheAware": True}})
-        assert self._read(tmp_path, "pin.cacheAware", caplog) == (False, [
-            f"settings.json: pin.cacheAware {value!r} is not true or false; "
             "using False"])
 
     def test_one_mistyped_key_leaves_the_other_as_read(self, tmp_path, caplog):
@@ -37972,10 +37929,10 @@ class TestThePinsOwnSwitches:
         root = tmp_path / "data"
         root.mkdir()
         (root / "settings.json").symlink_to(target)
-        p.set_switch(root, "autoswitch.cacheAware", True)
+        p.set_switch(root, "pin.desktopFollows", True)
         assert (root / "settings.json").is_symlink()
-        assert json.loads(target.read_text())["autoswitch"] == {
-            "cacheAware": True}
+        assert json.loads(target.read_text())["pin"] == {
+            "desktopFollows": True}
 
     @pytest.mark.parametrize("raw", ["{not json", "[]"])
     def test_a_corrupt_file_raises_the_hosts_error_and_is_left_alone(
@@ -42144,9 +42101,7 @@ def test_the_host_has_every_hook_session_affinity_reads():
     fails. T3312: a cswap merge deleted `account_switch_thresholds`, the pin
     fell back to `dict()` for three weeks, and its test faked the hook on a
     SimpleNamespace. This one asks the installed claude-swap itself."""
-    import dataclasses
-
-    from claude_swap import models, poll_policy, switcher
+    from claude_swap import poll_policy, switcher
 
     host = switcher.ClaudeAccountSwitcher
     missing = [f"ClaudeAccountSwitcher.{n}" for n in (
@@ -42155,9 +42110,6 @@ def test_the_host_has_every_hook_session_affinity_reads():
         if not callable(getattr(host, n, None))]
     if not callable(getattr(poll_policy, "parse_reset_ts", None)):
         missing.append("poll_policy.parse_reset_ts")
-    if "threshold" not in {f.name for f in dataclasses.fields(
-            models.AccountPolicy)}:
-        missing.append("AccountPolicy.threshold")
     assert not missing, f"the host lacks what session affinity reads: {missing}"
 
 
@@ -42173,15 +42125,12 @@ def test_the_host_has_every_hook_session_affinity_reads():
 #         --with <claude-swap-checkout> \
 #         python -m pytest tests/ -p no:randomly -m needs_host_seam
 
-# `proactive_switch_bar_pct` and `last_engine_switch` are the fork's (#321), on
-# neither upstream/main nor the released host; the pin falls back to the
-# threshold (99% used under `dynamic`), and to the engine's state file, without
-# them.
+# `last_engine_switch` is the fork's (#321), on neither upstream/main nor the
+# released host; the pin falls back to the engine's state file without it.
 @pytest.mark.needs_host_seam
-def test_the_host_has_the_strategy_bar_hook():
+def test_the_host_has_the_last_switch_hook():
     from claude_swap import autoswitch
 
-    assert callable(getattr(autoswitch, "proactive_switch_bar_pct", None))
     assert callable(getattr(autoswitch, "last_engine_switch", None))
 
 

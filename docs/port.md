@@ -112,7 +112,7 @@ what no stage covers), as in
 `8451ms of it inside the pin (probe 8400ms, other 51ms)`. The route is logged
 without its query string or session id.
 
-**Session affinity (off by default).** When cswap switches the live account,
+**Session affinity (on under `dynamic`).** When cswap switches the live account,
 Claude Code's next request goes out on the new account's token and the prompt
 cache the session built on the old one is lost. With session affinity armed, a
 conversation whose last `/v1/messages` was within `autoswitch.cacheTtlSeconds`
@@ -128,9 +128,15 @@ both belong to a slot in your roster and to different
 ones. A new or cold conversation, a Console API key or an expired one is forwarded
 exactly as without it. A reply that shows a kept slot at or over its own
 limit takes the slot out at once, without waiting for the next snapshot. If the kept account answers 401, 403 or
-429, the pin takes that answer back before the client sees any of it, rests
-the account (until the 429's reset, else 60 s) and resends on the client's own
-token, so the client only ever hears from the live account. A 404 is the server
+a quota 429, the pin takes that answer back before the client sees any of it,
+rests the account (until the 429's reset, else 60 s) and resends on the client's
+own token, so the client hears the live account instead. A quota 429 also takes
+the slot out, until that reset and a newer reading, and so does any reply with
+`anthropic-ratelimit-unified-status: rejected`, whether or not the request was
+kept (a 200 served as extra usage, the live account's own 429).
+`anthropic-ratelimit-unified-overage-in-use: true` beside status `allowed` is a
+model the plan pays by credits only, and drops nothing. A 429 without quota
+headers and a 529 are relayed. A 404 is the server
 saying the thread a held send names is not on that account, and a resend on the
 live account answered 404 again every time it was measured, so it is relayed to
 the client, which replays the conversation in full and is routed to the kept
@@ -163,36 +169,37 @@ abandoned ones are left waiting: a store stuck for good costs four threads
 `daemon.log` says affinity stays off until one of them returns or the daemon
 restarts.
 
-The keep bar under the `dynamic` strategy is where cswap leaves its primary,
-99% used (its `PRIMARY_WALL_PCT`, 1 point short of full in a cswap without the
-constant); the slot's own switch threshold or weekly cap applies when it is
-lower. So a warm conversation stays through the engine's other moves until
-its slot reaches that bar. A switch for an `expiring-window`, one away from an
-`overloaded` account or one made by hand moves it to the target. In a cswap
-without `last_engine_switch` the pin reads the engine's
-`autoswitch_state.json`, where that first move is named `consume-first` and a
-switch made by hand or by the pin is not recorded. The pin sees one when the
-account cswap records as active (in `sequence.json`) is not the one that file
-holds as the engine's (`engineAccount`, else `lastSwitchTo`). A `/login`
-reaches `sequence.json` when the engine accepts it, and then `engineAccount`
-too, so it moves nothing; `cswap add` after a `/login` makes that account the
-active one and counts as a switch by hand. A switch by hand back to the
-engine's account counts as well, until the engine records another switch or
-account, or the daemon restarts.
+The keep bar is 100% used: a warm conversation stays until its account is
+really full, whatever threshold the engine switches at (cswap's or the
+account's own). A weekly cap under 100 on the account lowers the bar. So a warm
+conversation stays through the engine's other moves until its slot reads full
+or refuses a request, or serves one as extra usage. A 401, a 403 and a quota
+429 are taken back as above. A switch for an
+`expiring-window`, one away from an `overloaded` account or one made by hand
+moves it to the target. In a cswap without `last_engine_switch` the pin reads
+the engine's `autoswitch_state.json`, where that first move is named
+`consume-first` and a switch made by hand or by the pin is not recorded. The
+pin sees one when the account cswap records as active (in `sequence.json`) is
+not the one that file holds as the engine's (`engineAccount`, else
+`lastSwitchTo`). A `/login` reaches `sequence.json` when the engine accepts it,
+and then `engineAccount` too, so it moves nothing; `cswap add` after a `/login`
+makes that account the active one and counts as a switch by hand. A switch by
+hand back to the engine's account counts as well, until the engine records
+another switch or account, or the daemon restarts.
 
-It is armed by cswap, not by a file here: `autoswitch.strategy` is `dynamic`
-and `pin.cacheAware` is true (the old name, `autoswitch.cacheAware`, is read
-while the new one is absent), re-read within seconds, so turning it off
-takes effect without a restart. A cswap without the `dynamic` strategy never
-arms it. The old switches, `remoteControl.sessionAffinity` in `settings.json` and the
-`session-affinity` file in `<data>/pin-proxy/`, no longer arm anything. The
-state is in memory and bounded. A daemon handover carries the bindings
-(conversation id, slot, email, time of its last request: never a token, never a
-conversation) in `affinity-carry.json` beside `proxy.json`, written by the
-running daemon at most every 5 s while armed, and the successor lands them with
-its first snapshot, so a conversation inside the cache time keeps its account across
-the handover; the first release to carry them hands over cold, since the
-predecessor writes none.
+It is armed by cswap's strategy and has no switch of its own: it is on while
+`autoswitch.strategy` is `dynamic`, re-read within seconds, so changing the
+strategy takes effect without a restart. A cswap without the `dynamic` strategy
+never arms it. A `pin.cacheAware` or `autoswitch.cacheAware` left in
+`settings.json` is not read. The old switches, `remoteControl.sessionAffinity`
+in `settings.json` and the `session-affinity` file in `<data>/pin-proxy/`, no
+longer arm anything. The state is in memory and bounded. A daemon handover
+carries the bindings (conversation id, slot, email, time of its last request:
+never a token, never a conversation) in `affinity-carry.json` beside
+`proxy.json`, written by the running daemon at most every 5 s while armed, and
+the successor lands them with its first snapshot, so a conversation inside the
+cache time keeps its account across the handover; the first release to carry
+them hands over cold, since the predecessor writes none.
 
 A snapshot older than two minutes is still used for a slot it read at least 10
 points under its keep bar, for

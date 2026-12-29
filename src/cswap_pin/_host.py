@@ -30,13 +30,6 @@ This module IS that shape. Listed once:
                                       holds its lock
     autoswitch._message_error_burst   probed only: while cswap has it, the pin
                                       reports no overload
-    autoswitch.proactive_switch_bar_pct    the used-% the engine switches at
-                                      (optional: an older host has none)
-    autoswitch.PRIMARY_WALL_PCT       points short of full the keep bar sits
-                                      under `dynamic` (optional: 1 without it)
-    autoswitch.cache_aware_active     whether session affinity applies
-                                      (optional: the pin has the rule itself
-                                      and asks cswap's copy first)
     autoswitch.last_engine_switch     the latest switch on record, with its
                                       trigger (optional: without it the pin
                                       reads the engine's state file and the

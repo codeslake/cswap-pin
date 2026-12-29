@@ -288,51 +288,35 @@ class TestTheWatchViewSwitches:
     def _file(self, sw, raw):
         (sw.backup_dir / "settings.json").write_text(json.dumps(raw))
 
-    def test_dynamic_has_three_in_key_order(self, host, tmp_path):
+    @pytest.mark.parametrize("strategy", ["dynamic", "best", "consume-first"])
+    def test_two_rows_under_any_strategy_with_an_old_key_left(
+            self, host, tmp_path, caplog, strategy):
         sw = _sw(tmp_path)
-        self._file(sw, {"autoswitch": {"cacheAware": True}})
-        rows = pin_proxy.view_switches(sw, "dynamic")
+        self._file(sw, {"pin": {"cacheAware": False},
+                        "autoswitch": {"cacheAware": "maybe"}})
+        rows = pin_proxy.view_switches(sw, strategy)
         assert [row[:4] for row in rows] == [
-            ("c", "Cache-aware", "strategy", "cache-aware on"),
             ("d", "Desktop follows", "end", "desktop follows off"),
             ("o", "Connectors follow pin", "end", "connectors follow pin off"),
         ]
+        assert not caplog.records, caplog.text
 
-    @pytest.mark.parametrize("strategy", ["best", "consume-first"])
-    def test_cache_aware_is_only_offered_under_dynamic(
-            self, host, tmp_path, strategy):
-        rows = pin_proxy.view_switches(_sw(tmp_path), strategy)
-        assert [row[0] for row in rows] == ["d", "o"]
-
-    @pytest.mark.parametrize("index, section, name, on, off", [
-        (0, "pin", "cacheAware",
-         "\u2014 cache-aware on \u2014", "\u2014 cache-aware off \u2014"),
-        (1, "pin", "desktopFollows",
-         "desktop follows on", "desktop follows off"),
-        (2, "pin", "connectorsFollowPin",
+    @pytest.mark.parametrize("index, name, on, off", [
+        (0, "desktopFollows", "desktop follows on", "desktop follows off"),
+        (1, "connectorsFollowPin",
          "connectors follow pin on", "connectors follow pin off"),
     ])
     def test_flip_turns_over_what_the_file_holds_now(
-            self, host, tmp_path, index, section, name, on, off):
+            self, host, tmp_path, index, name, on, off):
         sw = _sw(tmp_path)
         flip = pin_proxy.view_switches(sw, "dynamic")[index][4]
         # changed after the list was built
-        self._file(sw, {section: {name: True}})
+        self._file(sw, {"pin": {name: True}})
         assert flip() == off
         path = sw.backup_dir / "settings.json"
-        assert json.loads(path.read_text())[section][name] is False
+        assert json.loads(path.read_text())["pin"][name] is False
         assert flip() == on
-        assert json.loads(path.read_text())[section][name] is True
-
-    def test_a_flip_writes_the_new_name_and_leaves_the_old(
-            self, host, tmp_path):
-        sw = _sw(tmp_path)
-        self._file(sw, {"autoswitch": {"cacheAware": True}})
-        flip = pin_proxy.view_switches(sw, "dynamic")[0][4]
-        assert flip() == "\u2014 cache-aware off \u2014"
-        raw = json.loads((sw.backup_dir / "settings.json").read_text())
-        assert raw["pin"] == {"cacheAware": False}
-        assert raw["autoswitch"] == {"cacheAware": True}
+        assert json.loads(path.read_text())["pin"][name] is True
 
     def test_a_corrupt_file_raises_the_notice_and_keeps_its_bytes(
             self, host, tmp_path):
@@ -340,7 +324,7 @@ class TestTheWatchViewSwitches:
         path = sw.backup_dir / "settings.json"
         flips = [row[4] for row in pin_proxy.view_switches(sw, "dynamic")]
         path.write_text("{not json")
-        for flip, name in zip(flips, ("cache-aware", "desktop follows",
+        for flip, name in zip(flips, ("desktop follows",
                                       "connectors follow pin")):
             with pytest.raises(Exception) as caught:
                 flip()
