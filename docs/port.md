@@ -128,9 +128,12 @@ both belong to a slot in your roster and to different
 ones. A new or cold conversation, a Console API key or an expired one is forwarded
 exactly as without it. A reply that shows a kept slot at or over its own
 limit takes the slot out at once, without waiting for the next snapshot. If the kept account answers 401, 403 or
-429, the pin takes that answer back before the client sees any of it, rests
-the account (until the 429's reset, else 60 s) and resends on the client's own
-token, so the client only ever hears from the live account. A 404 is the server
+a quota 429, the pin takes that answer back before the client sees any of it,
+rests the account (until the 429's reset, else 60 s) and resends on the client's
+own token, so the client hears the live account instead. A quota 429 also takes
+the slot out, until that reset and a newer reading, and so does a reply served
+as extra usage (`anthropic-ratelimit-unified-overage-in-use: true`), which the
+client gets as it is. A 429 without quota headers and a 529 are relayed. A 404 is the server
 saying the thread a held send names is not on that account, and a resend on the
 live account answered 404 again every time it was measured, so it is relayed to
 the client, which replays the conversation in full and is routed to the kept
@@ -167,8 +170,8 @@ The keep bar is 100% used: a warm conversation stays until its account is
 really full, whatever threshold the engine switches at (cswap's or the
 account's own). A weekly cap under 100 on the account lowers the bar. So a warm
 conversation stays through the engine's other moves until its slot reads full
-or refuses a request. A refusal is taken back as above: the client sees the
-live account's answer and nothing of the refusal. A switch for an
+or refuses a request, or serves one as extra usage. A 401, a 403 and a quota
+429 are taken back as above. A switch for an
 `expiring-window`, one away from an `overloaded` account or one made by hand
 moves it to the target. In a cswap without `last_engine_switch` the pin reads
 the engine's `autoswitch_state.json`, where that first move is named

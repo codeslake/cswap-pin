@@ -29469,7 +29469,7 @@ class TestSessionAffinityOnMessages:
         assert pp._affinity_kept, "armed, the first rebuild kept the slots"
         seen.loaded.strategy = "best"
         pp._AFFINITY_CACHE.clear()
-        self._send(certdir, [("tok-A", "S")], reply=self._util(0.95))
+        self._send(certdir, [("tok-A", "S")], reply=self._util(1.0))
         assert not (pp._affinity_kept or pp._affinity_dropped
                     or pp._affinity_why), (
             pp._affinity_kept, pp._affinity_dropped, pp._affinity_why)
@@ -29648,6 +29648,12 @@ class TestSessionAffinityOnMessages:
             assert not seen.walled and not seen.switched, (code, seen)
             assert pp._affinity_rest, (code, pp._affinity_rest)
             assert pp._affinity["S1"][0] != "tok-A", (code, pp._affinity["S1"])
+            # a quota 429 says the account is spent: out of the table, and the
+            # other conversation binds to where it really goes. A 401/403 is a
+            # 60 s rest, which holds that binding
+            assert (self.IDENT in pp._affinity_kept) is (code != 429), code
+            assert pp._affinity["S2"][0] == (
+                "tok-B" if code == 429 else "tok-A"), (code, pp._affinity["S2"])
             line = [l for l in seen.logs if "session affinity" in l][0]
             assert str(code) in line and "rested" in line, (code, line)
 
@@ -30671,7 +30677,7 @@ class TestSessionAffinityOnMessages:
             assert auths == ["Bearer tok-B"], (headers, auths)
             assert pp._affinity["S"] == at, (
                 headers, "a subagent moved its parent in a rest")
-            for wire in (dict(pct=95.0), dict(walled=True), dict(expires=1)):
+            for wire in (dict(pct=100.0), dict(walled=True), dict(expires=1)):
                 self._wire(monkeypatch, certdir, **wire)
                 self._send(certdir, [("tok-A", "S0")])
                 self._seed("S", "tok-A")
@@ -30806,10 +30812,15 @@ class TestSessionAffinityOnMessages:
                 reject_status=code,
                 reject_headers=self._wall() if code == 429 else b"")
             assert auths == ["Bearer tok-A", "Bearer tok-B"], (code, auths)
+            assert pp._affinity["S"][0] == "tok-A", (code, pp._affinity["S"])
             pp._affinity_rest.clear()
             _, auths = self._send(certdir, [
                 self._agent("tok-B"), ("tok-B", "S")])
-            assert auths == ["Bearer tok-B", "Bearer tok-A"], (code, auths)
+            # a quota 429 spends the account for the parent too: its slot is
+            # out of the kept table, rest or no rest
+            assert auths == ["Bearer tok-B",
+                             "Bearer tok-B" if code == 429
+                             else "Bearer tok-A"], (code, auths)
 
     def case_a_subagents_kept_404_leaves_the_parents_binding(
             self, monkeypatch, certdir):
@@ -30882,7 +30893,7 @@ class TestSessionAffinityOnMessages:
         it for that long keeps them on a walled account with their clocks
         frozen, and a reset inside their TTL moves them back for no reason of
         the bar's. Only a slot that is otherwise keepable (a 401/403's 60 s
-        rest, a 429 below the bar) holds a binding."""
+        rest) holds a binding."""
         from cswap_pin import proxy as pp
         self._wire(monkeypatch, certdir)
         self._seed("S1", "tok-A")
@@ -31416,6 +31427,94 @@ class TestSessionAffinityOnMessages:
                 streamed, [len(b) for b in upstream.bodies_seen])
             assert pp._affinity["S"][0] == "tok-B", pp._affinity["S"]
             assert self.IDENT in pp._affinity_rest, pp._affinity_rest
+
+    def case_a_quota_429_under_the_bar_takes_the_slot_out(
+            self, monkeypatch, certdir):
+        """A spent model week, or a rounded 0.99: both windows read under the
+        bar and the account still refuses. A newer reading that says the same
+        does not bring it back before the refusal's reset."""
+        from cswap_pin import proxy as pp
+        seen = self._wire(monkeypatch, certdir, pct=99.0)
+        self._seed("S1", "tok-A")
+        self._seed("S2", "tok-A")
+        _, auths = self._send(
+            certdir, [("tok-B", "S1")], reject_bearer="tok-A",
+            reject_status=429, reject_headers=(
+                b"anthropic-ratelimit-unified-5h-utilization: 0.99\r\n"
+                b"anthropic-ratelimit-unified-7d-utilization: 0.99\r\n"
+                + self._wall()))
+        assert auths == ["Bearer tok-A", "Bearer tok-B"], auths
+        assert self.IDENT not in pp._affinity_kept, "the 429 did not drop it"
+        pp._affinity_snap["tried"] -= pp._AFFINITY_REFRESH_S + 1
+        _, auths = self._send(certdir, [("tok-B", "S2")])
+        assert len(seen.fetches) == 2, "no newer reading"
+        assert auths == ["Bearer tok-B"], auths
+        assert self.IDENT not in pp._affinity_kept, "a newer reading undid it"
+        assert pp._affinity["S2"][0] == "tok-B", pp._affinity["S2"]
+
+    def case_a_kept_reply_served_as_extra_usage_ends_keeping(
+            self, monkeypatch, certdir):
+        """With extra usage on, a request past the limit is a paid 200, not a
+        429, and 5h and 7d may read far under 100 (a spent model week). The
+        client gets that reply whole; the account is kept no more until the
+        reply's reset (else 60 s), whatever a newer reading of 5h and 7d
+        says."""
+        from cswap_pin import proxy as pp
+        answer = b'{"id":"msg"}'
+        util = (b"anthropic-ratelimit-unified-5h-utilization: 0.5\r\n"
+                b"anthropic-ratelimit-unified-7d-utilization: 0.5\r\n")
+
+        def _reply(extra=b""):
+            return (b"HTTP/1.1 200 OK\r\n%sContent-Length: %d\r\n\r\n%s"
+                    % (extra, len(answer), answer))
+
+        for head, low, high in (
+                (util + b"anthropic-ratelimit-unified-reset: %d\r\n"
+                 % (time.time() + 3600), 3000, 3700),
+                (util, 30, 90),
+                (b"", 30, 90)):
+            seen = self._wire(monkeypatch, certdir)
+            for conv in ("S1", "S2", "S3"):
+                self._seed(conv, "tok-A")
+            upstream = _FakeUpstream(certdir, reply=_reply(), replies=[_reply(
+                head + b"anthropic-ratelimit-unified-overage-in-use: true\r\n")])
+            proxy = pp.PinProxy(certdir=certdir,
+                                pin_token_provider=lambda: "PIN-TOKEN",
+                                upstream=("127.0.0.1", upstream.port))
+            proxy._affinity_refresh_tick = lambda: None
+            proxy.start()
+            try:
+                with _kept_socket(proxy.port, certdir / "ca.pem") as tls:
+                    paid = self._wire_bytes(tls, self.BODY, "S1")
+                    for conv in ("S1", "S2"):
+                        self._wire_bytes(tls, self.BODY, conv)
+                    pp._affinity_snap["tried"] -= pp._AFFINITY_REFRESH_S + 1
+                    self._wire_bytes(tls, self.BODY, "S3")
+            finally:
+                proxy.stop()
+                upstream.stop()
+            assert paid.startswith(b"HTTP/1.1 200 "), (head, paid)
+            assert paid.partition(b"\r\n\r\n")[2] == answer, (head, paid)
+            assert upstream.auths_seen == ["Bearer tok-A"] + [
+                "Bearer tok-B"] * 3, (head, upstream.auths_seen)
+            assert len(seen.fetches) == 2, "no newer reading"
+            assert self.IDENT not in pp._affinity_kept, head
+            assert {pp._affinity[c][0] for c in ("S1", "S2", "S3")} == {
+                "tok-B"}, (head, pp._affinity)
+            off = pp._affinity_rest[self.IDENT] - time.monotonic()
+            assert low < off < high, (head, off)
+            assert any("spent" in l for l in seen.logs), seen.logs
+        # the reset passed: a newer reading keeps the account again
+        monkeypatch.setattr(pp, "_AFFINITY_BACKOFF_S", 0.0)
+        self._wire(monkeypatch, certdir)
+        self._seed("S1", "tok-A")
+        self._seed("S2", "tok-A")
+        self._send(certdir, [("tok-B", "S1")], reply=_reply(
+            util + b"anthropic-ratelimit-unified-overage-in-use: true\r\n"))
+        assert self.IDENT not in pp._affinity_kept, "not dropped"
+        pp._affinity_snap["tried"] -= pp._AFFINITY_REFRESH_S + 1
+        _, auths = self._send(certdir, [("tok-B", "S2")])
+        assert auths == ["Bearer tok-A"], auths
 
     def case_the_request_trace_says_which_request_was_injected(
             self, monkeypatch, certdir):

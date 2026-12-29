@@ -42,7 +42,8 @@ claude session
 ```
 
 Inference keeps billing whichever account cswap has swapped onto. Only the
-claude.ai-side assets are pinned.
+claude.ai-side assets are pinned. Under `dynamic`, a warm conversation bills the
+account it is kept on instead.
 
 **Claude in Chrome** goes to a second host, `bridge.claudeusercontent.com`, and
 puts its bearer in the first WebSocket message (`{"type":"connect",

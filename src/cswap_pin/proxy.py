@@ -3989,15 +3989,18 @@ _affinity_idents: dict[str, tuple] = {}
 # reading, overwritten by each kept reply's own headers) for the slots that had
 # headroom at the last rebuild.
 _affinity_kept: dict[tuple, tuple] = {}
-# (slot, email) -> (wall time, monotonic time) a reply showed the slot at its
-# bar: it is not kept again by a snapshot that started before that, nor by one
-# whose store row was fetched before it (a row with no `fetched_at` never
+# (slot, email) -> (wall time a reply showed the slot full or spent, monotonic
+# time, why): it is not kept again by a snapshot that started before the second
+# (the reply's own time; for a spent account, its reset), nor by one whose
+# store row was fetched before the first (a row with no `fetched_at` never
 # qualifies: the slot stays out for the life of the process)
-_affinity_dropped: dict[tuple, tuple[float, float]] = {}
+_affinity_dropped: dict[tuple, tuple[float, float, str]] = {}
 # (slot, email) -> why the last snapshot did not keep it (None: it did)
 _affinity_why: dict[tuple, "str | None"] = {}
 _AFFINITY_DROPPED_WHY = ("dropped at its keep bar, {:g}%, no newer reading "
                          "since")
+_AFFINITY_SPENT_WHY = ("spent (extra usage or a quota 429), out until its "
+                       "reset and a newer reading")
 # cswap hooks the snapshot reads that this host lacks, already said once
 _affinity_hooks_warned: set = set()
 # reason -> (monotonic time of its last lifecycle line, declines folded into
@@ -4215,13 +4218,13 @@ def _affinity_rebuild(started: float) -> None:
                 for i, v in kept.items():
                     d = _affinity_dropped.get(i)
                     # a drop is undone only by a snapshot that began after it
-                    # AND read a store row fetched after it (wall to wall,
-                    # monotonic to monotonic)
+                    # (a spent account's: after its reset) AND read a store row
+                    # fetched after it (wall to wall, monotonic to monotonic)
                     if d is None or (v[3] is not None and v[3] > d[0]
                                      and started > d[1]):
                         _affinity_kept[i] = v
                     else:
-                        why[i] = _AFFINITY_DROPPED_WHY.format(v[2])
+                        why[i] = d[2]
                 _affinity_why.clear()
                 _affinity_why.update(why)
                 _affinity_snap["at"] = started
@@ -4318,13 +4321,40 @@ def _affinity_kick(unseen: str = "", since: float = -math.inf) -> None:
                 snap["busy"] = False
 
 
+def _affinity_drop(ident: tuple, why: str, until: float) -> None:
+    """Under `_affinity_lock`: take ``ident`` out of the kept slots. Only a
+    snapshot that began after ``until`` (monotonic) and read a store row
+    fetched after now keeps it again."""
+    _affinity_kept.pop(ident, None)
+    _affinity_why[ident] = why
+    _bounded_put(_affinity_dropped, ident, (time.time(), until, why))
+
+
+def _affinity_rest_slot(ident: tuple, reset, spent: bool) -> float:
+    """Under `_affinity_lock`: rest ``ident`` until ``reset`` (epoch seconds),
+    or for `_AFFINITY_BACKOFF_S` when there is none, and return the seconds.
+    ``spent`` (extra usage, or a quota 429) also drops it for that long: a
+    reading of 5h and 7d cannot show a spent model week, and a rest alone would
+    hold the other conversations' bindings on it."""
+    wait = _AFFINITY_BACKOFF_S
+    if reset is not None and math.isfinite(reset) and reset > time.time():
+        wait = reset - time.time()
+    until = time.monotonic() + wait
+    _bounded_put(_affinity_rest, ident, until)
+    if spent:
+        _affinity_drop(ident, _AFFINITY_SPENT_WHY, until)
+    return wait
+
+
 def _affinity_note_usage(token: str, headers: dict) -> "tuple | None":
     """A reply's own 5h/7d utilization is the freshest reading there is of the
     account it came from, and the snapshot is up to `_AFFINITY_REFRESH_S`
     older: when it puts a kept slot at or over that slot's bar, the slot is
     not kept any more, and no snapshot that started before the reply keeps it
-    again (nor one that read a store row fetched before the reply). In memory,
-    on the relay's thread: no store read. ``token`` is the
+    again (nor one that read a store row fetched before the reply). A reply
+    served as extra usage (`overage-in-use: true`, a paid 200) says the account
+    is spent whatever 5h and 7d read: dropped and rested until the reply's
+    reset. In memory, on the relay's thread: no store read. ``token`` is the
     bearer the request went out on. Returns the (slot, email) it dropped, else
     None: that reading is what a rebuild started after the drop must find in
     the store, so the caller records it to that slot past the throttles.
@@ -4339,9 +4369,18 @@ def _affinity_note_usage(token: str, headers: dict) -> "tuple | None":
         except (KeyError, ValueError):
             pass
     used = max(seen, default=-math.inf)
+    paid = headers.get(
+        "anthropic-ratelimit-unified-overage-in-use", "").lower() == "true"
+    try:
+        reset = float(headers["anthropic-ratelimit-unified-reset"])
+    except (KeyError, ValueError):
+        reset = None
     with _affinity_lock:
         ident = _affinity_idents.get(token)
         stored = _affinity_kept.get(ident)
+        if paid and ident:
+            _affinity_rest_slot(ident, reset, spent=True)
+            return ident if stored else None
         if stored is None or used < stored[2]:
             # the last known use, from a reading of both windows or, for a
             # no-5h account, of the 7d one it carries alone (a 5h header that
@@ -4351,9 +4390,8 @@ def _affinity_note_usage(token: str, headers: dict) -> "tuple | None":
                     not in headers)):
                 _affinity_kept[ident] = (*stored[:4], used)
             return None
-        del _affinity_kept[ident]
-        _affinity_why[ident] = _AFFINITY_DROPPED_WHY.format(stored[2])
-        _bounded_put(_affinity_dropped, ident, (time.time(), time.monotonic()))
+        _affinity_drop(ident, _AFFINITY_DROPPED_WHY.format(stored[2]),
+                       time.monotonic())
         return ident
 
 
@@ -4374,17 +4412,15 @@ def _affinity_take_back(conversation: str, ident: tuple, code: int,
     """The kept account refused a request (401/403/429; its 404 is relayed,
     see `_affinity_relay_404`), which goes out again on the client's bearer.
     It ends that conversation's affinity and rests the account until the 429's
-    ``reset`` (epoch seconds), or for `_AFFINITY_BACKOFF_S` when there is none.
+    ``reset`` (`_affinity_rest_slot`); a 429 here is a quota one, so it drops
+    the slot too.
     One lifecycle line per (slot, code) per `_BUSY_REPORT_COOLDOWN_S`, folding
     the rest into "; N more": the slot, the code and the rest, never a
     bearer."""
-    wait = _AFFINITY_BACKOFF_S
-    if reset is not None and math.isfinite(reset) and reset > time.time():
-        wait = reset - time.time()
     now = time.monotonic()
     with _affinity_lock:
         _affinity.pop(conversation, None)
-        _bounded_put(_affinity_rest, ident, now + wait)
+        wait = _affinity_rest_slot(ident, reset, spent=code == 429)
         more = _affinity_due(_affinity_logged, (ident[0], code), now)
     if more is not None:
         _log_lifecycle(
@@ -4501,10 +4537,10 @@ def _affinity_pick(certdir, headers) -> "tuple[str, tuple, str] | None":
     looked at; a new, cold, no-headroom, no-expiry or expired one rebinds the
     session to the client's bearer and forwards it as it always did. Nor is a
     request whose `x-api-key` is unlike its bearer: that pair is the client's
-    own. A request not kept because the slot is RESTING (a refusal that did
+    own. A request not kept because the slot is RESTING (a 401/403, which does
     not take it out of the snapshot) forwards the client's bearer and leaves
-    the binding as it was; a slot that is gone (dropped at its bar, walled,
-    expired) rebinds.
+    the binding as it was; a slot that is gone (dropped at its bar or as spent,
+    walled, expired) rebinds.
 
     NEVER READS THE STORE: it reads the snapshot `_affinity_rebuild` made on
     its own thread. With no snapshot yet, one older than `_AFFINITY_STALE_S`
@@ -4553,8 +4589,8 @@ def _affinity_pick(certdir, headers) -> "tuple[str, tuple, str] | None":
         age = now - _affinity_snap["at"]
         fresh = age < _AFFINITY_STALE_S
         # RESTING holds a binding only while the slot is otherwise keepable: a
-        # 429 at the wall also drops it from `_affinity_kept`, and its rest runs
-        # to the window's reset, hours long
+        # spent account (`_affinity_rest_slot`) is also out of `_affinity_kept`,
+        # and its rest runs to the window's reset, hours long
         resting = (held != mine and held in _affinity_kept
                    and _affinity_rest.get(held, 0.0) > now)
         # An `expiring-window` switch or a hand switch (`manual`) moves the
@@ -29793,21 +29829,23 @@ def _note_usage_headers(
         k, v = line.split(b":", 1)
         headers[k.strip().lower().decode("latin1", "replace")] = (
             v.strip().decode("latin1", "replace"))
+    token = auth.strip()
+    token = token[7:].strip() if token[:7].lower() == "bearer " else ""
+    if not token:
+        return
+    # BEFORE THE UTILIZATION GATE: extra usage drops a kept slot by its own
+    # header, with or without a reading beside it.
+    dropped = _affinity_note_usage(token, headers)
     # EITHER WINDOW'S READING IS ONE: an account whose 5h limit is gone replies
     # with 7d headers and no 5h one, and is a no-5h account, not an unmeasured
     # one. The 5h value stays absent in what is handed over, never 0.
     if not any(f"anthropic-ratelimit-unified-{w}-utilization" in headers
                for w in ("5h", "7d")):
         return
-    token = auth.strip()
-    token = token[7:].strip() if token[:7].lower() == "bearer " else ""
-    if not token:
-        return
     # A WALL READING IS NEVER DROPPED: a kept account's 429 passes both
     # throttles (a 200 inside the window must not eat it), and so does the
     # reading that took a kept slot out, which a rebuild after the drop reads:
     # it is recorded to that slot, whichever bearer the request went out on.
-    dropped = _affinity_note_usage(token, headers)
     kept = kept or dropped
     wall = bool(dropped) or (
         bool(kept) and status_line.startswith(b"HTTP/1.1 429"))
