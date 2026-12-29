@@ -4352,13 +4352,15 @@ def _affinity_note_usage(token: str, headers: dict) -> "tuple | None":
     older: when it puts a kept slot at or over that slot's bar, the slot is
     not kept any more, and no snapshot that started before the reply keeps it
     again (nor one that read a store row fetched before the reply). A reply
-    served as extra usage (`overage-in-use: true`, a paid 200) says the account
-    is spent whatever 5h and 7d read: dropped and rested until the reply's
-    reset. In memory, on the relay's thread: no store read. ``token`` is the
-    bearer the request went out on. Returns the (slot, email) it dropped, else
-    None: that reading is what a rebuild started after the drop must find in
-    the store, so the caller records it to that slot past the throttles.
-    Nothing kept (affinity never armed) returns before the lock."""
+    served as extra usage (unified status `rejected` with `overage-in-use:
+    true`, a paid 200) says the account is spent whatever 5h and 7d read:
+    dropped and rested until the reply's reset. With status `allowed` that
+    header is a model the plan pays by credits only, billed the same on any
+    account: nothing drops. In memory, on the relay's thread: no store read.
+    ``token`` is the bearer the request went out on. Returns the (slot, email)
+    it dropped, else None: that reading is what a rebuild started after the
+    drop must find in the store, so the caller records it to that slot past the
+    throttles. Nothing kept (affinity never armed) returns before the lock."""
     if not _affinity_kept:
         return None
     seen = []
@@ -4369,8 +4371,9 @@ def _affinity_note_usage(token: str, headers: dict) -> "tuple | None":
         except (KeyError, ValueError):
             pass
     used = max(seen, default=-math.inf)
-    paid = headers.get(
-        "anthropic-ratelimit-unified-overage-in-use", "").lower() == "true"
+    paid = (headers.get("anthropic-ratelimit-unified-status") == "rejected"
+            and headers.get("anthropic-ratelimit-unified-overage-in-use",
+                            "").lower() == "true")
     try:
         reset = float(headers["anthropic-ratelimit-unified-reset"])
     except (KeyError, ValueError):
@@ -29834,7 +29837,7 @@ def _note_usage_headers(
     if not token:
         return
     # BEFORE THE UTILIZATION GATE: extra usage drops a kept slot by its own
-    # header, with or without a reading beside it.
+    # headers, with or without a reading beside them.
     dropped = _affinity_note_usage(token, headers)
     # EITHER WINDOW'S READING IS ONE: an account whose 5h limit is gone replies
     # with 7d headers and no 5h one, and is a no-5h account, not an unmeasured

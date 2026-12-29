@@ -31468,16 +31468,21 @@ class TestSessionAffinityOnMessages:
             return (b"HTTP/1.1 200 OK\r\n%sContent-Length: %d\r\n\r\n%s"
                     % (extra, len(answer), answer))
 
+        paying = (b"anthropic-ratelimit-unified-status: rejected\r\n"
+                  b"anthropic-ratelimit-unified-overage-in-use: true\r\n")
         for head, low, high in (
                 (util + b"anthropic-ratelimit-unified-reset: %d\r\n"
                  % (time.time() + 3600), 3000, 3700),
+                (util + b"anthropic-ratelimit-unified-reset: soon\r\n", 30, 90),
+                (util + b"anthropic-ratelimit-unified-reset: %d\r\n"
+                 % (time.time() - 3600), 30, 90),
                 (util, 30, 90),
                 (b"", 30, 90)):
             seen = self._wire(monkeypatch, certdir)
             for conv in ("S1", "S2", "S3"):
                 self._seed(conv, "tok-A")
-            upstream = _FakeUpstream(certdir, reply=_reply(), replies=[_reply(
-                head + b"anthropic-ratelimit-unified-overage-in-use: true\r\n")])
+            upstream = _FakeUpstream(certdir, reply=_reply(),
+                                     replies=[_reply(head + paying)])
             proxy = pp.PinProxy(certdir=certdir,
                                 pin_token_provider=lambda: "PIN-TOKEN",
                                 upstream=("127.0.0.1", upstream.port))
@@ -31509,12 +31514,30 @@ class TestSessionAffinityOnMessages:
         self._wire(monkeypatch, certdir)
         self._seed("S1", "tok-A")
         self._seed("S2", "tok-A")
-        self._send(certdir, [("tok-B", "S1")], reply=_reply(
-            util + b"anthropic-ratelimit-unified-overage-in-use: true\r\n"))
+        self._send(certdir, [("tok-B", "S1")], reply=_reply(util + paying))
         assert self.IDENT not in pp._affinity_kept, "not dropped"
         pp._affinity_snap["tried"] -= pp._AFFINITY_REFRESH_S + 1
         _, auths = self._send(certdir, [("tok-B", "S2")])
         assert auths == ["Bearer tok-A"], auths
+
+    def case_a_model_paid_by_credits_alone_leaves_the_account_kept(
+            self, monkeypatch, certdir):
+        """`overage-in-use: true` beside unified status `allowed` is a model the
+        plan pays for only with credits, billed the same on any account while
+        the plan still has quota: nothing is dropped or rested."""
+        from cswap_pin import proxy as pp
+        self._wire(monkeypatch, certdir)
+        self._seed("S1", "tok-A")
+        self._seed("S2", "tok-A")
+        _, auths = self._send(
+            certdir, [("tok-B", "S1"), ("tok-B", "S1"), ("tok-B", "S2")],
+            reply=b"HTTP/1.1 200 OK\r\n"
+                  b"anthropic-ratelimit-unified-status: allowed\r\n"
+                  b"anthropic-ratelimit-unified-overage-in-use: true\r\n"
+                  b"Content-Length: 2\r\n\r\n{}")
+        assert auths == ["Bearer tok-A"] * 3, auths
+        assert self.IDENT in pp._affinity_kept, "dropped"
+        assert self.IDENT not in pp._affinity_rest, pp._affinity_rest
 
     def case_the_request_trace_says_which_request_was_injected(
             self, monkeypatch, certdir):
