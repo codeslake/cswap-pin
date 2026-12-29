@@ -16,6 +16,7 @@ import http.client
 import io
 import itertools
 import json
+import logging
 import math
 import os
 import types
@@ -27556,7 +27557,7 @@ class TestALimitOrRefusalRescuesTheSession:
             monkeypatch.setattr(pp, "_affinity_hooks_warned", set())
             monkeypatch.setattr(pp, "_affinity_snap", {
                 **pp._affinity_snap, "tried": 1.0, "busy": True})
-            pp._affinity_rebuild(90.0, "best", 1.0)
+            pp._affinity_rebuild(1.0)
             assert {slot for slot, _ in pp._affinity_kept} == {"1", "2"}, (
                 pp._affinity_why, host.log)
 
@@ -29240,9 +29241,8 @@ class TestBulkTunnelsHaveTheirOwnPump:
 class TestSessionAffinityOnMessages:
     """A warm session keeps the account it was on after cswap switches the
     live one: the pin sends its `/v1/messages` with the kept slot's STORED
-    token. Opt-in, off by default (`_wire` arms these cases by cswap's
-    settings: `dynamic` plus `pin.cacheAware`; the arming cases cover the
-    rule). Anything the pin cannot vouch for (cold, new, no headroom,
+    token. Armed under cswap's `dynamic` strategy (`_wire` arms these cases so;
+    the arming case covers the rule). Anything the pin cannot vouch for (cold, new, no headroom,
     expired, unknown slot) forwards the client's bearer exactly as it always
     did.
 
@@ -29364,26 +29364,16 @@ class TestSessionAffinityOnMessages:
         pp._affinity_snap.update(
             tried=float("-inf"), at=float("-inf"), busy=False, stuck=0,
             failures=0, ms=None, switch=None)
-        # ARMED BY CSWAP'S SETTINGS: dynamic + cacheAware. The CI host's
-        # claude-swap turns `dynamic` into `best`, so the loaded settings and
-        # the pin's reader are faked; `seen.loaded` is what a case flips.
-        # The real modules are patched, not replaced: other cases patch
+        # ARMED BY CSWAP'S STRATEGY: `dynamic`. The CI host's claude-swap
+        # turns it into `best`, so the loaded settings are faked;
+        # `seen.loaded` is what a case flips. The real modules are patched, not replaced: other cases patch
         # attributes of `claude_swap.autoswitch` the pin reads.
         from claude_swap import autoswitch, settings as cs_settings
         seen.loaded = types.SimpleNamespace(
-            strategy="dynamic", cache_aware=armed, threshold=90.0,
+            strategy="dynamic" if armed else "best", threshold=90.0,
             cache_ttl_seconds=3600.0)
         monkeypatch.setattr(cs_settings, "load_settings",
                             lambda root: seen.loaded)
-        monkeypatch.setattr(pp, "switch_on",
-                            lambda root, key: seen.loaded.cache_aware)
-        # the bar is the threshold, as on the CI host, whatever `dynamic`
-        # means to the installed claude-swap
-        monkeypatch.setattr(autoswitch, "proactive_switch_bar_pct",
-                            lambda _strategy, t: t, raising=False)
-        # and `dynamic`'s keep bar is 90 too, in points of headroom
-        monkeypatch.setattr(autoswitch, "PRIMARY_WALL_PCT", 10.0,
-                            raising=False)
         # cswap's last engine switch (T3320): none unless a case says
         monkeypatch.setattr(autoswitch, "last_engine_switch",
                             lambda _dir: None, raising=False)
@@ -29477,7 +29467,7 @@ class TestSessionAffinityOnMessages:
         seen = self._wire(monkeypatch, certdir)
         self._send(certdir, [("tok-A", "S0")])
         assert pp._affinity_kept, "armed, the first rebuild kept the slots"
-        seen.loaded.cache_aware = False
+        seen.loaded.strategy = "best"
         pp._AFFINITY_CACHE.clear()
         self._send(certdir, [("tok-A", "S")], reply=self._util(0.95))
         assert not (pp._affinity_kept or pp._affinity_dropped
@@ -29507,13 +29497,6 @@ class TestSessionAffinityOnMessages:
         self._seed("S1", "tok-A")
         _, auths = self._send(certdir, [("tok-B", "S2")])
         assert auths == ["Bearer tok-B"], auths
-
-    def case_headroom_is_strictly_under_the_threshold(self, monkeypatch, certdir):
-        for pct, want in ((89.9, "tok-A"), (90.0, "tok-B"), (95.0, "tok-B")):
-            self._wire(monkeypatch, certdir, pct=pct)
-            self._seed("S", "tok-A")
-            _, auths = self._send(certdir, [("tok-B", "S")])
-            assert auths == [f"Bearer {want}"], (pct, auths)
 
     def case_a_walled_kept_account_is_not_kept(self, monkeypatch, certdir):
         self._wire(monkeypatch, certdir, walled=True)
@@ -29548,7 +29531,7 @@ class TestSessionAffinityOnMessages:
         self._seed("S", "tok-A")
         _, auths = self._send(certdir, [("tok-B", "S")])
         assert auths == ["Bearer tok-A"], auths
-        seen.usage1 = {"seven_day": {"pct": 95.0}}  # and the rest still counts
+        seen.usage1 = {"seven_day": {"pct": 100.0}}  # and the rest still counts
         pp._affinity_snap.update(tried=float("-inf"), at=float("-inf"))
         self._seed("S", "tok-A")
         _, auths = self._send(certdir, [("tok-B", "S")])
@@ -29598,7 +29581,7 @@ class TestSessionAffinityOnMessages:
         from cswap_pin import proxy as pp
         seen = self._wire(monkeypatch, certdir)
         for pct, want, why in ((30.0, "tok-A", None),
-                               (95.0, "tok-B", "at its keep bar, 90%")):
+                               (100.0, "tok-B", "at its keep bar, 100%")):
             seen.usage1 = seen.last_good1 = {
                 "seven_day": {"pct": pct}, "scoped": [{"name": "Fable", "pct": 5.0}]}
             pp._affinity_snap.update(tried=float("-inf"), at=float("-inf"))
@@ -29978,156 +29961,76 @@ class TestSessionAffinityOnMessages:
         no `weekly_cap`; the fork's does."""
         return types.SimpleNamespace(threshold=threshold, weekly_cap=weekly_cap)
 
-    def case_the_slots_own_switch_threshold_applies(self, monkeypatch, certdir):
-        """The engine leaves a slot at its own policy `threshold`, whichever
-        side of the global 90 that is, so the pin keeps a session there only
-        under that slot's own bar."""
+    @staticmethod
+    def _old_key(tmp_path):
+        """A certdir beside a settings.json that still has the key that used to
+        arm, as a user's does: it must change nothing."""
+        (tmp_path / "settings.json").write_text(
+            json.dumps({"pin": {"cacheAware": True}}))
+        return _make_certdir(_mkdir(tmp_path / "pin-proxy"))
+
+    def case_a_slot_is_kept_until_it_is_full(self, monkeypatch, tmp_path):
+        """The keep bar is the account's refusal, 100% used, read from nothing:
+        not from the engine's wall (`PRIMARY_WALL_PCT`, here one that would say
+        90), nor from the slot's own `threshold`. A `weekly_cap` under 100 is
+        the user's word and lowers it. Judged by the snapshot and by a reply's
+        own headers."""
         from claude_swap import autoswitch
-        for policies, pct, want in (
-                ({"1": self._pol(60.0)}, 70.0, "tok-B"),
-                ({"1": self._pol(60.0)}, 50.0, "tok-A"),
-                ({"1": self._pol(95.0)}, 92.0, "tok-A"),
-                ({"2": self._pol(60.0)}, 70.0, "tok-A")):
+        from cswap_pin import proxy as pp
+        certdir = self._old_key(tmp_path)
+        pol = self._pol
+        for policies, pct, bar in (
+                (None, 99.5, None), (None, 100.0, 100),
+                ({"1": pol(90.0)}, 99.5, None),
+                ({"1": pol(60.0)}, 70.0, None),
+                ({"1": pol(weekly_cap=80.0)}, 79.0, None),
+                ({"1": pol(weekly_cap=80.0)}, 80.0, 80),
+                ({"1": pol(95.0, weekly_cap=80.0)}, 85.0, 80),
+                ({"1": pol(weekly_cap=100.0)}, 99.5, None),
+                ({"2": pol(weekly_cap=60.0)}, 85.0, None)):
             self._wire(monkeypatch, certdir, pct=pct, policies=policies)
-            monkeypatch.setattr(autoswitch, "PRIMARY_WALL_PCT", 1.0)
+            monkeypatch.setattr(autoswitch, "PRIMARY_WALL_PCT", 10.0,
+                                raising=False)
             self._seed("S", "tok-A")
             _, auths = self._send(certdir, [("tok-B", "S")])
+            want = "tok-A" if bar is None else "tok-B"
             assert auths == [f"Bearer {want}"], (policies, pct, auths)
-
-    def case_a_slot_policy_sets_the_bar_it_is_kept_under(
-            self, monkeypatch, certdir):
-        """cswap's one policy store (`account_policies`, T3312): a slot's
-        `threshold` is its bar, else the global 90; a `weekly_cap` under 100
-        lowers it, 100 or none does not, and a slot the store does not name
-        has the global bar. Read off the snapshot, which holds the bar."""
-        from cswap_pin import proxy as pp
-        ident = ("1", self.EMAIL.format("1"))
-        for policies, pct, bar, said in (
-                ({"1": self._pol(70.0)}, 65.0, 70.0, None),
-                ({"1": self._pol(70.0)}, 75.0, None, 70),
-                ({"1": self._pol(weekly_cap=80.0)}, 75.0, 80.0, None),
-                ({"1": self._pol(weekly_cap=80.0)}, 85.0, None, 80),
-                ({"1": self._pol(95.0, weekly_cap=80.0)}, 85.0, None, 80),
-                ({"1": self._pol(weekly_cap=100.0)}, 85.0, 90.0, None),
-                ({"1": self._pol()}, 85.0, 90.0, None),
-                ({"2": self._pol(60.0)}, 85.0, 90.0, None)):
-            self._wire(monkeypatch, certdir, pct=pct, policies=policies)
-            pp._affinity_kick(90.0, "dynamic")
-            got = pp._affinity_kept.get(ident, (None, None, None))[2]
-            assert got == bar, (policies, pct, got, pp._affinity_why)
             # a drop names the bar it was judged at (T3406), not "at its bar"
-            assert pp._affinity_why[ident] == (
-                said and f"at its keep bar, {said}%"), pp._affinity_why
+            assert pp._affinity_why[self.IDENT] == (
+                bar and f"at its keep bar, {bar}%"), pp._affinity_why
+        for used, kept in ((0.995, True), (1.0, False)):
+            self._wire(monkeypatch, certdir)
+            self._send(certdir, [("tok-A", "S0")], reply=self._util(used))
+            assert (self.IDENT in pp._affinity_kept) is kept, (
+                used, pp._affinity_why)
 
     def case_a_hook_the_host_lacks_is_said_once_and_falls_back(
             self, monkeypatch, certdir):
         """A cswap that dropped or renamed a hook the snapshot reads looks like
         an older host and used to fall back in silence (T3312: three weeks of
-        every slot on the global bar). Each is named once per daemon, the
-        switch bar's only under a strategy that reads it; the fallbacks still
-        run."""
+        every slot on the global bar). Each is named once per daemon; the
+        fallbacks still run."""
         from claude_swap import autoswitch, poll_policy
         from cswap_pin import proxy as pp
         seen = self._wire(monkeypatch, certdir, pct=75.0,
-                          policies={"1": self._pol(70.0)})
+                          policies={"1": self._pol(weekly_cap=70.0)})
         sw = pp.require("switcher").ClaudeAccountSwitcher()
         del sw.account_policies, sw.is_account_disabled
         monkeypatch.delattr(poll_policy, "parse_reset_ts")
         monkeypatch.delattr(autoswitch, "last_engine_switch")
-        monkeypatch.delattr(autoswitch, "PRIMARY_WALL_PCT")
-        monkeypatch.delattr(autoswitch, "proactive_switch_bar_pct")
         for _ in range(3):
             pp._affinity_snap.update(tried=float("-inf"), busy=False)
-            pp._affinity_kick(90.0, "dynamic")
+            pp._affinity_kick()
         (line,) = [l for l in seen.logs if "WARNING" in l]
-        for hook, fallback in (
-                ("account_policies", "the global bar for every slot"),
+        assert line.endswith("this cswap has no " + ", ".join(
+            f"{hook} (falls back to {fallback})" for hook, fallback in (
+                ("account_policies", "no weekly cap"),
                 ("is_account_disabled", "no slot disabled"),
-                ("parse_reset_ts", "no window roll known"),
                 ("last_engine_switch",
                  "the engine's state file and the roster"),
-                ("PRIMARY_WALL_PCT", "99% under dynamic")):
-            assert f"{hook} (falls back to {fallback})" in line, line
-        assert "proactive_switch_bar_pct" not in line, line
-        assert "threshold as the bar" not in line, line
-        assert ("1", self.EMAIL.format("1")) in pp._affinity_kept, (
-            "the global bar keeps it: the fallback ran")
-        # another strategy reads that hook, so a rebuild under one says it
-        pp._affinity_snap.update(tried=float("-inf"), busy=False)
-        pp._affinity_kick(90.0, "best")
-        _, late = [l for l in seen.logs if "WARNING" in l]
-        assert late.endswith(
-            "has no proactive_switch_bar_pct "
-            "(falls back to the threshold as the bar)"), late
-
-    def case_the_dynamic_strategys_bar_applies(self, monkeypatch, certdir):
-        """`dynamic` without `PRIMARY_WALL_PCT` keeps a slot to 99% used,
-        over the engine's switch bar where the host names one, and the slot's
-        own threshold applies when lower. Any other strategy keeps the switch
-        bar, the threshold on a host that names none, with or without the
-        constant. The released host has no `proactive_switch_bar_pct`, so
-        `bar` stands in for it (None: absent)."""
-        from claude_swap import autoswitch
-        from cswap_pin import proxy as pp
-        for strategy, wall, bar, pct, own, want in (
-                ("dynamic", False, None, 98.0, None, "tok-A"),
-                ("dynamic", False, None, 99.0, None, "tok-B"),
-                ("dynamic", False, None, 89.0, 90.0, "tok-A"),
-                ("dynamic", False, None, 90.0, 90.0, "tok-B"),
-                ("dynamic", False, 97.0, 98.0, None, "tok-A"),
-                ("best", False, 97.0, 96.0, None, "tok-A"),
-                ("best", False, 97.0, 97.0, None, "tok-B"),
-                ("best", False, None, 89.0, None, "tok-A"),
-                ("best", False, None, 93.0, None, "tok-B"),
-                ("best", True, None, 93.0, None, "tok-B"),
-                ("best", True, None, 93.0, 95.0, "tok-A")):
-            self._wire(monkeypatch, certdir, pct=pct, policies=(
-                None if own is None else {"1": self._pol(own)}))
-            if wall:
-                monkeypatch.setattr(autoswitch, "PRIMARY_WALL_PCT", 1.0,
-                                    raising=False)
-            else:
-                monkeypatch.delattr(autoswitch, "PRIMARY_WALL_PCT")
-            if bar is None:
-                monkeypatch.delattr(autoswitch, "proactive_switch_bar_pct")
-            else:
-                # `bar` only when called as (strategy, threshold)
-                monkeypatch.setattr(
-                    autoswitch, "proactive_switch_bar_pct",
-                    lambda s, t: bar if (s, t) == (strategy, 90.0) else 0.0)
-            monkeypatch.setattr(pp, "session_affinity_config",
-                                lambda _c: (3600.0, 90.0, strategy))
-            self._seed("S", "tok-A")
-            _, auths = self._send(certdir, [("tok-B", "S")])
-            assert auths == [f"Bearer {want}"], (strategy, pct, auths)
-
-    def case_dynamic_keeps_a_slot_up_to_the_engines_primary_wall(
-            self, monkeypatch, certdir):
-        """The engine spends its primary to `PRIMARY_WALL_PCT` points of
-        headroom (99% used), so the pin keeps a slot to there: at 98 kept, at
-        99 moved, by the snapshot and by a reply's own headers. The slot's own
-        threshold or weekly cap applies when it is lower."""
-        from claude_swap import autoswitch
-        from cswap_pin import proxy as pp
-        pol = self._pol
-        for policies, pct, want in (
-                (None, 98.0, "tok-A"), (None, 99.0, "tok-B"),
-                ({"1": pol(100.0)}, 99.0, "tok-B"),
-                ({"1": pol(90.0)}, 89.0, "tok-A"),
-                ({"1": pol(90.0)}, 90.0, "tok-B"),
-                ({"1": pol(weekly_cap=90.0)}, 89.0, "tok-A"),
-                ({"1": pol(weekly_cap=90.0)}, 90.0, "tok-B")):
-            self._wire(monkeypatch, certdir, pct=pct, policies=policies)
-            monkeypatch.setattr(autoswitch, "PRIMARY_WALL_PCT", 1.0)
-            self._seed("S", "tok-A")
-            _, auths = self._send(certdir, [("tok-B", "S")])
-            assert auths == [f"Bearer {want}"], (policies, pct, auths)
-        for used, kept in ((0.98, True), (0.99, False)):
-            self._wire(monkeypatch, certdir)
-            monkeypatch.setattr(autoswitch, "PRIMARY_WALL_PCT", 1.0)
-            self._send(certdir, [("tok-A", "S0")], reply=self._util(used))
-            assert (self.IDENT in pp._affinity_kept) is kept, (
-                used, pp._affinity_why)
+                ("parse_reset_ts", "no window roll known")))), line
+        assert self.IDENT in pp._affinity_kept, (
+            "no cap is read, so it is kept: the fallback ran")
 
     def case_an_engine_or_hand_switch_moves_the_warm_session(
             self, monkeypatch, certdir):
@@ -30283,7 +30186,7 @@ class TestSessionAffinityOnMessages:
             """A rebuild run directly; one that is not `tried` is abandoned."""
             roster["activeAccountNumber"] = active
             pp._affinity_snap["tried"] = max(started, 0.0)
-            pp._affinity_rebuild(90.0, "dynamic", started)
+            pp._affinity_rebuild(started)
 
         hand2 = "a hand switch moved to slot 2"
         # by hand, the engine never having switched
@@ -30422,7 +30325,7 @@ class TestSessionAffinityOnMessages:
         (A slot far under its bar is the exception: see
         `case_a_stale_snapshot_keeps_a_slot_far_under_its_bar`.)"""
         from cswap_pin import proxy as pp
-        self._wire(monkeypatch, certdir, pct=85.0)
+        self._wire(monkeypatch, certdir, pct=95.0)
         queued = []
         monkeypatch.setattr(pp, "_spawn_usage_header_recorder", queued.append)
         self._send(certdir, [("tok-A", "S0")])
@@ -30536,7 +30439,7 @@ class TestSessionAffinityOnMessages:
         proxy._carry_affinity_tick()
         assert not path.exists(), "a generation that has handed over wrote"
         proxy._stop = False
-        seen.loaded.cache_aware = False
+        seen.loaded.strategy = "best"
         pp._AFFINITY_CACHE.clear()
         proxy._affinity_carry_at -= 6
         proxy._carry_affinity_tick()
@@ -30574,7 +30477,7 @@ class TestSessionAffinityOnMessages:
 
     def case_a_stale_snapshot_within_the_margin_still_declines(
             self, monkeypatch, certdir):
-        _, queued = self._stale(monkeypatch, certdir, pct=85.0)
+        _, queued = self._stale(monkeypatch, certdir, pct=95.0)
         _, auths = self._send(certdir, [("tok-B", "S")])
         assert auths == ["Bearer tok-B"], auths
 
@@ -30603,11 +30506,11 @@ class TestSessionAffinityOnMessages:
         assert pp._affinity["S"][0] == "tok-A", pp._affinity["S"]
 
     def case_a_kept_reply_updates_the_last_known_use(self, monkeypatch, certdir):
-        """The snapshot said 10; a reply on the kept token says 88 (bar 90,
+        """The snapshot said 10; a reply on the kept token says 98 (bar 100,
         margin 10): a stale snapshot no longer keeps the slot."""
         seen, _ = self._stale(monkeypatch, certdir, pct=10.0)
         _, auths = self._send(certdir, [("tok-A", "S")],
-                              reply=self._util(0.88, seven=0.1))
+                              reply=self._util(0.98, seven=0.1))
         assert auths == ["Bearer tok-A"], auths
         self._seed("S", "tok-A", age=100)
         _, auths = self._send(certdir, [("tok-B", "S")])
@@ -30623,7 +30526,7 @@ class TestSessionAffinityOnMessages:
         proxy = PinProxy(certdir=certdir, pin_token_provider=lambda: None)
         proxy._affinity_refresh_tick()
         assert not seen.fetches and not pp._affinity_kept, "off, yet it read"
-        seen.loaded.cache_aware = True
+        seen.loaded.strategy = "dynamic"
         pp._AFFINITY_CACHE.clear()
         self._seed("S", "tok-A")
         proxy._affinity_refresh_tick()
@@ -30643,7 +30546,7 @@ class TestSessionAffinityOnMessages:
         monkeypatch.setattr(pp, "_spawn_usage_header_recorder", queued.append)
         proxy = PinProxy(certdir=certdir, pin_token_provider=lambda: None)
         proxy._affinity_refresh_tick()
-        self._seed("S", "tok-A", age=pp.session_affinity_config(certdir)[0] + 1)
+        self._seed("S", "tok-A", age=pp.session_affinity_config(certdir) + 1)
         proxy._affinity_refresh_tick()
         assert not queued, "a rebuild with no warm session"
         self._seed("S", "tok-A")
@@ -30664,7 +30567,7 @@ class TestSessionAffinityOnMessages:
         for i in range(3):
             if i:
                 pp._affinity_snap["tried"] -= pp._AFFINITY_REFRESH_S + 1
-            pp._affinity_kick(90.0, "dynamic")
+            pp._affinity_kick()
         lines = [l for l in seen.logs if "rebuild" in l]
         assert len(lines) == 1 and "OSError" in lines[0], seen.logs
         assert "keychain" not in lines[0], "the exception text is not logged"
@@ -30674,7 +30577,7 @@ class TestSessionAffinityOnMessages:
             self, monkeypatch, certdir):
         from cswap_pin import proxy as pp
         self._wire(monkeypatch, certdir)
-        pp._affinity_kick(90.0, "dynamic")
+        pp._affinity_kick()
         got = self._health(certdir)["snapshot"]
         assert got["failures"] == 0 and 0 <= got["age_s"] < 30, got
         assert isinstance(got["last_rebuild_ms"], int), got
@@ -31000,7 +30903,7 @@ class TestSessionAffinityOnMessages:
         """At its bar, walled, or with a stored token that has expired: the
         main thread's own request leaves the account for good."""
         from cswap_pin import proxy as pp
-        for wire in (dict(pct=95.0), dict(walled=True), dict(expires=1)):
+        for wire in (dict(pct=100.0), dict(walled=True), dict(expires=1)):
             self._wire(monkeypatch, certdir, **wire)
             self._send(certdir, [("tok-A", "S0")])
             self._seed("S", "tok-A")
@@ -31151,10 +31054,12 @@ class TestSessionAffinityOnMessages:
         utilization header, already in hand, is read in memory: no store
         read, no wait for the next snapshot."""
         for policies, util, want in (
-                (None, 0.95, "tok-B"), (None, 0.90, "tok-B"),
-                (None, 0.89, "tok-A"), ({"1": self._pol(60.0)}, 0.65, "tok-B"),
-                ({"1": self._pol(60.0)}, 0.55, "tok-A"),
-                ({"2": self._pol(60.0)}, 0.65, "tok-A")):
+                (None, 1.01, "tok-B"), (None, 1.0, "tok-B"),
+                (None, 0.995, "tok-A"),
+                ({"1": self._pol(weekly_cap=60.0)}, 0.65, "tok-B"),
+                ({"1": self._pol(weekly_cap=60.0)}, 0.55, "tok-A"),
+                ({"1": self._pol(60.0)}, 0.65, "tok-A"),
+                ({"2": self._pol(weekly_cap=60.0)}, 0.65, "tok-A")):
             seen = self._wire(monkeypatch, certdir, policies=policies)
             self._seed("S", "tok-A")
             _, auths = self._send(
@@ -31171,8 +31076,8 @@ class TestSessionAffinityOnMessages:
         for the drop, and its line says so (the slot's reason in the snapshot
         is None, it was kept, and a None must not print or key the fold)."""
         from cswap_pin import proxy as pp
-        for policies, util, bar in ((None, 0.95, "90"),
-                                    ({"1": self._pol(60.0)}, 0.65, "60")):
+        for policies, util, bar in ((None, 1.0, "100"), (
+                {"1": self._pol(weekly_cap=60.0)}, 0.65, "60")):
             seen = self._wire(monkeypatch, certdir, policies=policies)
             self._seed("S", "tok-A")
             _, auths = self._send(
@@ -31199,7 +31104,7 @@ class TestSessionAffinityOnMessages:
         pp._affinity_snap["tried"] -= pp._AFFINITY_REFRESH_S + 1
         self._send(certdir, [("tok-A", "S0")])  # rebuild 1 starts and waits
         self._seed("S", "tok-A")
-        self._send(certdir, [("tok-A", "S")], reply=self._util(0.95))
+        self._send(certdir, [("tok-A", "S")], reply=self._util(1.0))
         queued.pop(0)()  # it read the store before that reply
         _, auths = self._send(certdir, [("tok-B", "S")])
         assert auths == ["Bearer tok-B"], auths
@@ -31213,7 +31118,7 @@ class TestSessionAffinityOnMessages:
         from cswap_pin import proxy as pp
         seen = self._wire(monkeypatch, certdir)
         self._seed("S", "tok-A")
-        for util in (0.42, 0.95):
+        for util in (0.42, 1.0):
             _, auths = self._send(
                 certdir, [("tok-B", "S")], reply=self._util(util))
             assert auths == ["Bearer tok-A"], (util, auths)
@@ -31236,7 +31141,7 @@ class TestSessionAffinityOnMessages:
         for age, want in ((1000.0, "tok-B"), (None, "tok-B"), (0.0, "tok-A")):
             seen = self._wire(monkeypatch, certdir)
             self._seed("S", "tok-A")
-            self._send(certdir, [("tok-B", "S")], reply=self._util(0.95))
+            self._send(certdir, [("tok-B", "S")], reply=self._util(1.0))
             seen.usage1 = {"five_hour": {"pct": 10.0},
                            "seven_day": {"pct": 10.0}}  # the store lags
             seen.age1 = age
@@ -31244,7 +31149,7 @@ class TestSessionAffinityOnMessages:
             _, auths = self._send(certdir, [("tok-B", "S")])
             assert len(seen.fetches) == 2, "no rebuild started after the drop"
             assert auths == [f"Bearer {want}"], (age, auths)
-            assert any("dropped at its keep bar, 90%, no newer" in l
+            assert any("dropped at its keep bar, 100%, no newer" in l
                        for l in seen.logs) == (
                 want == "tok-B"), (age, seen.logs)
 
@@ -31253,13 +31158,13 @@ class TestSessionAffinityOnMessages:
         """The crossing reply came back to a client still on the old bearer,
         whose slot is not the live one: it is the slot's reading all the same."""
         seen = self._wire(monkeypatch, certdir)
-        _, auths = self._send(certdir, [("tok-A", "S")], reply=self._util(0.95))
+        _, auths = self._send(certdir, [("tok-A", "S")], reply=self._util(1.0))
         assert auths == ["Bearer tok-A"] and seen.recorded == ["1"], (
             auths, seen.recorded)
 
     def case_each_utilization_header_is_read_on_its_own(
             self, monkeypatch, certdir):
-        for five, seven in (("n/a", 0.95), (0.95, "n/a")):
+        for five, seven in (("n/a", 1.0), (1.0, "n/a")):
             self._wire(monkeypatch, certdir)
             self._seed("S", "tok-A")
             _, auths = self._send(
@@ -31278,7 +31183,7 @@ class TestSessionAffinityOnMessages:
         """T3114: an account with no 5h limit replies with a 7d reading alone.
         That reading is the whole of its use, so it drops the slot at the bar
         and keeps it under, and either way records to the kept slot."""
-        for util, want in ((0.96, "tok-B"), (0.80, "tok-A")):
+        for util, want in ((1.0, "tok-B"), (0.96, "tok-A")):
             seen = self._wire(monkeypatch, certdir)
             self._seed("S", "tok-A")
             _, auths = self._send(
@@ -31289,7 +31194,7 @@ class TestSessionAffinityOnMessages:
 
     def case_a_7d_only_reply_updates_the_last_known_use(
             self, monkeypatch, certdir):
-        """The snapshot said 10; a kept reply with 7d alone says 88 (bar 90,
+        """The snapshot said 10; a kept reply with 7d alone says 98 (bar 100,
         margin 10): a stale snapshot no longer keeps the slot. A reply whose
         5h header is there but unreadable is NOT a no-5h account, and its 7d
         figure alone is no whole reading."""
@@ -31298,7 +31203,7 @@ class TestSessionAffinityOnMessages:
                 "tok-A")):
             self._stale(monkeypatch, certdir, pct=10.0)
             _, auths = self._send(certdir, [("tok-A", "S")],
-                                  reply=self._no_5h(0.88, extra))
+                                  reply=self._no_5h(0.98, extra))
             assert auths == ["Bearer tok-A"], auths
             self._seed("S", "tok-A", age=100)
             _, auths = self._send(certdir, [("tok-B", "S")])
@@ -31385,7 +31290,7 @@ class TestSessionAffinityOnMessages:
             self, monkeypatch, certdir):
         from cswap_pin import proxy as pp
         for opts, why in (
-                (dict(pct=95.0), "(at its keep bar, 90%)"),
+                (dict(pct=100.0), "(at its keep bar, 100%)"),
                 (dict(walled=True), "walled"),
                 (dict(disabled={"1"}), "disabled"),
                 (dict(no_expiry=True), "no expiry"),
@@ -31399,7 +31304,7 @@ class TestSessionAffinityOnMessages:
                 opts, auths, seen.logs)
             assert "slot 1" in lines[0] and why in lines[0], (opts, lines)
             assert not re.search(r"tok-|@", lines[0]), "a bearer or an email"
-        seen = self._wire(monkeypatch, certdir, pct=85.0)  # within the margin
+        seen = self._wire(monkeypatch, certdir, pct=95.0)  # within the margin
         queued = []
         monkeypatch.setattr(pp, "_spawn_usage_header_recorder", queued.append)
         self._send(certdir, [("tok-A", "S0")])
@@ -31441,17 +31346,76 @@ class TestSessionAffinityOnMessages:
         assert seen.recorded == ["1"], (
             "the wall the kept account hit never reached the store", seen)
 
+    @staticmethod
+    def _wire_bytes(tls, body, session):
+        """Every byte the client reads for one request on a kept socket: the
+        head and, by its framing, the whole body."""
+        data = body.encode()
+        tls.sendall(
+            (f"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\n"
+             f"Authorization: Bearer tok-B\r\n"
+             f"x-claude-code-session-id: {session}\r\n"
+             f"Content-Length: {len(data)}\r\n\r\n").encode() + data)
+        got = b""
+        while True:
+            head, sep, rest = got.partition(b"\r\n\r\n")
+            want = re.search(rb"(?i)content-length: *(\d+)", head)
+            if sep and (len(rest) >= int(want[1]) if want
+                        else rest.endswith(b"0\r\n\r\n")):
+                return got
+            chunk = tls.recv(65536)
+            assert chunk, got
+            got += chunk
+
     def case_the_resend_after_a_take_back_carries_the_body_intact(
-            self, monkeypatch, certdir):
-        self._wire(monkeypatch, certdir)
-        self._seed("S", "tok-A")
-        body = json.dumps({"model": "claude-fable-5-1", "messages": [
-            {"role": "user", "content": "x" * 200000}]})
-        _, auths = self._send(certdir, [("tok-B", "S")], body=body,
-                              reject_bearer="tok-A", reject_status=429,
-                              reject_headers=self._wall())
-        assert auths == ["Bearer tok-A", "Bearer tok-B"], auths
-        assert self.bodies == [body.encode()] * 2, [len(b) for b in self.bodies]
+            self, monkeypatch, tmp_path):
+        """A nearly full account is kept, and may refuse with a quota 429. The
+        client reads one 200, the live account's answer whole and nothing of
+        the refusal, for a plain reply and a streamed one; the resend has the
+        same body on the client's own bearer; and the conversation's next
+        request does not try the full account."""
+        from cswap_pin import proxy as pp
+        certdir = self._old_key(tmp_path)
+        plain = json.dumps({"type": "message", "id": "msg_live"}).encode()
+        for streamed, reply in (
+                (False, b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        b"Content-Length: %d\r\n\r\n%s" % (len(plain), plain)),
+                (True, self._sse("msg_live", [
+                    {"type": "text", "text": "from the live account"}]))):
+            self._wire(monkeypatch, certdir, pct=99.5)
+            self._seed("S", "tok-A")
+            body = json.dumps({
+                "model": "claude-fable-5-1", "stream": streamed, "messages": [
+                    {"role": "user", "content": "x" * 200000}]})
+            upstream = _FakeUpstream(
+                certdir, reject_bearer="tok-A", reject_status=429,
+                reject_headers=self._wall(), reply=reply,
+                reject_body=b'{"type":"error","error":'
+                            b'{"type":"rate_limit_error"}}')
+            proxy = pp.PinProxy(certdir=certdir,
+                                pin_token_provider=lambda: "PIN-TOKEN",
+                                upstream=("127.0.0.1", upstream.port))
+            proxy._affinity_refresh_tick = lambda: None
+            proxy.start()
+            try:
+                with _kept_socket(proxy.port, certdir / "ca.pem") as tls:
+                    got = [self._wire_bytes(tls, body, "S") for _ in range(2)]
+            finally:
+                proxy.stop()
+                upstream.stop()
+            for wire in got:
+                head, _, sent = wire.partition(b"\r\n\r\n")
+                assert head.startswith(b"HTTP/1.1 200 "), (streamed, head)
+                assert wire.count(b"HTTP/1.1 ") == 1, (streamed, head)
+                assert sent == reply.partition(b"\r\n\r\n")[2], (streamed, sent)
+                assert not (b"rate_limit" in wire or b"rejected" in wire), wire
+            assert upstream.auths_seen == [
+                "Bearer tok-A", "Bearer tok-B", "Bearer tok-B"], (
+                streamed, upstream.auths_seen)
+            assert upstream.bodies_seen == [body.encode()] * 3, (
+                streamed, [len(b) for b in upstream.bodies_seen])
+            assert pp._affinity["S"][0] == "tok-B", pp._affinity["S"]
+            assert self.IDENT in pp._affinity_rest, pp._affinity_rest
 
     def case_the_request_trace_says_which_request_was_injected(
             self, monkeypatch, certdir):
@@ -31465,42 +31429,41 @@ class TestSessionAffinityOnMessages:
         assert "swapped=False kept=1 ::" in rows[0], rows
         assert "kept=" not in rows[1], rows
 
-    def case_arming_is_dynamic_plus_cache_aware(self, monkeypatch, tmp_path):
-        """The pin's rule is dynamic plus `pin.cacheAware` as the file has it
-        (the old name while that is absent); the loaded settings need no
-        `cache_aware` field. A cswap that ships `cache_aware_active` is asked
-        first."""
+    def case_arming_is_dynamic_alone(self, monkeypatch, tmp_path):
+        """`dynamic` arms and nothing else does: a `cacheAware` left in
+        settings.json under either name, true or false, is not read, warned
+        about or refused, and cswap's `cache_aware_active` is not asked."""
         from claude_swap import autoswitch, settings as cs_settings
         from cswap_pin import proxy as pp
         certdir = tmp_path / "pin-proxy"
         certdir.mkdir()
-        loaded = {}
+        loaded, said = {}, []
         monkeypatch.setattr(cs_settings, "load_settings",
                             lambda root: loaded["v"])
-
-        def read(strategy, cache_aware=None, old=None):
-            (tmp_path / "settings.json").write_text(json.dumps({
-                section: {"cacheAware": value}
-                for section, value in (("pin", cache_aware), ("autoswitch", old))
-                if value is not None}))
-            loaded["v"] = types.SimpleNamespace(
-                strategy=strategy, threshold=90.0, cache_ttl_seconds=3600.0)
-            pp._AFFINITY_CACHE.clear()
-            return pp.session_affinity_config(certdir)
-
-        monkeypatch.delattr(autoswitch, "cache_aware_active", raising=False)
-        assert read("dynamic", True) == (3600.0, 90.0, "dynamic")
-        assert read("dynamic", old="yes") == (3600.0, 90.0, "dynamic")
-        assert read("dynamic", False) is None
-        assert read("dynamic", False, old=True) is None
-        assert read("best", True) is None
-        assert read("consume-first", True) is None
-        assert read("dynamic") is None, "no switch in the file"
         monkeypatch.setattr(autoswitch, "cache_aware_active",
-                            lambda s: s.strategy == "best", raising=False)
-        assert read("best") == (3600.0, 90.0, "best"), (
-            "cswap's own answer was not the one used")
-        assert read("dynamic", True) is None
+                            lambda s: s.strategy != "dynamic", raising=False)
+        handler = logging.Handler(logging.WARNING)
+        handler.emit = said.append
+        logging.getLogger("claude-swap").addHandler(handler)
+        try:
+            for section, value in (
+                    ("pin", None), ("pin", True), ("pin", False),
+                    ("pin", "maybe"), ("autoswitch", True),
+                    ("autoswitch", False)):
+                (tmp_path / "settings.json").write_text(json.dumps(
+                    {} if value is None
+                    else {section: {"cacheAware": value}}))
+                for strategy in ("dynamic", "best", "consume-first"):
+                    loaded["v"] = types.SimpleNamespace(
+                        strategy=strategy, threshold=90.0,
+                        cache_ttl_seconds=3600.0)
+                    pp._AFFINITY_CACHE.clear()
+                    got = pp.session_affinity_config(certdir)
+                    assert got == (3600.0 if strategy == "dynamic" else None), (
+                        section, value, strategy, got)
+        finally:
+            logging.getLogger("claude-swap").removeHandler(handler)
+        assert not said, [r.getMessage() for r in said]
         assert pp.session_affinity_config(None) is None
 
     def case_the_marker_and_the_settings_key_no_longer_arm(
@@ -31514,34 +31477,11 @@ class TestSessionAffinityOnMessages:
             json.dumps({"remoteControl": {"sessionAffinity": True}}))
         monkeypatch.setattr(cs_settings, "load_settings",
                             lambda root: types.SimpleNamespace(
-                                strategy="dynamic", cache_aware=False,
-                                threshold=90.0, cache_ttl_seconds=3600.0))
+                                strategy="best", threshold=90.0,
+                                cache_ttl_seconds=3600.0))
         pp._AFFINITY_CACHE.clear()
         assert pp.session_affinity_config(certdir) is None
         assert not hasattr(pp, "_AFFINITY_SWITCH_FILE")
-
-    def case_the_file_switch_alone_arms_the_wire(self, monkeypatch, tmp_path):
-        """On a cswap whose loaded settings have no `cache_aware`, what arms
-        the wire is `autoswitch.cacheAware` in its settings.json."""
-        from claude_swap import autoswitch
-        from cswap_pin import proxy as pp
-        certdir = _make_certdir(_mkdir(tmp_path / "pin-proxy"))
-        reads_the_file = pp.switch_on
-        monkeypatch.delattr(autoswitch, "cache_aware_active", raising=False)
-        for switch, armed in ((None, False), (False, False), (True, True)):
-            (tmp_path / "settings.json").write_text(json.dumps(
-                {} if switch is None
-                else {"autoswitch": {"cacheAware": switch}}))
-            seen = self._wire(monkeypatch, certdir)
-            monkeypatch.setattr(pp, "switch_on", reads_the_file)
-            seen.loaded = types.SimpleNamespace(
-                strategy="dynamic", threshold=90.0, cache_ttl_seconds=3600.0)
-            self._seed("S", "tok-A")
-            _, auths = self._send(
-                certdir, [("tok-B", "S"), ("tok-A", "S")], body=self._body())
-            first = "tok-A" if armed else "tok-B"
-            assert auths == [f"Bearer {first}", "Bearer tok-A"], (switch, auths)
-            assert bool(seen.reads or seen.fetches) is armed, (switch, seen)
 
     @staticmethod
     def _body(ttl="1h", pad=0, tail="x"):

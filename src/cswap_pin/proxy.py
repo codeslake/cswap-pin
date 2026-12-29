@@ -3923,9 +3923,9 @@ def slow_report_ms(certdir) -> "float | None":
 # /v1/messages inside `autoswitch.cacheTtlSeconds`) keeps the account it was on
 # after cswap switches the live one, so the switch does not throw away its
 # prompt cache: the request goes out with that slot's STORED token. Armed by
-# cswap's cache-aware strategy (`dynamic` with `pin.cacheAware`), read
-# from settings on a short cache, like `slow_report_ms`. A cswap that turns
-# `dynamic` into another strategy never arms it.
+# cswap's `dynamic` strategy, read from settings on a short cache, like
+# `slow_report_ms`. A cswap that turns `dynamic` into another strategy never
+# arms it.
 _AFFINITY_RECHECK_S = 5.0
 _AFFINITY_CACHE: dict = {}
 _AFFINITY_MAX = 2048  # entries per table below
@@ -4015,34 +4015,29 @@ _affinity_snap = {"tried": -math.inf, "at": -math.inf, "busy": False,
 _affinity_logged: dict[tuple, tuple] = {}
 
 
-def session_affinity_config(certdir) -> "tuple[float, float, str] | None":
-    """(cache TTL in seconds, threshold in percent, autoswitch strategy) when
-    session affinity is armed, else None. Unreadable or absent is OFF, never an error: a switch
-    that can break a request is worse than none."""
+def session_affinity_config(certdir) -> "float | None":
+    """The cache TTL in seconds when session affinity is armed (the autoswitch
+    strategy is `dynamic`), else None. Unreadable or absent is OFF, never an
+    error: a switch that can break a request is worse than none."""
     if certdir is None:
         return None
     key = str(certdir)
-    seen, cfg = _AFFINITY_CACHE.get(key, (0.0, None))
+    seen, ttl = _AFFINITY_CACHE.get(key, (0.0, None))
     now = time.time()
     if now - seen < _AFFINITY_RECHECK_S:
-        return cfg
-    cfg = None
+        return ttl
+    ttl = None
     try:
         loaded = require("settings").load_settings(Path(certdir).parent)
-        # the pin's rule, inline; a cswap that ships a copy is asked first
-        if getattr(require("autoswitch"), "cache_aware_active",
-                   lambda s: s.strategy == "dynamic"
-                   and switch_on(Path(certdir).parent,
-                                 "pin.cacheAware"))(loaded) is True:
+        if loaded.strategy == "dynamic":
             # shortcut: one TTL for every conversation, a 5 min tier is
             # held longer than its cache; upgrade when agents on that tier
             # cost moves
-            cfg = (float(getattr(loaded, "cache_ttl_seconds", 3600.0)),
-                   float(loaded.threshold), str(loaded.strategy))
+            ttl = float(getattr(loaded, "cache_ttl_seconds", 3600.0))
     except Exception:  # noqa: BLE001 — a switch must not cost a request
-        cfg = None
-    _AFFINITY_CACHE[key] = (now, cfg)
-    return cfg
+        ttl = None
+    _AFFINITY_CACHE[key] = (now, ttl)
+    return ttl
 
 
 def _bounded_put(table: dict, key, value) -> None:
@@ -4108,17 +4103,13 @@ def _decision_value(entry):
         return entry.decision_value()
 
 
-def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
+def _affinity_rebuild(started: float) -> None:
     """Rebuild the snapshot from the store: which slot stores which token, and
     which slots may be kept (a token with an `expiresAt` that is unexpired at
     pick time, not walled, not disabled, every window under the slot's bar,
-    kept with that bar). The bar is the slot's own policy `threshold`
-    (`account_policies`), lowered to its `weekly_cap` when it has one, else the
-    one cswap's engine switches at for ``strategy`` and ``threshold``
-    (`proactive_switch_bar_pct`: `dynamic` is not the threshold). Under
-    `dynamic` it is where the engine leaves its primary, `PRIMARY_WALL_PCT`
-    points short of full (99% used, 1 point in a cswap without the constant),
-    and the slot's `threshold` or `weekly_cap` applies only when lower.
+    kept with that bar). The bar is 100% used: the account is kept until it
+    refuses. Its policy `weekly_cap` (`account_policies`) under 100 lowers it;
+    neither its `threshold` nor the engine's own lines do.
     A stored 7d window with no 5h one (an account whose 5h limit is gone) is a
     whole reading: the week is its only wall. A slot not kept is recorded with
     the reason, for `_affinity_pick` to say.
@@ -4135,20 +4126,14 @@ def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
     leaves the old snapshot to age out."""
     try:
         sw = require("switcher").ClaudeAccountSwitcher()
-        read = {"account_policies": (sw, "the global bar for every slot"),
+        read = {"account_policies": (sw, "no weekly cap"),
                 "is_account_disabled": (sw, "no slot disabled"),
-                "proactive_switch_bar_pct": (require("autoswitch"),
-                                             "the threshold as the bar"),
                 "last_engine_switch": (
                     require("autoswitch"),
                     "the engine's state file and the roster"),
-                "PRIMARY_WALL_PCT": (require("autoswitch"),
-                                     "99% under dynamic"),
                 "parse_reset_ts": (require("poll_policy"),
                                    "no window roll known")}
         lacks = {n for n, (o, _) in read.items() if not hasattr(o, n)}
-        if strategy == "dynamic":  # its bar is the wall: this one is not read
-            lacks.discard("proactive_switch_bar_pct")
         lacks -= _affinity_hooks_warned
         if lacks:  # a hook cswap dropped reads like an older host (T3312)
             _affinity_hooks_warned.update(lacks)
@@ -4158,12 +4143,6 @@ def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
                             for n in sorted(lacks)))
         policies = getattr(sw, "account_policies", dict)()
         disabled = getattr(sw, "is_account_disabled", lambda _n: False)
-        wall = (getattr(require("autoswitch"), "PRIMARY_WALL_PCT", 1.0)
-                if strategy == "dynamic" else None)
-        # an older host has no such function: its bar is the threshold
-        base = 100.0 - wall if wall is not None else getattr(
-            require("autoswitch"), "proactive_switch_bar_pct",
-            lambda _strategy, t: t)(strategy, threshold)
         try:  # (slot, trigger) of the latest switch on record, or None
             switch = getattr(require("autoswitch"), "last_engine_switch",
                              lambda _dir: _state_file_switch(sw))(sw.backup_dir)
@@ -4202,16 +4181,14 @@ def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
                     # and the week is the only wall, not a missing reading. A
                     # key that is there and unreadable stays one.
                     windows.add("5h")
-                policy = policies.get(slot)
-                bar = getattr(policy, "threshold", None)
-                bar = (base if bar is None else
-                       bar if wall is None else min(bar, base))
-                cap = getattr(policy, "weekly_cap", None)  # the fork's
+                bar = 100.0
+                # the fork's
+                cap = getattr(policies.get(slot), "weekly_cap", None)
                 if cap is not None and cap < 100.0:
                     # shortcut: weekly_cap applied to all-window headroom
                     # (stricter than cswap's weekly-only veto), upgrade to
                     # lines.weekly_capped when the pin requires a fork cswap
-                    bar = min(bar, cap)
+                    bar = cap
                 why[ident] = (
                     "walled" if getattr(entry, "walled", False) else
                     "disabled" if disabled(slot) else
@@ -4288,8 +4265,7 @@ def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
                 _affinity_snap["stuck"] -= 1
 
 
-def _affinity_kick(threshold: float, strategy: str, unseen: str = "",
-                   since: float = -math.inf) -> None:
+def _affinity_kick(unseen: str = "", since: float = -math.inf) -> None:
     """Start `_affinity_rebuild` on a thread of its own when the last one
     started `_AFFINITY_REFRESH_S` ago, or at once when none has started since
     ``since`` (monotonic: `_affinity_reread`), or at once for a client token
@@ -4336,8 +4312,7 @@ def _affinity_kick(threshold: float, strategy: str, unseen: str = "",
                if snap["stuck"] >= _AFFINITY_STUCK_MAX else ""))
     if due:
         try:
-            _spawn_usage_header_recorder(
-                lambda: _affinity_rebuild(threshold, strategy, now))
+            _spawn_usage_header_recorder(lambda: _affinity_rebuild(now))
         except Exception:  # noqa: BLE001 — no thread to start is no snapshot
             with _affinity_lock:
                 snap["busy"] = False
@@ -4468,12 +4443,11 @@ def _affinity_reread(certdir, ident: tuple, sent: str) -> "str | None":
     waited for `_AFFINITY_REREAD_WAIT_S` at most: one that started before the
     401 may hold the old token, so only one started after it counts. One
     lifecycle line per slot per `_BUSY_REPORT_COOLDOWN_S`, never a token."""
-    cfg = session_affinity_config(certdir)
-    if cfg is None:
+    if session_affinity_config(certdir) is None:
         return None
     t0 = time.monotonic()
     while True:
-        _affinity_kick(cfg[1], cfg[2], since=t0)
+        _affinity_kick(since=t0)
         with _affinity_lock:
             if _affinity_snap["at"] > t0:
                 stored = _affinity_kept.get(ident)
@@ -4546,14 +4520,13 @@ def _affinity_pick(certdir, headers) -> "tuple[str, tuple, str] | None":
     A warm session whose slot is passed over leaves one lifecycle line naming
     why (`_affinity_due`: one per reason per `_BUSY_REPORT_COOLDOWN_S`).
     """
-    cfg = session_affinity_config(certdir)
-    if cfg is None:
+    ttl = session_affinity_config(certdir)
+    if ttl is None:
         if _affinity_kept:  # switched off: nothing outlives it
             with _affinity_lock:
                 _affinity_kept.clear()
                 _affinity_why.clear()
         return None
-    ttl, threshold, strategy = cfg
     client = key = ""
     for k, v in headers:
         kl = k.lower()
@@ -4565,7 +4538,7 @@ def _affinity_pick(certdir, headers) -> "tuple[str, tuple, str] | None":
     if not (client and conv) or key not in ("", client):
         return None
     now = time.monotonic()
-    _affinity_kick(threshold, strategy)
+    _affinity_kick()
     token = line = stored = None
     unseen = ""
     with _affinity_lock:
@@ -4639,7 +4612,7 @@ def _affinity_pick(certdir, headers) -> "tuple[str, tuple, str] | None":
     if line:
         _log_lifecycle(line)
     if unseen:
-        _affinity_kick(threshold, strategy, unseen)
+        _affinity_kick(unseen)
     return (token, held, conv) if token else None
 
 
@@ -4765,13 +4738,13 @@ def _cache_aware_report(certdir) -> dict:
     snapshot freshness aside), and `ttl_left_min_s` the least TTL left among
     them. Never a session id or a byte of a conversation. Empty `slots` when
     not armed."""
-    cfg = session_affinity_config(certdir)
+    ttl = session_affinity_config(certdir)
     now = time.monotonic()
     slots: dict = {}
     with _affinity_lock:
         try:
-            for bearer, at in (_affinity.values() if cfg else ()):
-                ident, warm = _affinity_idents.get(bearer), cfg[0] - (now - at)
+            for bearer, at in (_affinity.values() if ttl else ()):
+                ident, warm = _affinity_idents.get(bearer), ttl - (now - at)
                 if ident is None or warm <= 0:
                     continue
                 row = slots.setdefault(ident[0], {
@@ -4782,7 +4755,7 @@ def _cache_aware_report(certdir) -> dict:
         except Exception:  # noqa: BLE001 — a liveness probe answers anyway
             slots = {}
     at = _affinity_snap["at"]
-    return {"armed": cfg is not None, "slots": slots,
+    return {"armed": ttl is not None, "slots": slots,
             "snapshot": {
                 "age_s": None if at == -math.inf else round(now - at, 1),
                 "last_rebuild_ms": _affinity_snap["ms"],
@@ -5990,42 +5963,21 @@ def resolve_pin_token(
     return new_data.get("accessToken"), outcome.credentials
 
 
-_BOOL_WORDS = {"true": True, "1": True, "yes": True, "on": True,
-               "false": False, "0": False, "no": False, "off": False}
-
-
 def switch_on(backup_root: Path, key: str) -> bool:
-    """One of the on/off settings the pin reads: `pin.desktopFollows`,
-    `pin.connectorsFollowPin` or `pin.cacheAware`. Absent is off. A `pin.*`
-    key takes a real boolean only.
-
-    `pin.cacheAware` was `autoswitch.cacheAware`: while the new name is absent,
-    the old one answers, read as cswap's own loader reads it."""
+    """One of the on/off settings the pin reads: `pin.desktopFollows` or
+    `pin.connectorsFollowPin`. Absent is off. It takes a real boolean only."""
     section, name = key.split(".")
     _settings = require("settings")
     raw = _settings._read_raw(_settings.settings_path(backup_root))
     values = raw.get(section)
-    if key == "pin.cacheAware" and not (
-            isinstance(values, dict) and name in values):
-        key, section = "autoswitch.cacheAware", "autoswitch"
-        values = raw.get(section)
     if not isinstance(values, dict):
         return False
     value = values.get(name, False)
     if isinstance(value, bool):
         return value
-    log = logging.getLogger("claude-swap")
-    if section == "pin":
-        log.warning("settings.json: %s %r is not true or false; using %r",
-                    key, value, False)
-        return False
-    if not isinstance(value, str):
-        return bool(value)
-    word = _BOOL_WORDS.get(value.strip().lower())
-    if word is None:
-        log.warning("settings.json: %s expects a boolean, got %r; using %r",
-                    key, value, False)
-    return bool(word)
+    logging.getLogger("claude-swap").warning(
+        "settings.json: %s %r is not true or false; using %r", key, value, False)
+    return False
 
 
 def set_switch(backup_root: Path, key: str, on: bool) -> None:
@@ -9965,26 +9917,24 @@ def menu_action(switcher, action_id: str,
 def view_switches(switcher, strategy: str) -> list:
     """The auto view's pin switches, in key order: ``(key, footer label, group,
     summary text, flip)``. ``flip()`` turns over what the file holds when it is
-    called and returns the event log line."""
+    called and returns the event log line. No row depends on ``strategy``."""
     root = switcher.backup_dir
 
-    def row(key, group, setting, name, line="{}"):
+    def row(key, setting, name):
         def flip():
             try:
                 on = not switch_on(root, setting)
                 set_switch(root, setting, on)
             except Exception as exc:
                 raise RuntimeError(f"Could not save {name}: {exc}") from exc
-            return line.format(f"{name} {'on' if on else 'off'}")
+            return f"{name} {'on' if on else 'off'}"
 
-        return (key, name.capitalize(), group,
+        return (key, name.capitalize(), "end",
                 f"{name} {'on' if switch_on(root, setting) else 'off'}", flip)
 
-    cache_aware = ([row("c", "strategy", "pin.cacheAware", "cache-aware",
-                        "— {} —")] if strategy == "dynamic" else [])
-    return cache_aware + [
-        row("d", "end", "pin.desktopFollows", "desktop follows"),
-        row("o", "end", "pin.connectorsFollowPin", "connectors follow pin"),
+    return [
+        row("d", "pin.desktopFollows", "desktop follows"),
+        row("o", "pin.connectorsFollowPin", "connectors follow pin"),
     ]
 
 
@@ -21277,10 +21227,10 @@ class PinProxy:
         try:
             rows = json.loads(
                 (self._certdir / _AFFINITY_CARRY_FILE).read_text())["rows"]
-            cfg = session_affinity_config(self._certdir)
+            ttl = session_affinity_config(self._certdir)
             wall = time.time()
             got = {s: ((r[0], r[1]), float(r[2])) for s, r in rows.items()
-                   if wall - float(r[2]) < cfg[0]}
+                   if wall - float(r[2]) < ttl}
         except Exception:  # noqa: BLE001 — no record, or armed no more
             return
         if got:
@@ -21288,22 +21238,22 @@ class PinProxy:
                 _affinity_carried.update(got)
             _log_lifecycle(f"session affinity: carried {len(got)} warm "
                            f"binding(s) in from the predecessor")
-            _affinity_kick(cfg[1], cfg[2])
+            _affinity_kick()
 
     def _carry_affinity_tick(self) -> None:
         """Write the warm bindings where a successor reads them, when armed,
         at most every 5 s and only if they changed. Sampled on the trace
         tick's own thread, never on a request. A generation that has handed
         its socket over no longer speaks."""
-        cfg = session_affinity_config(self._certdir)
+        ttl = session_affinity_config(self._certdir)
         now = time.monotonic()
-        if cfg is None or self._stop or now - self._affinity_carry_at < 5.0:
+        if ttl is None or self._stop or now - self._affinity_carry_at < 5.0:
             return
         wall = time.time()
         with _affinity_lock:
             rows = {s: [*_affinity_idents[b], round(wall - (now - at))]
                     for s, (b, at) in _affinity.items()
-                    if now - at < cfg[0] and b in _affinity_idents}
+                    if now - at < ttl and b in _affinity_idents}
         if rows != self._affinity_carry_rows:
             self._affinity_carry_at = now
             if write_carry_file(self._certdir, _AFFINITY_CARRY_FILE,
@@ -21315,15 +21265,15 @@ class PinProxy:
         session is warm: a lull of two minutes left the first request after it
         with an old one (5 of 17 measured declines). `_affinity_kick` holds
         the period."""
-        cfg = session_affinity_config(self._certdir)
-        if cfg is None or self._stop:
+        ttl = session_affinity_config(self._certdir)
+        if ttl is None or self._stop:
             return
         now = time.monotonic()
         with _affinity_lock:
             warm = _affinity_carried or any(
-                now - at < cfg[0] for _, at in _affinity.values())
+                now - at < ttl for _, at in _affinity.values())
         if warm:  # a rebuild with no session to rule on is a read for nothing
-            _affinity_kick(cfg[1], cfg[2])
+            _affinity_kick()
 
     def _follow_refresh_tick(self) -> None:
         """Keep the follow snapshot ready with no request to ask for it, while
