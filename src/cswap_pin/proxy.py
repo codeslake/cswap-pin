@@ -4067,9 +4067,10 @@ def _state_file_switch(sw) -> "tuple | None":
     own switches, the early move as `consume-first` (the pick's
     `expiring-window`), and in `engineAccount` the account it last landed on
     or accepted from a `/login`. An active account other than that one (without
-    it, other than `lastSwitchTo`) was switched to by hand or by the pin:
-    `manual`. So was the way back to it, until the state file records another
-    switch or account; a `manual` answer carries that record as a third item."""
+    it, other than `lastSwitchTo`) was switched to by hand (`cswap add` after a
+    `/login` too) or by the pin: `manual`. So was the way back to it, until the
+    state file records another switch or account; a `manual` answer carries
+    that record as a third item."""
     # the state file first: a switch writes the roster before it, so a read
     # between the two pairs the old record with the new roster, which the next
     # rebuild clears

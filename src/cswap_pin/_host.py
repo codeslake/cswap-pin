@@ -39,7 +39,8 @@ This module IS that shape. Listed once:
                                       and asks cswap's copy first)
     autoswitch.last_engine_switch     the latest switch on record, with its
                                       trigger (optional: without it the pin
-                                      reads the engine's state file)
+                                      reads the engine's state file and the
+                                      roster)
     poll_policy                       reset times of the usage windows
     macos_keychain                    macOS: whether this process is
                                       refused the Keychain
