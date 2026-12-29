@@ -131,12 +131,12 @@ limit takes the slot out at once, without waiting for the next snapshot. If the 
 a quota 429, the pin takes that answer back before the client sees any of it,
 rests the account (until the 429's reset, else 60 s) and resends on the client's
 own token, so the client hears the live account instead. A quota 429 also takes
-the slot out, until that reset and a newer reading, and so does a reply served
-as extra usage (`anthropic-ratelimit-unified-status: rejected` with
-`anthropic-ratelimit-unified-overage-in-use: true`), which the client gets as it
-is. With status `allowed` the second header marks a model the plan pays by
-credits only, and the account stays kept. A 429 without quota headers and a 529
-are relayed. A 404 is the server
+the slot out, until that reset and a newer reading, and so does any reply with
+`anthropic-ratelimit-unified-status: rejected`, whether or not the request was
+kept (a 200 served as extra usage, the live account's own 429).
+`anthropic-ratelimit-unified-overage-in-use: true` beside status `allowed` is a
+model the plan pays by credits only, and drops nothing. A 429 without quota
+headers and a 529 are relayed. A 404 is the server
 saying the thread a held send names is not on that account, and a resend on the
 live account answered 404 again every time it was measured, so it is relayed to
 the client, which replays the conversation in full and is routed to the kept

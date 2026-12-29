@@ -29842,8 +29842,7 @@ class TestSessionAffinityOnMessages:
         _, auths = self._send(certdir, [("tok-B", "S")])
         assert auths == ["Bearer tok-A"], auths
         with pp._affinity_lock:
-            assert not pp._affinity_slot_kept(
-                ("1", self.EMAIL.format("1")), time.monotonic())
+            assert not pp._affinity_slot_kept(("1", self.EMAIL.format("1")))
 
     def case_a_kept_token_thirty_seconds_from_expiry_is_declined(
             self, monkeypatch, certdir):
@@ -29920,7 +29919,7 @@ class TestSessionAffinityOnMessages:
         self._seed("S", "tok-A")
         self._send(certdir, [("tok-B", "S")], reject_bearer="tok-A",
                    reject_status=429, reject_headers=self._wall())
-        off = pp._affinity_rest[ident] - time.monotonic()
+        off = pp._affinity_rest[ident] - time.time()
         assert 3000 < off < 3700, off
         # a header-less 429 is no quota wall: relayed, no rest
         self._wire(monkeypatch, certdir)
@@ -29934,7 +29933,7 @@ class TestSessionAffinityOnMessages:
         self._seed("S", "tok-A")
         self._send(certdir, [("tok-B", "S")], reject_bearer="tok-A",
                    reject_status=403)
-        off = pp._affinity_rest[ident] - time.monotonic()
+        off = pp._affinity_rest[ident] - time.time()
         assert 30 < off < 90, off
 
     def case_other_credentials_and_sessionless_requests_are_untouched(
@@ -30491,7 +30490,7 @@ class TestSessionAffinityOnMessages:
             self, monkeypatch, certdir):
         from cswap_pin import proxy as pp
         self._stale(monkeypatch, certdir, pct=10.0)
-        pp._affinity_rest[self.IDENT] = time.monotonic() + 99
+        pp._affinity_rest[self.IDENT] = time.time() + 99
         _, auths = self._send(certdir, [("tok-B", "S")])
         assert auths == ["Bearer tok-B"], ("resting", auths)
         pp._affinity_rest.clear()
@@ -30643,7 +30642,7 @@ class TestSessionAffinityOnMessages:
         self._send(certdir, [("tok-A", "S0")])  # the first snapshot
         self._seed("S", "tok-A")
         at = pp._affinity["S"]
-        pp._affinity_rest[self.IDENT] = time.monotonic() + 99
+        pp._affinity_rest[self.IDENT] = time.time() + 99
         _, auths = self._send(certdir, [("tok-B", "S")])
         assert auths == ["Bearer tok-B"], auths
         assert pp._affinity["S"] == at, "the rest moved the binding"
@@ -30672,7 +30671,7 @@ class TestSessionAffinityOnMessages:
             self._send(certdir, [("tok-A", "S0")])
             self._seed("S", "tok-A")
             at = pp._affinity["S"]
-            pp._affinity_rest[self.IDENT] = time.monotonic() + 99
+            pp._affinity_rest[self.IDENT] = time.time() + 99
             _, auths = self._send(certdir, sub)
             assert auths == ["Bearer tok-B"], (headers, auths)
             assert pp._affinity["S"] == at, (
@@ -30903,7 +30902,7 @@ class TestSessionAffinityOnMessages:
                        b"anthropic-ratelimit-unified-5h-utilization: 1.0\r\n"
                        + self._wall(600)))
         assert self.IDENT not in pp._affinity_kept, "the 429 did not drop it"
-        assert pp._affinity_rest[self.IDENT] - time.monotonic() > 500
+        assert pp._affinity_rest[self.IDENT] - time.time() > 500
         _, auths = self._send(certdir, [("tok-B", "S2")])
         assert auths == ["Bearer tok-B"], auths
         assert pp._affinity["S2"][0] == "tok-B", (
@@ -31452,6 +31451,48 @@ class TestSessionAffinityOnMessages:
         assert self.IDENT not in pp._affinity_kept, "a newer reading undid it"
         assert pp._affinity["S2"][0] == "tok-B", pp._affinity["S2"]
 
+    def case_a_quota_429_to_the_live_accounts_own_request_takes_the_slot_out(
+            self, monkeypatch, certdir):
+        """A request the pin does not keep has no take-back, and the reply's
+        status alone says the account is spent: after a switch no warm
+        conversation is sent there to be refused and resent."""
+        from cswap_pin import proxy as pp
+        seen = self._wire(monkeypatch, certdir)
+        two = ("2", self.EMAIL.format("2"))
+        self._send(certdir, [("tok-A", "S0")])  # the first snapshot
+        assert two in pp._affinity_kept, pp._affinity_why
+        statuses, auths = self._send(
+            certdir, [("tok-B", "S1")], reject_bearer="tok-B",
+            reject_status=429, reject_headers=(
+                b"anthropic-ratelimit-unified-5h-utilization: 0.5\r\n"
+                b"anthropic-ratelimit-unified-7d-utilization: 0.5\r\n"
+                + self._wall()))
+        assert (statuses, auths) == ([429], ["Bearer tok-B"]), (statuses, auths)
+        assert two not in pp._affinity_kept, "the 429 did not drop it"
+        assert 3000 < pp._affinity_rest[two] - time.time() < 3700
+        assert seen.recorded == ["2"], seen.recorded
+        self._seed("S2", "tok-B")
+        _, auths = self._send(certdir, [("tok-A", "S2")])  # after a switch
+        assert auths == ["Bearer tok-A"], auths
+
+    def case_a_spent_account_comes_back_by_the_wall_clock(
+            self, monkeypatch, certdir):
+        """A reset is a wall time, and the monotonic clock stops while a host
+        is suspended: the first row fetched after the reset keeps the account
+        again, however little the monotonic clock has moved."""
+        from cswap_pin import proxy as pp
+        self._wire(monkeypatch, certdir)
+        self._seed("S1", "tok-A")
+        self._send(certdir, [("tok-B", "S1")], reject_bearer="tok-A",
+                   reject_status=429, reject_headers=self._wall(3600))
+        assert self.IDENT not in pp._affinity_kept, "not dropped"
+        wall = time.time
+        monkeypatch.setattr(pp.time, "time", lambda: wall() + 3601)
+        pp._affinity_snap["tried"] -= pp._AFFINITY_REFRESH_S + 1
+        self._seed("S2", "tok-A")
+        _, auths = self._send(certdir, [("tok-B", "S2")])
+        assert auths == ["Bearer tok-A"], (auths, pp._affinity_why)
+
     def case_a_kept_reply_served_as_extra_usage_ends_keeping(
             self, monkeypatch, certdir):
         """With extra usage on, a request past the limit is a paid 200, not a
@@ -31506,7 +31547,7 @@ class TestSessionAffinityOnMessages:
             assert self.IDENT not in pp._affinity_kept, head
             assert {pp._affinity[c][0] for c in ("S1", "S2", "S3")} == {
                 "tok-B"}, (head, pp._affinity)
-            off = pp._affinity_rest[self.IDENT] - time.monotonic()
+            off = pp._affinity_rest[self.IDENT] - time.time()
             assert low < off < high, (head, off)
             assert any("spent" in l for l in seen.logs), seen.logs
         # the reset passed: a newer reading keeps the account again
@@ -31672,7 +31713,7 @@ class TestSessionAffinityOnMessages:
         pp._affinity_idents.update({"tok-A": one, "tok-B": two})
         for ident, tok in ((one, "tok-A"), (two, "tok-B")):
             pp._affinity_kept[ident] = (tok, self.FAR, 90.0, None, 10.0)
-        pp._affinity_rest[two] = now + 100
+        pp._affinity_rest[two] = time.time() + 100
         for session, tok, age in (
                 ("S1", "tok-A", 60), ("S2", "tok-A", 120), ("S3", "tok-A", 7200),
                 ("S4", "tok-B", 30), ("S5", "tok-Z", 10), ("S6", "tok-A", 5)):
@@ -31952,7 +31993,7 @@ class TestSessionAffinityOnMessages:
         pp._affinity_idents["tok-A"] = self.IDENT
         pp._affinity["S"] = ("tok-A", time.monotonic())
 
-        def unreadable(ident, now):
+        def unreadable(ident):
             raise ValueError("a row the report cannot read")
 
         monkeypatch.setattr(pp, "_affinity_slot_kept", unreadable)
