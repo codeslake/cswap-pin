@@ -29363,7 +29363,7 @@ class TestSessionAffinityOnMessages:
         (certdir / pp._AFFINITY_CARRY_FILE).unlink(missing_ok=True)
         pp._affinity_snap.update(
             tried=float("-inf"), at=float("-inf"), busy=False, stuck=0,
-            failures=0, ms=None, switch=None)
+            failures=0, ms=None, switch=None, hand=None)
         # ARMED BY CSWAP'S SETTINGS: dynamic + cacheAware. The CI host's
         # claude-swap turns `dynamic` into `best`, so the loaded settings and
         # the pin's reader are faked; `seen.loaded` is what a case flips.
@@ -30213,6 +30213,72 @@ class TestSessionAffinityOnMessages:
             why = "the engine moved to slot 2 for an expiring window"
             assert (len(lines) == 1 and why in lines[0]) if want == "tok-B" \
                 else not lines, (text, seen.logs)
+
+    def case_a_host_without_the_switch_hook_reads_a_hand_switch_off_the_roster(
+            self, monkeypatch, certdir):
+        """Such a cswap records only its engine's switches. Every switch writes
+        the roster's `activeAccountNumber` and a `/login` does not, so an
+        active account the engine's record does not name was switched to by
+        hand, and so was the way back from it. A `/login` moves nothing: the
+        client's slot is not the recorded one."""
+        from claude_swap import autoswitch
+        from cswap_pin import proxy as pp
+
+        seen = self._wire(monkeypatch, certdir)
+        monkeypatch.delattr(autoswitch, "last_engine_switch")
+        sw = pp.require("switcher").ClaudeAccountSwitcher()
+        accounts = sw._get_sequence_data()["accounts"]
+        state = certdir / "autoswitch_state.json"
+        state.unlink(missing_ok=True)
+
+        def engine(to, trigger, at):  # the file as the engine writes it
+            state.write_text(json.dumps({
+                "lastSwitchTo": str(to), "lastSwitchFrom": 3 - to,
+                "lastSwitchAt": at, "leftTrigger": trigger}))
+
+        def ask(active, on, client, line=None):
+            """A warm conversation on ``on`` whose client now sends
+            ``client``: the bearer it goes out on. ``line``: what the one
+            decline line says, None for no decline."""
+            sw._get_sequence_data = lambda: {
+                "accounts": accounts, "activeAccountNumber": active}
+            pp._affinity_snap["tried"] = float("-inf")
+            pp._affinity_declined.clear()
+            seen.logs.clear()
+            self._seed("S", on)
+            _, auths = self._send(certdir, [(client, "S")])
+            lines = [l for l in seen.logs if "a warm session was not kept" in l]
+            assert (len(lines) == 1 and line in lines[0]) if line \
+                else not lines, seen.logs
+            return auths[-1].removeprefix("Bearer ")
+
+        # by hand, the engine never having switched
+        assert ask(2, "tok-A", "tok-B",
+                   "a hand switch moved to slot 2") == "tok-B"
+        # a `/login` into slot 2, then the way back
+        assert ask(1, "tok-A", "tok-B") == "tok-A"
+        assert ask(1, "tok-A", "tok-A") == "tok-A"
+        # by hand off the engine's slot, and by hand back to it
+        engine(1, "at-limit", 100.0)
+        assert ask(2, "tok-A", "tok-B",
+                   "a hand switch moved to slot 2") == "tok-B"
+        assert ask(1, "tok-B", "tok-A",
+                   "a hand switch moved to slot 1") == "tok-A"
+        # the engine's next record ends it: its own moves rule again
+        engine(2, "at-limit", 200.0)
+        assert ask(2, "tok-A", "tok-B") == "tok-A"
+        assert ask(2, "tok-A", "tok-A") == "tok-A"  # the way back stays
+        engine(2, "consume-first", 300.0)
+        assert ask(2, "tok-A", "tok-B",
+                   "the engine moved to slot 2 for an expiring") == "tok-B"
+        # a `/login` while the roster and the engine's record agree
+        engine(1, "consume-first", 400.0)
+        assert ask(1, "tok-A", "tok-B") == "tok-A"
+        # a cswap with the hook: its answer rules, not the roster
+        engine(1, "at-limit", 500.0)
+        monkeypatch.setattr(autoswitch, "last_engine_switch",
+                            lambda _dir: ("2", "at-limit"), raising=False)
+        assert ask(2, "tok-A", "tok-B") == "tok-A"
 
     def case_a_disabled_slot_is_not_kept(self, monkeypatch, certdir):
         for disabled, want in (({"1"}, "tok-B"), ({"2"}, "tok-A")):

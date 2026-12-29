@@ -4006,10 +4006,12 @@ _affinity_declined: dict[str, tuple] = {}
 # (slot, email) -> monotonic time until which a slot that refused is not kept
 _affinity_rest: dict[tuple, float] = {}
 # when the current rebuild started (`tried`: its identity), when the landed
-# snapshot's read started (`at`), whether one is running, and how many
-# abandoned ones have still not returned
+# snapshot's read started (`at`), whether one is running, how many
+# abandoned ones have still not returned, and the engine's record a switch by
+# hand was last read against (`hand`: `_state_file_switch`)
 _affinity_snap = {"tried": -math.inf, "at": -math.inf, "busy": False,
-                  "stuck": 0, "failures": 0, "ms": None, "switch": None}
+                  "stuck": 0, "failures": 0, "ms": None, "switch": None,
+                  "hand": None}
 # (slot, code) -> (monotonic time of its last lifecycle line, take-backs
 # folded into the next one)
 _affinity_logged: dict[tuple, tuple] = {}
@@ -4061,13 +4063,28 @@ def _row_has_no_5h_key(last_good) -> bool:
     return isinstance(last_good, dict) and "five_hour" not in last_good
 
 
-def _state_file_switch(backup_dir) -> "tuple[str, object] | None":
+def _state_file_switch(sw) -> "tuple[str, object] | None":
     """`last_engine_switch` for a cswap without it: (target slot, trigger) of
-    the latest switch in the engine's state file, or None. The engine calls its
-    early move `consume-first`, the pick `expiring-window`."""
-    state = _read_json(Path(backup_dir) / "autoswitch_state.json") or {}
+    the latest switch, or None. Its engine's state file records the engine's
+    own switches only, the early move as `consume-first` (the pick's
+    `expiring-window`). Every switch writes the roster's `activeAccountNumber`
+    and a `/login` does not, so an active account that record does not name
+    was switched to by hand or by the pin: `manual`. So was the way back to
+    the record's own slot, until the engine records another switch."""
+    # the roster first: the engine switches before it records, and a read
+    # between the two says `manual`
+    active = (sw._get_sequence_data() or {}).get("activeAccountNumber")
+    state = _read_json(Path(sw.backup_dir) / "autoswitch_state.json") or {}
     to, trigger = state.get("lastSwitchTo"), state.get("leftTrigger")
-    if not isinstance(to, (str, int)):
+    named = isinstance(to, (str, int))
+    if active is not None:
+        record = (to, state.get("lastSwitchAt"))
+        if (not named or str(to) != str(active)
+                or _affinity_snap["hand"] == record):
+            # in memory only: a daemon restart forgets the way back
+            _affinity_snap["hand"] = record
+            return str(active), "manual"
+    if not named:
         return None
     return str(to), "expiring-window" if trigger == "consume-first" else trigger
 
@@ -4137,7 +4154,7 @@ def _affinity_rebuild(threshold: float, strategy: str, started: float) -> None:
             lambda _strategy, t: t)(strategy, threshold)
         try:  # (slot, trigger) of the latest switch on record, or None
             switch = getattr(require("autoswitch"), "last_engine_switch",
-                             _state_file_switch)(sw.backup_dir)
+                             lambda _dir: _state_file_switch(sw))(sw.backup_dir)
         except Exception:  # noqa: BLE001 — no switch is honoured
             switch = None
         entries = sw.usage_entries_by_account(fetch=set())
