@@ -28445,7 +28445,7 @@ class TestSessionAffinityOnMessages:
                       pp._affinity_rest, pp._affinity_logged,
                       pp._affinity_dropped, pp._affinity_why,
                       pp._affinity_declined, pp._AFFINITY_CACHE,
-                      pp._affinity_carried,
+                      pp._affinity_carried, pp._spent_week_started,
                       pp._affinity_unseen, pp._affinity_hooks_warned):
             state.clear()
         (certdir / pp._AFFINITY_CARRY_FILE).unlink(missing_ok=True)
@@ -30569,6 +30569,155 @@ class TestSessionAffinityOnMessages:
         assert auths == ["Bearer tok-A"] * 3, auths
         assert self.IDENT in pp._affinity_kept, "dropped"
         assert self.IDENT not in pp._affinity_rest, pp._affinity_rest
+
+    def case_a_week_cswap_counts_as_spent_drops_the_slot(
+            self, monkeypatch, certdir):
+        """A reply's week is judged by cswap's `WEEKLY_SPENT_PCT` where that is
+        under the keep bar; its 5h window by the keep bar alone. A cswap
+        without the figure: the bar."""
+        from cswap_pin import proxy as pp
+        for spent, cap, five, seven, at in (
+                (99.0, None, 0.4, 0.99, 99),
+                (99.0, None, 0.4, 0.98, None),
+                (99.0, None, 0.99, 0.4, None),
+                (99.0, None, 1.0, 0.99, 100),
+                (None, None, 0.4, 0.99, None),
+                (None, None, 0.4, 1.0, 100),
+                (99.0, 80.0, 0.4, 0.80, 80)):
+            self._wire(monkeypatch, certdir,
+                       policies=cap and {"1": self._pol(weekly_cap=cap)})
+            monkeypatch.setattr(pp.oauth, "WEEKLY_SPENT_PCT", spent,
+                                raising=False)
+            if spent is None:
+                monkeypatch.delattr(pp.oauth, "WEEKLY_SPENT_PCT")
+            pp._affinity_kick()
+            pp._affinity_note_usage("tok-A", {
+                "anthropic-ratelimit-unified-5h-utilization": str(five),
+                "anthropic-ratelimit-unified-7d-utilization": str(seven)})
+            row = (spent, cap, five, seven)
+            assert (self.IDENT in pp._affinity_kept) is (at is None), row
+            assert pp._affinity_why[self.IDENT] == (
+                at and pp._AFFINITY_DROPPED_WHY.format(at)), (
+                row, pp._affinity_why)
+
+    def _live_store(self, monkeypatch, certdir, week=40.0):
+        """cswap's REAL store under the faked switcher, slot 2 live (bearer
+        `tok-B`) and read a minute ago with its week at ``week``; its spent
+        figure is 99. ``seen.adopted``: what was handed to the store after
+        that. ``seen.threads``: what the pin started, run at once."""
+        from claude_swap import usage_store
+        from cswap_pin import proxy as pp
+        seen = self._wire(monkeypatch, certdir)
+        monkeypatch.setattr(pp.oauth, "WEEKLY_SPENT_PCT", 99.0, raising=False)
+        seen.store = usage_store.UsageStore(
+            Path(tempfile.mkdtemp(dir=certdir)))
+        seen.ids = {n: (self.EMAIL.format(n), "org") for n in self.TOKENS}
+        end = self._iso(-86400)
+        seen.windows = {
+            "five_hour": {"pct": 30.0, "resets_at": end},
+            "seven_day": {"pct": week, "resets_at": end},
+            "scoped": [{"name": "Fable", "pct": 40.0, "resets_at": end}]}
+        seen.store.adopt({"2": (seen.windows, 60.0)}, seen.ids)
+        seen.adopted, seen.threads = [], []
+        adopt = seen.store.adopt
+
+        def _adopt(readings, identities, hold_s=None):
+            seen.adopted.append((readings, identities, hold_s))
+            return adopt(readings, identities, hold_s)
+
+        seen.store.adopt = _adopt
+        sw = pp.require("switcher").ClaudeAccountSwitcher()
+        sw._usage_store = seen.store
+        sw.usage_entries_by_account = (
+            lambda fetch=None: seen.store.entries(seen.ids))
+        monkeypatch.setattr(pp, "_spawn_usage_header_recorder",
+                            lambda fn: (seen.threads.append(fn), fn()))
+        return seen
+
+    @staticmethod
+    def _reply_read(seven, five=0.4, token="tok-B", status=b"200 OK"):
+        """The pin reads a reply's head to a request on ``token``."""
+        from cswap_pin import proxy as pp
+        head = [b"HTTP/1.1 " + status,
+                b"anthropic-ratelimit-unified-status: rejected",
+                b"anthropic-ratelimit-unified-7d-utilization: %s"
+                % str(seven).encode(),
+                b"anthropic-ratelimit-unified-7d-reset: %d"
+                % (time.time() + 7200)]
+        if five is not None:
+            head.append(b"anthropic-ratelimit-unified-5h-utilization: %s"
+                        % str(five).encode())
+        pp._note_usage_headers(head[0], head, "/v1/messages", "Bearer " + token)
+
+    def case_the_live_accounts_spent_week_is_handed_to_cswap(
+            self, monkeypatch, certdir):
+        """cswap's running engine wakes on the stored reading: the reply's two
+        windows over the stored per-model weeks, dated when the reply was read,
+        once per bearer per 30 s. Its `rejected` is not handed over."""
+        from cswap_pin import proxy as pp
+        seen = self._live_store(monkeypatch, certdir)
+        queued = []
+        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", queued.append)
+        clock = time.monotonic
+        self._reply_read(0.99)
+        self._reply_read(0.99)
+        assert len(queued) == 1, "a second thread inside 30 s"
+        monkeypatch.setattr(pp.time, "monotonic", lambda: clock() + 5)
+        queued[0]()
+        ((readings, identities, hold_s),) = seen.adopted
+        usage, age_s = readings["2"]
+        assert identities == {"2": seen.ids["2"]} and hold_s is None
+        assert 5 <= age_s < 30, age_s
+        assert usage["five_hour"]["pct"] == 40.0, usage
+        assert usage["seven_day"]["pct"] == 99.0, usage
+        assert usage["seven_day"]["resets_at"] != (
+            seen.windows["seven_day"]["resets_at"]), "not the reply's reset"
+        assert usage["scoped"] == seen.windows["scoped"], usage
+        assert "rejected" not in usage, usage
+        assert seen.store.entries(seen.ids)["2"].last_good == usage
+        (line,) = [l for l in seen.logs if "handed to cswap" in l]
+        assert "slot 2" in line and "99" in line, line
+        assert "tok-" not in line and "@" not in line, line
+        monkeypatch.setattr(pp.time, "monotonic", lambda: clock() + 31)
+        self._reply_read(0.99)
+        assert len(queued) == 2, "no thread after 30 s"
+
+        # no 5h header: the stored reading's 5h stays as it was
+        seen = self._live_store(monkeypatch, certdir)
+        self._reply_read(0.99, five=None)
+        ((readings, _, _),) = seen.adopted
+        assert readings["2"][0]["five_hour"] == seen.windows["five_hour"]
+
+    def case_nothing_else_is_handed_to_cswap(self, monkeypatch, certdir):
+        for case, stored, reply, threads in (
+                ("under the figure", 40.0, dict(seven=0.98), 0),
+                ("a 429, which `_hand_in` has", 40.0,
+                 dict(seven=0.99, status=b"429 Too Many Requests"), 0),
+                ("a bearer that is not live", 40.0,
+                 dict(seven=0.99, token="tok-A"), 1),
+                ("the store says it already", 99.0, dict(seven=0.99), 1)):
+            seen = self._live_store(monkeypatch, certdir, week=stored)
+            self._reply_read(**reply)
+            assert (len(seen.threads), seen.adopted) == (threads, []), case
+        # a cswap without the header parser: nothing handed, nothing said
+        from cswap_pin import proxy as pp
+        seen = self._live_store(monkeypatch, certdir)
+        monkeypatch.delattr(pp.oauth, "parse_unified_ratelimit_headers")
+        self._reply_read(0.99)
+        assert not seen.adopted and not [
+            l for l in seen.logs if "spent week" in l], seen.logs
+
+    def case_a_store_that_raises_costs_the_reply_nothing(
+            self, monkeypatch, certdir):
+        seen = self._live_store(monkeypatch, certdir)
+
+        def _raise(*a, **k):
+            raise OSError("/home/someone/secret")
+
+        seen.store.adopt = _raise
+        self._reply_read(0.99)
+        (line,) = [l for l in seen.logs if "OSError" in l]
+        assert "secret" not in line, line
 
     def case_the_request_trace_says_which_request_was_injected(
             self, monkeypatch, certdir):
