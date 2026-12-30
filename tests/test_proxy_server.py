@@ -30699,8 +30699,19 @@ class TestSessionAffinityOnMessages:
             seen = self._live_store(monkeypatch, certdir, week=stored)
             self._reply_read(**reply)
             assert (len(seen.threads), seen.adopted) == (threads, []), case
-        # a cswap without the header parser: nothing handed, nothing said
         from cswap_pin import proxy as pp
+        # A switch or a `cswap move` under way: slot 1 is live when the pin
+        # first asks, slot 2 once the roster has been read. The bearer matches
+        # slot 2's token, so its figures must not be stored for slot 1.
+        seen = self._live_store(monkeypatch, certdir)
+        sw = pp.require("switcher").ClaudeAccountSwitcher()
+        resolve, moved = sw.resolve_account, []
+        sw.resolve_account = lambda n: (moved.append(n), resolve(n))[1]
+        monkeypatch.setattr(pp, "_live_account_slot",
+                            lambda: "2" if moved else "1")
+        self._reply_read(0.99)
+        assert moved and not seen.adopted, seen.adopted
+        # a cswap without the header parser: nothing handed, nothing said
         seen = self._live_store(monkeypatch, certdir)
         monkeypatch.delattr(pp.oauth, "parse_unified_ratelimit_headers")
         self._reply_read(0.99)

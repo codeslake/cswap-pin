@@ -29426,7 +29426,8 @@ def _hand_in_spent_week(token: str, headers: dict, read_at: float) -> None:
         parse = getattr(oauth, "parse_unified_ratelimit_headers", None)
         if parse is None or not _has_adopt():
             return
-        # the slot first: a switch between the two reads fails the match
+        # read again before `adopt`: a switch can leave this slot with the
+        # match still passing, and a `cswap move` can renumber it
         slot = _live_account_slot()
         if slot is None or token != _active_oauth_token():
             return
@@ -29439,6 +29440,8 @@ def _hand_in_spent_week(token: str, headers: dict, read_at: float) -> None:
         usage = {**(entry.last_good or {}), **{
             k: reply[k] for k in ("five_hour", "seven_day") if k in reply}}
         _, email, org = sw.resolve_account(slot)
+        if _live_account_slot() != slot:
+            return
         sw._usage_store.adopt(
             {slot: (usage, time.monotonic() - read_at)},
             {slot: (email, org or "")})
