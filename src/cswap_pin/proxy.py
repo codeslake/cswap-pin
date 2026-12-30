@@ -28790,8 +28790,9 @@ def _hand_in(sw, slot: str, kind: str, *, reset=None, claim=None) -> dict:
     """`report_reply`'s answer for a limit or a refusal on a cswap without it:
     ``{"moved", "until"}``. Slot ``slot``'s stored reading is marked `rejected`
     (with ``claim``, the limit the API named, where there is one) and held,
-    unless it already holds the slot full until this refusal ends, then its
-    running engine is waited for. Call under `_walled_switch_lock`."""
+    unless it already holds the slot full until this refusal ends (the file is
+    then written with the row as it was), then its running engine is waited
+    for. Call under `_walled_switch_lock`."""
     until = reset if kind == "limit" and reset else time.time() + _REFUSAL_BAR_S
     entries = sw.usage_entries_by_account(fetch=set())
     # No `retry_after_s`: cswap makes a backoff of its own of one.
@@ -28804,21 +28805,23 @@ def _hand_in(sw, slot: str, kind: str, *, reset=None, claim=None) -> dict:
     state = Path(sw.backup_dir) / "autoswitch_state.json"
     # Read before the reading is stored, so no switch can be missed.
     before = (_read_json(state) or {}).get("lastSwitchAt")
-    # Not written again while the reading covers it: each write renews cswap's
-    # hold and `fetchedAt`, which puts off the slot's next usage check for as
-    # long as refusals keep coming. With no reset of its own a refusal ends at
-    # now + the bar, so that end is not compared.
+    # With no reset of its own a refusal ends at now + the bar, so that end is
+    # not compared.
     covered = _marked_walled(slot) and (
         not (kind == "limit" and reset)
         or (require("poll_policy").limiting_reset_ts(
             _decision_value(entries[slot]), _judged_models(sw)) or 0.0)
         >= reset - 60)
-    if not covered:
-        # `adopt` prints nothing: `transfer.import_usage` names the account on
-        # stderr, which is this daemon's log.
-        sw._usage_store.adopt(
-            {slot: (usage, 0.0)}, {slot: (email, org or "")},
-            hold_s=_REFUSAL_BAR_S)
+    # Written even when covered: cswap's sleeping engine wakes only on the file
+    # changing. A covered one is dated at the epoch and holds nothing, so the
+    # row stays: a new reading and hold per refusal would put off the slot's
+    # next usage check for as long as refusals keep coming.
+    # `adopt` prints nothing: `transfer.import_usage` names the account on
+    # stderr, which is this daemon's log.
+    sw._usage_store.adopt(
+        {slot: (usage, time.time() if covered else 0.0)},
+        {slot: (email, org or "")},
+        hold_s=None if covered else _REFUSAL_BAR_S)
     enabled = [n for n in entries if not sw.is_account_disabled(n)]
     if (_live_account_slot() == slot
             and not all(_marked_walled(n) for n in enabled if n != slot)

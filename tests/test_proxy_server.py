@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import contextlib
 import datetime
-import functools
 import gzip
 import errno
 import hashlib
@@ -26727,7 +26726,6 @@ class _RescueHost:
         # Filled while live: the ``handed`` store's reading has not seen it,
         # or a running engine would already have left that account.
         self.unread = set()
-        self.on_report = lambda: None  # a ``handed`` host: the pin handed in
         self.refusing = set()  # the API answers these a grant 403
         self.barred = set()  # what cswap knows it was refused on
         self.marked = set()  # what cswap's own store holds at its limit
@@ -26821,6 +26819,9 @@ class _RescueHost:
         self.stored = {}  # slot -> the reading `adopt` left there
         self.scoped = {}  # slot -> what its Fable week reads
         self.adopted = []  # (readings, identities, hold_s)
+        self.fetched = {}  # slot -> when that reading was taken
+        self.replaced = []  # slots whose reading a call replaced
+        self.held = {}  # slot -> the last `hold_s` given
         self.model = None  # `autoswitch.model`
         self.after_store = lambda: None
         if self.auto:
@@ -26828,32 +26829,30 @@ class _RescueHost:
             assert lock.acquire()
             weakref.finalize(self, lock.release)
 
-        # ``reports``: what the pin handed in. ``adopted``: what it wrote.
-        real = getattr(pp._hand_in, "__wrapped__", pp._hand_in)
-
-        @functools.wraps(real)
-        def _hand_in(sw, slot, kind, **kw):
-            host.reports.append((slot, "handed", None, None))
-            host.on_report()
-            return real(sw, slot, kind, **kw)
-
-        monkeypatch.setattr(pp, "_hand_in", _hand_in)
-
         class _UsageStore:
             def adopt(self, readings, identities, hold_s=None):
                 host.adopted.append((readings, identities, hold_s))
-                ((num, (usage, _age_s)),) = readings.items()
+                ((num, (usage, age_s)),) = readings.items()
+                host.reports.append((num, "handed", None, None))
                 time.sleep(host.slow)
                 if host.hold is not None:
                     host.hold.wait(10)
                 if host.raises is not None:
                     raise host.raises
-                host.stored[num] = usage
-                host.barred.add(num)
+                # As the real one: only a newer reading replaces the stored
+                # one, and every call writes the file the engine watches.
+                at = time.time() - age_s
+                newer = at > host.fetched.get(num, time.time() - 60)
+                if newer:
+                    host.fetched[num], host.stored[num] = at, usage
+                    host.replaced.append(num)
+                    host.barred.add(num)
+                if hold_s is not None:
+                    host.held[num] = hold_s
                 host.after_store()
                 if host.auto and num == host.live:
                     threading.Thread(target=host._engine, daemon=True).start()
-                return {num}
+                return {num} if newer else set()
 
         class _Upstream(no_switch):
             backup_dir = host.backup
@@ -27222,11 +27221,6 @@ class TestALimitOrRefusalRescuesTheSession:
             host.fill("1", 600)
             assert host.send("1").startswith(b"HTTP/1.1 401")
             host.live = "1"
-            if host.flavour == "handed":
-                # The stored reading covers this wall, so nothing is written:
-                # the engine wakes on its own, the live account now full.
-                host.on_report = lambda: threading.Thread(
-                    target=host._engine, daemon=True).start()
             got = host.send("1", session="s2")
             assert got.startswith(b"HTTP/1.1 401"), got[:60]
             assert len(host.reports) == 2, host.reports
@@ -27423,8 +27417,9 @@ class TestALimitOrRefusalRescuesTheSession:
 
     def case_ten_refusals_keep_the_first_hold_and_the_next_usage_check(
             self, monkeypatch, tmp_path):
-        """Each write renews the hold and `fetchedAt`: rewritten per refusal,
-        the account is not checked for usage while refusals keep coming."""
+        """A new reading renews the hold and `fetchedAt`: one per refusal, the
+        account is not checked for usage while refusals keep coming. Each
+        refusal still writes the file, which cswap's sleeping engine watches."""
         from claude_swap import usage_store
 
         from cswap_pin import proxy as pp
@@ -27438,10 +27433,17 @@ class TestALimitOrRefusalRescuesTheSession:
                 store, ids, switcher, _ = self._real_store(
                     monkeypatch, host, tmp_path / kind, first + 7200,
                     clock=lambda: now[0])
+                rows, files = [], [store.path.stat().st_ino]
                 for i in range(10):
                     now[0] = first + 80 * i
                     pp._hand_in(switcher(), "1", kind, reset=(
                         first + 7200 if kind == "limit" else None))
+                    # The inode: mtime is too coarse for writes this close.
+                    files.append(store.path.stat().st_ino)
+                    assert files[-1] != files[-2], (kind, i)
+                    rows.append(json.loads(
+                        store.path.read_text())["accounts"]["1"])
+                    assert rows[-1] == rows[0], (kind, i)
                     entry = store.entries(ids)["1"]
                     assert (entry.held_until, entry.fetched_at) == (
                         first + 900, first), (kind, i)
@@ -27454,7 +27456,7 @@ class TestALimitOrRefusalRescuesTheSession:
                     if due is None:
                         assert pp._marked_walled("1") is True, kind
 
-    def case_a_refusal_the_stored_reading_covers_is_not_written_again(
+    def case_a_refusal_the_stored_reading_covers_does_not_replace_it(
             self, monkeypatch):
         from cswap_pin import proxy as pp
         for host in self._handed(monkeypatch, auto=False):
@@ -27464,11 +27466,12 @@ class TestALimitOrRefusalRescuesTheSession:
             pp._hand_in(sw, "1", "limit", reset=end)
             for reset in (end, end + 60, end - 300, None):
                 pp._hand_in(sw, "1", "limit", reset=reset)
-                assert len(host.adopted) == 1, (reset, host.adopted)
+                assert len(host.replaced) == 1, (reset, host.adopted)
             pp._hand_in(sw, "1", "refused")
-            assert len(host.adopted) == 1, host.adopted
+            assert len(host.replaced) == 1, host.adopted
+            assert len(host.adopted) == 6, host.adopted  # each one wrote
             pp._hand_in(sw, "1", "limit", reset=end + 61)  # a later reset
-            assert len(host.adopted) == 2, host.adopted
+            assert len(host.replaced) == 2, host.adopted
             assert _epoch(host.stored["1"]["rejected"]["resets_at"]) == end + 61
 
         def five_hour(pct, resets_at):
@@ -27481,23 +27484,24 @@ class TestALimitOrRefusalRescuesTheSession:
             host.stored["1"] = five_hour(100.0, _iso(end))
             pp._hand_in(sw, "1", "limit", reset=end)
             pp._hand_in(sw, "1", "refused")
-            assert not host.adopted, host.adopted
+            assert not host.replaced and not host.held, host.adopted
+            assert len(host.adopted) == 2, host.adopted
             # ...but not a refusal for the week, ending later.
             pp._hand_in(sw, "1", "limit", reset=end + 90000)
-            assert len(host.adopted) == 1, host.adopted
+            assert len(host.replaced) == 1, host.adopted
             # A reading since then with room: the next refusal is news.
             for writes, kind in enumerate(("refused", "limit"), start=2):
                 host.stored["1"] = five_hour(30.0, _iso(end))
                 pp._hand_in(sw, "1", kind, reset=end)
-                assert len(host.adopted) == writes, (kind, host.adopted)
+                assert len(host.replaced) == writes, (kind, host.adopted)
             # Full, with no reset to compare: written where one is needed.
             host.stored["1"] = five_hour(100.0, None)
             pp._hand_in(sw, "1", "limit", reset=end)
-            assert len(host.adopted) == 4, host.adopted
+            assert len(host.replaced) == 4, host.adopted
             # A slot nobody can judge is written.
             monkeypatch.setattr(pp, "_marked_walled", lambda num: None)
             pp._hand_in(sw, "1", "refused")
-            assert len(host.adopted) == 5, host.adopted
+            assert len(host.replaced) == 5, host.adopted
 
     def case_a_failed_store_relays_at_once_and_logs_the_slot_and_type(
             self, monkeypatch):
