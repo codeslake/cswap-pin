@@ -19,10 +19,12 @@ This module IS that shape. Listed once:
     exceptions.AccountNotFoundError   pin resolution failures
     exceptions.ConfigError            ...
     switcher.ClaudeAccountSwitcher    the account store
-    usage_store.UsageStore.adopt      stores a limit or a refusal the pin saw
-                                      as a reading, for cswap's engine to act
-                                      on (optional: without it the 429 or 403
-                                      is relayed)
+    usage_store.UsageStore.adopt      takes a limit or a refusal the pin saw,
+                                      for cswap's engine to act on (optional:
+                                      without it the 429 or 403 is relayed)
+    usage_store.REFUSAL_S             says `adopt` takes a refusal without
+                                      figures (optional: without it the pin
+                                      hands over the stored figures with it)
     locking.FileLock                  probes whether a `cswap auto` engine
                                       holds its lock
     poll_policy                       reset times of the usage windows
