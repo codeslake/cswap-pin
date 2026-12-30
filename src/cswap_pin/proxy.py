@@ -28789,10 +28789,11 @@ _ENGINE_WAIT_S = 30.0  # cswap's own `REPORT_WAIT_S`
 def _hand_in(sw, slot: str, kind: str, *, reset=None, claim=None) -> dict:
     """`report_reply`'s answer for a limit or a refusal on a cswap without it:
     ``{"moved", "until"}``. Slot ``slot``'s stored reading is marked `rejected`
-    (with ``claim``, the limit the API named, where there is one) and held,
-    unless it already holds the slot full until this refusal ends (the file is
-    then written with the row as it was), then its running engine is waited
-    for. Call under `_walled_switch_lock`."""
+    (with ``claim``, the limit the API named, where there is one), unless it
+    already holds the slot full until this refusal ends (the file is then
+    written with the row as it was). Only the first refusal of a streak holds
+    the row. Then its running engine is waited for. Call under
+    `_walled_switch_lock`."""
     until = reset if kind == "limit" and reset else time.time() + _REFUSAL_BAR_S
     entries = sw.usage_entries_by_account(fetch=set())
     # No `retry_after_s`: cswap makes a backoff of its own of one.
@@ -28813,15 +28814,16 @@ def _hand_in(sw, slot: str, kind: str, *, reset=None, claim=None) -> dict:
             _decision_value(entries[slot]), _judged_models(sw)) or 0.0)
         >= reset - 60)
     # Written even when covered: cswap's sleeping engine wakes only on the file
-    # changing. A covered one is dated at the epoch and holds nothing, so the
-    # row stays: a new reading and hold per refusal would put off the slot's
-    # next usage check for as long as refusals keep coming.
+    # changing. A covered one is dated at the epoch, so the row stays.
+    # Only a successful usage check drops `rejected`: while it is there, a new
+    # hold would put that check off again.
+    keep_hold = covered or "rejected" in (entries[slot].last_good or {})
     # `adopt` prints nothing: `transfer.import_usage` names the account on
     # stderr, which is this daemon's log.
     sw._usage_store.adopt(
         {slot: (usage, time.time() if covered else 0.0)},
         {slot: (email, org or "")},
-        hold_s=None if covered else _REFUSAL_BAR_S)
+        hold_s=None if keep_hold else _REFUSAL_BAR_S)
     enabled = [n for n in entries if not sw.is_account_disabled(n)]
     if (_live_account_slot() == slot
             and not all(_marked_walled(n) for n in enabled if n != slot)

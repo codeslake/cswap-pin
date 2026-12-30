@@ -27430,7 +27430,7 @@ class TestALimitOrRefusalRescuesTheSession:
         for kind in ("limit", "refused"):
             for host in self._handed(monkeypatch, auto=False):
                 first = now[0]
-                store, ids, switcher, _ = self._real_store(
+                store, ids, switcher, windows = self._real_store(
                     monkeypatch, host, tmp_path / kind, first + 7200,
                     clock=lambda: now[0])
                 rows, files = [], [store.path.stat().st_ino]
@@ -27455,6 +27455,26 @@ class TestALimitOrRefusalRescuesTheSession:
                         ["1"], store.entries(ids), now[0]) == due, (kind, at)
                     if due is None:
                         assert pp._marked_walled("1") is True, kind
+
+                def refuse(at):
+                    now[0] = at
+                    pp._hand_in(switcher(), "1", kind, reset=(
+                        first + 7200 if kind == "limit" else None))
+                    return store.entries(ids)["1"]
+
+                # Past the hold with no check through: the slot stays due.
+                for at in (905, 935, 1000):
+                    entry = refuse(first + at)
+                    assert entry.held_until == first + 900, (kind, at)
+                    assert usage_store.due_candidate(
+                        ["1"], store.entries(ids), now[0]) == "1", (kind, at)
+                    assert pp._marked_walled("1") is True, (kind, at)
+                # A check gets through: the next refusal is a new streak.
+                now[0] = first + 1100
+                store.record({"1": usage_store.FetchRecord(usage=windows)}, ids)
+                assert "rejected" not in store.entries(ids)["1"].last_good
+                entry = refuse(first + 1200)
+                assert entry.held_until == first + 2100, kind
 
     def case_a_refusal_the_stored_reading_covers_does_not_replace_it(
             self, monkeypatch):
