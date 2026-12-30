@@ -24738,7 +24738,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert got.startswith(b"HTTP/1.1 401"), (
             "slot 5 holds a different account than the one that walled; the "
             f"wall is not B's: {got[:40]}")
-        assert not any("again after the pin switched off it" in x
+        assert not any("again after cswap switched off it" in x
                        for x in lines), lines
 
     def case_a_walled_slot_still_held_by_the_same_account_stays_walled(
@@ -24751,7 +24751,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         got, lines = self._wall_slot_5_then_a_stale_bearer(
             monkeypatch, held_after="a@example.com")
         assert got.startswith(b"HTTP/1.1 429"), got[:40]
-        assert any("again after the pin switched off it" in x
+        assert any("again after cswap switched off it" in x
                    for x in lines), (
             "the capture that proves the changed-hands case silent must see "
             f"the line fire here: {lines}")
@@ -26217,7 +26217,7 @@ class TestALimitOrRefusalRescuesTheSession:
                 got = host.send("1", session=session)
                 assert got.startswith(b"HTTP/1.1 403"), got[:60]
             assert len(host.reports) == 2, host.reports
-            assert not any("again after the pin switched off" in line
+            assert not any("again after cswap switched off" in line
                            for line in host.log), host.log
         for host in self._report_host(
                 monkeypatch, self.FLAVOURS, auto=False):
@@ -26948,6 +26948,30 @@ class TestALimitOrRefusalRescuesTheSession:
             for session in ("s1", "s2"):  # a repeat is handed over too
                 host.send("1", claim="five_hour", session=session)
             self._told(host, {}, {})
+
+    def case_a_refusal_cswap_drops_is_not_waited_on(self, monkeypatch):
+        """cswap drops a refusal older than its stored figures, so its engine
+        has no reason to move. A slot nobody can judge is still waited on."""
+        from cswap_pin import proxy as pp
+        monkeypatch.setattr(pp, "_ENGINE_WAIT_S", 2.0)
+        marked = pp._marked_walled
+        for host in self._bare(monkeypatch):
+            host.fetched["1"] = time.time() + 60  # figures newer than it
+            host.move = lambda: False
+            host.fill("1", 600)
+            got, took = self._timed(host)
+            assert got.startswith(b"HTTP/1.1 429"), got[:60]
+            assert took < 1.0, took
+            assert len(host.adopted) == 1 and not host.replaced, host.adopted
+            sw = pp.require("switcher").ClaudeAccountSwitcher()
+            answer = pp._hand_in(sw, "1", "limit", reset=host.full["1"])
+            assert answer == {"moved": False, "until": None}, answer
+            monkeypatch.setattr(
+                pp, "_marked_walled",
+                lambda n: None if n == "1" else marked(n))
+            began = time.monotonic()
+            pp._hand_in(sw, "1", "limit", reset=host.full["1"])
+            assert time.monotonic() - began >= 2.0
 
     def case_the_age_handed_over_counts_the_wait_for_the_lock(
             self, monkeypatch):
