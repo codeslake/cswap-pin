@@ -10621,6 +10621,9 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
     # `refresh_lock`; read by `_held_after_transient`. A blob is not a flag so
     # that a rotation by another process, never refreshed here, is not held.
     _transient_blob: list = [None]
+    # The (num, mail) the pin last stood down for, being the live login, until
+    # the store is next asked: the cache is cold because nobody has asked.
+    _stood_down: list = [None]
     # SET/CLEARED ONLY BY WHOEVER HOLDS `refresh_lock`. Lets a reader that
     # peeks the lock non-blocking (`_mint_lock_busy`) say how long it has
     # been held -- the fact that tells a stalled Keychain read apart from a
@@ -11041,6 +11044,7 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
             return None
         num, mail = target
         if is_login:
+            _stood_down[0] = target
             # NOTHING TO MINT, SO NO REASON: one carried over a handover (see
             # `_carry_in_blind_reason`) would otherwise stand for good.
             _blind("")
@@ -11296,6 +11300,9 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
                     # racing writer's newer lineage — the exact failure the
                     # gate exists to prevent.
         finally:
+            # Asked: from here a cold cache means the store gave nothing.
+            # Before the release, and after any cache write above.
+            _stood_down[0] = None
             provider._lock_acquired_at = None
             refresh_lock.release()
         # THE PROBE RUNS OUTSIDE THE LOCK: it only needs the token string,
@@ -11358,7 +11365,11 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
         target = _current_target()
         if target is None:
             return True  # pin cleared: leaving every bearer alone IS the job
-        return _pin_is_the_live_login(target[0])
+        live = _pin_is_the_live_login(target[0])
+        if live:
+            # HERE TOO, for a login only `/health` saw: see `_can_pin_now`.
+            _stood_down[0] = target
+        return live
 
     def _can_pin_now() -> bool:
         """Whether the pin can apply RIGHT NOW using only what is already in
@@ -11367,13 +11378,14 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
         exactly the call that can wedge (see `_MINT_LOCK_BOUND_S`), and
         `/health` must never make it -- see `_can_pin_from_cache`.
 
-        True on a no-op pin (nothing to swap), a cached, still-live token, or
-        a cached token inside the buffer that is held after a transient
-        refresh failure (`_held_after_transient`). False otherwise: a cold or
-        expired cache, which used to be resolved by calling `provider()` from
-        the health thread itself. The daemon-start warm (`_warm_mint_cache`)
-        is what keeps this True on a healthy daemon before the first real
-        request arrives.
+        True on a no-op pin (nothing to swap), a cached, still-live token, a
+        cached token inside the buffer that is held after a transient refresh
+        failure (`_held_after_transient`), or a cache that is cold only
+        because the pin stood down and the store has not been asked since
+        (`_stood_down`). False otherwise: a cold or expired cache, which used
+        to be resolved by calling `provider()` from the health thread itself.
+        The daemon-start warm (`_warm_mint_cache`) is what keeps this True on
+        a healthy daemon before the first real request arrives.
         """
         if pin_is_noop():
             return True
@@ -11388,9 +11400,13 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
         target = _current_target()
         if target is None:
             return True
+        # The cell BEFORE the cache: `provider` writes the cache first and
+        # clears the cell after, so this order never misses both.
+        unasked = _stood_down[0] == target
         cached = _cred_cache.get(target)
-        return bool(cached and (
-            _live_token(cached) or _held_after_transient(cached)))
+        if cached is None:
+            return unasked
+        return bool(_live_token(cached) or _held_after_transient(cached))
 
     def can_pin_cached() -> bool:
         """`_can_pin_now`, writing one line per change of its answer. THE
