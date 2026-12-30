@@ -29177,11 +29177,11 @@ def _switch_off_walled_account(
     ``x-claude-code-session-id``, plus the agent's id on a subagent's), never
     rotated on retry, unlike the bearer. The wall's bearer 401 is owed per
     conversation; the grant arm and the landed memo use the session id alone,
-    and so do the logs, plus `agent=` on a subagent's wall lines. The
-    absolute-form relay (`_plain_relay_request`) never reaches this function
-    at all: it
-    calls `_relay_response` with no `path=`, so the `/v1/messages` gate above
-    never matches. The only session-less caller is a request that DID reach
+    and so do the logs, except that a subagent's wall lines that name the
+    session also name the agent (`agent=`). The absolute-form relay
+    (`_plain_relay_request`) never reaches this function at all: it calls
+    `_relay_response` with no `path=`, so the `/v1/messages` gate above never
+    matches. The only session-less caller is a request that DID reach
     `_forward`'s MITM path with no `x-claude-code-session-id` header (an
     older Claude Code client, or cswap's own urllib fetch of the same
     routes): the bearer branch below then falls back to today's shared
@@ -29254,7 +29254,7 @@ def _switch_off_walled_account(
     global _fleet_exhausted
     grant = kind == "grant"
     # Only the wall's bearer 401 is owed per conversation, all else per session
-    # (a wall's log lines name both).
+    # (a subagent's wall lines that name the session also name the agent).
     conversation, session = session, session.partition("\n")[0]
     # daemon.log's wall readers match "429 on /v1/messages" and "relaying the
     # 429"; a refusal that is not a wall must not read as one.

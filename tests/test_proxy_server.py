@@ -23025,6 +23025,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
 
     def case_one_sessions_second_wall_right_after_a_switch_does_not_switch_again(
             self, monkeypatch):
+        import hashlib
         from cswap_pin import proxy as pp
         live = {"num": "1", "token": self.LIVE}
         calls = self._wire(
@@ -23052,7 +23053,10 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert b"anthropic-ratelimit" not in got and b"retry" not in got, got
         assert len(calls) == 1, calls
         assert "2" not in pp._walled_slots, pp._walled_slots
-        assert sum("already switched" in l for l in lines) == 1, lines
+        (line,) = [l for l in lines if "already switched" in l]
+        assert (" session=" + hashlib.sha256(b"one").hexdigest()[:12]
+                + " agent=" + hashlib.sha256(b"one\nagent-2").hexdigest()[:12]
+                + " (") in line, line
         # another session on that wall still switches
         assert wall(self.RESET_HEADER_2, "two").startswith(b"HTTP/1.1 401")
         assert len(calls) == 2, calls
