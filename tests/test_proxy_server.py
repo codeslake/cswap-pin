@@ -24481,6 +24481,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         tag = " session=" + hashlib.sha256(b"S").hexdigest()[:12]
         walls = [x for x in logged if "429 on /v1/messages" in x]
         assert len(walls) == 4 and all(tag in x for x in walls), walls
+        assert "this conversation already had its bearer" in walls[-1], walls
 
     def case_n_sessions_on_the_same_wall_share_one_headroom_read(
         self, monkeypatch,

@@ -28671,9 +28671,10 @@ def _forget_walled_slots_that_changed_hands(slot: str | None) -> tuple | None:
     dropped, not moved (as is the slot's `_refused_slots` entry, silently):
     `_walled_switch_seen` and
     `_walled_switch_seen_by_session` answer for the LIVE slot's switch-off and
-    a session's one 401 toward it (30 s negatives; the worst a drop costs is
-    one extra `switch()` or 401), and `_walled_headroom_seen` is a 5 s reading
-    of whoever held the slot.
+    the one 401 toward it, per conversation for a wall and per session for a
+    grant (30 s negatives; the worst a drop costs is one extra `switch()` or
+    401), and `_walled_headroom_seen` is a 5 s reading of whoever held the
+    slot.
 
     UNKNOWN NEVER FORGETS: an unreadable roster keeps the memos, and a slot
     seen for the first time is recorded, not forgotten. (A roster that fails
@@ -29403,8 +29404,9 @@ def _switch_off_walled_account(
                 _prune_walled_sessions(now2)
                 if session_key in _walled_switch_seen_by_session:
                     log(
-                        f"{said} — this session already had its bearer "
-                        f"converted for {ident}="
+                        f"{said} \u2014 this "
+                        f"{'session' if grant else 'conversation'} "
+                        f"already had its bearer converted for {ident}="
                         f"{reset.decode('latin1', 'replace')}, relaying "
                         f"{relay_no} rather than repeat the 401 with "
                         f"nothing changed{sess}"
