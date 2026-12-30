@@ -21958,9 +21958,11 @@ class PinProxy:
         token, borrowed = provider(), False
         # A pin that IS the live login answers None by design, and the active
         # token is then the pin's own. A cleared pin has no slot.
-        if (not token and _pin_stands_down(provider)
-                and _pinned_slot(provider) is not None):
+        if not token and _pinned_slot(provider) is not None:
             token, borrowed = _active_oauth_token(), True
+            # Asked AFTER the read: a switch during it hands over another's.
+            if not _pin_stands_down(provider):
+                token = None
         if not token:
             self._note_title_sweep("no-token")
             return 0            # nothing to do without the pinned identity
@@ -21986,8 +21988,9 @@ class PinProxy:
         self._connected_bridges = {
             r.get("id") for r in sessions
             if r.get("connection_status") == "connected" and r.get("id")}
-        # Never on a borrowed token: a switch before its read lists ANOTHER
-        # account, completely, without our bridges, and every pointer is wiped.
+        # Never on a borrowed token: a switch writes the credential before the
+        # roster, so it can list ANOTHER account, completely, without our
+        # bridges, and every pointer is wiped.
         if not borrowed and getattr(self, "_listing_complete", False):
             self.clear_dead_bridge_records(
                 {r.get("id") for r in sessions if r.get("id")})

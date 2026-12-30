@@ -2189,7 +2189,9 @@ class TestLiveRemoteControlSessions:
         else:
             pin_proxy.save_pin(tmp_path, "pin@example.com", "org")
         sw.resolve_account = lambda i: ("2", "pin@example.com", "org")
-        return pin_proxy.make_pin_token_provider(sw, "2", "pin@example.com")
+        provider = pin_proxy.make_pin_token_provider(sw, "2", "pin@example.com")
+        provider.switcher = sw  # for a case that switches accounts mid-sweep
+        return provider
 
     def case_with_no_pin_the_active_account_still_answers(
         self, tmp_path, monkeypatch
@@ -2300,8 +2302,9 @@ class TestLiveRemoteControlSessions:
         active one, and the sweep read that as nothing to do: no title was
         restored for as long as the pin stayed active (nine hours measured).
 
-        The listing is complete and nothing is cleared: a switch before the
-        token read would list another account, without any of our bridges."""
+        The listing is complete and nothing is cleared: a switch in progress
+        can still hand over another account's token, whose listing has none of
+        our bridges."""
         _, sent, cleared = self._title_sweep(
             monkeypatch, self._sweep_provider(tmp_path, "live login"))
 
@@ -2309,6 +2312,32 @@ class TestLiveRemoteControlSessions:
             ("GET", "active-token"), ("PUT", "active-token")], sent
         assert json.loads(sent[1][2]) == {"title": "my-session"}
         assert cleared == [], "a borrowed token drove the dead-record clear"
+
+    def case_a_switch_during_the_token_read_drops_the_borrowed_token(
+        self, tmp_path, monkeypatch
+    ):
+        """The provider answered None for the live login, and the account
+        switched away before the active token was read: that token is another
+        account's, and its listing would read as every bridge gone deaf."""
+        from cswap_pin import proxy as pin_proxy
+
+        provider = self._sweep_provider(tmp_path, "live login")
+        sw, sent = provider.switcher, []
+
+        def switched_read():
+            sw.active_num = sw.roster_active = "1"
+            return "other-token"
+
+        monkeypatch.setattr(pin_proxy, "_active_oauth_token", switched_read)
+        daemon = pin_proxy.PinProxy.__new__(pin_proxy.PinProxy)
+        daemon._pin_token_provider = provider
+        daemon._bridge_api = lambda *a, **k: sent.append(a)
+        daemon._connected_bridges = {"cse_live"}
+        daemon.sweep_titles_once()
+
+        assert sent == [], "the sweep asked as another account"
+        assert daemon._title_sweep_fault == "no-token"
+        assert daemon._connected_bridges == {"cse_live"}
 
     def case_the_title_sweep_borrows_no_token_from_any_other_pin(
         self, tmp_path, monkeypatch
