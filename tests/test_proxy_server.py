@@ -32,6 +32,7 @@ from pathlib import Path
 
 import pytest
 
+from cswap_pin.proxy import _hand_in as _REAL_HAND_IN
 from cswap_pin.proxy import ensure_ca
 
 from conftest import PIN_STAMP, run_cases
@@ -22466,17 +22467,19 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
     EOF_GRACE = 5  # seconds `_relay` waits for the drain's EOF
 
     @staticmethod
-    def _wire(monkeypatch, switched, raises_once=None, needs_login=False,
-              validated=True, before=None, live_token=None, usage=None,
-              snap=None, live_num="1", entry_walled=False,
-              record_usage_headers=None, fleet=None, disabled=None,
-              reason="candidates-exhausted", stored=None):
-        """Stub claude_swap's switcher so no real account store is touched.
+    def _wire(monkeypatch, switched, raises_once=None, before=None,
+              live_token=None, usage=None, live_num="1", fleet=None,
+              disabled=None, stored=None, occupant=None, adopt=True,
+              log=None):
+        """Stub claude_swap so no real account store is touched, and answer
+        the pin's hand-over (`_hand_in`) as cswap would.
 
-        ``validated=None`` omits the key entirely (an older cswap that never
-        probed the landing credential, or a probe that never ran). ``before``
-        runs at the top of `switch()`, for a case that needs to block or fail
-        inside it.
+        ``switched`` is whether cswap moved the account (a callable is asked
+        with the slot handed over). ``before`` runs at the top of the
+        hand-over, for a case that needs to block or fail inside it, and
+        ``raises_once`` makes the first one raise. A kept account's answer
+        names the fleet's reset only when every full slot proves one, as
+        `_hand_in` does.
 
         ``live_token`` is the access token the credential store hands back for
         the account cswap has ACTIVE; ``None`` (the default every case that
@@ -22484,64 +22487,51 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         also what a real host with a broken store gives, or a CALLABLE when a
         case needs it to change between relays (a same-account token
         rotation, unlike `live_num`'s account switch). ``usage`` is the
-        live slot's decision-grade usage value — ``None`` for "no reading",
-        a sentinel string, or a window dict. ``snap`` collects each
-        ``usage_entries_by_account`` ``fetch=`` argument. ``live_num`` is what
-        `current_account_number()` answers, or a CALLABLE when a case needs it
-        to change between relays; ``None`` is an UNMANAGED live login, which
-        cswap refuses to evaluate the usage of. ``entry_walled`` sets the live
-        slot's usage entry's own ``.walled`` — cswap's persisted wall, read by
-        `_live_account_headroom` before ``usage`` is even asked for its
-        decision value. ``record_usage_headers``, when given, is attached to
-        the fake switcher for `_note_usage_headers`'s own rows; omitted (the
-        default) makes the fake switcher one WITHOUT the method, which is
-        what an older cswap gives.
-
-        The returned list holds the ``models=`` basis of each `switch()` call,
-        so `len(calls)` still counts calls AND a case can assert WHICH windows
-        the ranking was told to weigh. The pin's whole responsibility here is
-        that basis; what the host then decides is the host's.
+        live slot's stored reading: ``None`` for "no reading", a sentinel
+        string, a window dict, or ``OSError`` for a store that cannot be
+        read. ``live_num`` is what `current_account_number()` answers, or a
+        CALLABLE when a case needs it to change between relays; ``None`` is an
+        UNMANAGED live login, which cswap refuses to evaluate the usage of.
 
         ``fleet``, when given, is a ``{account_num: usage_dict}`` map merged
         into what ``usage_entries_by_account`` returns, and switches on
-        ``is_account_disabled`` plus a fake ``poll_policy`` — the two symbols
-        `_fleet_earliest_provable_reset` needs and an older host lacks.
-        Omitted (the default) leaves the fake exactly as it was before this
-        parameter existed, which is what keeps every case that does not pass
-        it exercising the plain strip. A ``fleet`` usage dict may carry
-        ``_reset_ts`` directly (the fake ``poll_policy.limiting_reset_ts``
-        reads that key), or each window its own ``resets_at`` as an epoch
-        float (the fake then takes the latest >=100% one, as the real rule
-        does, and ``parse_reset_ts`` is the identity). ``disabled``
-        names which of ``fleet``'s accounts ``is_account_disabled`` answers
-        True for. ``stored`` maps an account to the ``last_good`` its entry
-        carries when that differs from its decision value (a slot cswap
-        walled: the decision value is the synthetic one, ``last_good`` the
-        reading actually measured; ``None`` is no reading); every other
-        account's ``last_good`` is its decision value. ``reason`` overrides the default ``switched=False``
-        reason string."""
+        ``is_account_disabled``, which `_fleet_earliest_provable_reset`
+        needs and an older host lacks. Omitted (the default) keeps the plain
+        strip. A ``fleet`` usage dict may carry ``_reset_ts`` directly (the
+        fake ``poll_policy.limiting_reset_ts`` reads that key), or each
+        window its own ``resets_at`` as an epoch float (the fake then takes
+        the latest >=100% one, as the real rule does, and ``parse_reset_ts``
+        is the identity). ``disabled`` names which of ``fleet``'s accounts
+        ``is_account_disabled`` answers True for. ``stored`` maps an account
+        to the ``last_good`` its entry carries when that differs from its
+        decision value (``None`` is no reading).
+
+        ``occupant`` is a ``{slot: email}`` map the roster answers from, live,
+        so a case can change who holds a slot between two relays (`cswap
+        move`); omitted, every slot holds one fixed account of its own.
+        ``adopt=False`` is a cswap whose store has no `adopt`.
+
+        Returns (and fills ``log``, when given) the (slot, kind) of each
+        hand-over."""
+        from claude_swap.exceptions import AccountNotFoundError
         from cswap_pin import proxy as pp
 
-        calls = []
+        calls = [] if log is None else log
         state = {"raised": False}
 
-        # NO `**_`: the fake's signature IS the contract. Swallowing an
-        # unknown kwarg would keep every case green while each real host
-        # raised TypeError into the relay's except and silently stopped
-        # converting any wall at all.
-        def _switch(strategy=None, json_output=False, models=None,
-                    current_at_limit=False):
-            calls.append(models)
+        def _hand(sw, slot, kind, *, reset=None, claim=None):
+            calls.append((slot, kind))
             if before is not None:
                 before()
             if raises_once is not None and not state["raised"]:
                 state["raised"] = True
                 raise raises_once
-            result = {"switched": switched, "needsLogin": needs_login,
-                      "reason": None if switched else reason}
-            if validated is not None:
-                result["validated"] = validated
-            return result
+            moved = switched(slot) if callable(switched) else switched
+            until = None
+            if not moved:
+                earliest, proven, _ = pp._fleet_earliest_provable_reset()
+                until = earliest if proven else None
+            return {"moved": moved, "until": until}
 
         def _read_credentials():
             lt = live_token() if callable(live_token) else live_token
@@ -22550,51 +22540,54 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
             return json.dumps({"claudeAiOauth": {"accessToken": lt}})
 
         def _usage_entries_by_account(fetch=None):
-            if snap is not None:
-                snap.append(fetch)
-            # Decoy rows with full headroom: a read that takes any row but
-            # the live slot answers "there is headroom" on a fleet where only
-            # the walled account is live.
+            if usage is OSError:
+                raise OSError("usage store unreadable")
+            # Decoy rows with room: a read that takes any row but the live
+            # slot answers "not full" on a fleet where only the full account
+            # is live.
             entries = {
-                # Without a row here `[None]` raises KeyError into the
-                # helper's own `except` and the unmanaged-login case passes
-                # whatever the code does.
-                None: types.SimpleNamespace(
+                num: types.SimpleNamespace(
                     decision_value=lambda models=(): {
-                        "five_hour": {"pct": 0.0}, "seven_day": {"pct": 0.0}}),
-                "2": types.SimpleNamespace(
-                    decision_value=lambda models=(): {
-                        "five_hour": {"pct": 0.0}, "seven_day": {"pct": 0.0}}),
-                "1": types.SimpleNamespace(
-                    decision_value=lambda models=(): usage,
-                    walled=entry_walled, last_good=usage),
-            }
+                        "five_hour": {"pct": 0.0}, "seven_day": {"pct": 0.0}},
+                    last_good=None)
+                for num in (None, "2")}
+            entries["1"] = types.SimpleNamespace(
+                decision_value=lambda models=(): usage, last_good=usage)
             for num, fusage in (fleet or {}).items():
                 entries[num] = types.SimpleNamespace(
                     decision_value=(lambda u: (lambda models=(): u))(fusage),
-                    walled=False,
                     last_good=(stored or {}).get(num, fusage))
             return entries
 
+        def _resolve_account(num):
+            if occupant is None:
+                return (num, f"acct-{num}@example.com", "org")
+            if num not in occupant:
+                raise AccountNotFoundError(num)
+            return (num, occupant[num], "org")
+
         _attrs = dict(
-            switch=_switch,
+            backup_dir="/nonexistent",
             _read_credentials=_read_credentials,
             current_account_number=(
                 live_num if callable(live_num) else lambda: live_num),
             usage_entries_by_account=_usage_entries_by_account,
             # Every slot holds one fixed account: a wall write needs a roster
             # that answers (an unreadable one writes no wall).
-            resolve_account=lambda num: (num, f"acct-{num}@example.com", "org"),
+            resolve_account=_resolve_account,
         )
-        if record_usage_headers is not None:
-            _attrs["record_usage_headers"] = record_usage_headers
         if fleet is not None:
             _attrs["is_account_disabled"] = (
                 lambda num: num in (disabled or ()))
+        if occupant is not None:
+            _attrs["_get_sequence_data"] = lambda: {"accounts": {
+                n: {"email": e, "organizationUuid": "org"}
+                for n, e in list(occupant.items())}}
         fake_module = type("M", (), {
             "ClaudeAccountSwitcher": staticmethod(
                 lambda: types.SimpleNamespace(**_attrs)),
         })()
+
         def _limiting_reset_ts(u, models=()):
             # a dict-level `_reset_ts` wins; otherwise the real rule: the
             # latest `resets_at` among the >=100% windows (epoch floats here)
@@ -22605,33 +22598,25 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
             return max((ra for _, pct, ra in pp.oauth.relevant_windows(u, models)
                         if pct >= 100.0 and ra is not None), default=None)
 
-        fake_poll_policy = type("PP", (), {
-            "limiting_reset_ts": staticmethod(_limiting_reset_ts),
-            "parse_reset_ts": staticmethod(lambda r: r),
-        })()
-
-        def _require(name):
-            if name == "poll_policy" and fleet is not None:
-                return fake_poll_policy
-            return fake_module
-
-        monkeypatch.setattr(pp, "require", _require)
+        modules = {
+            "poll_policy": types.SimpleNamespace(
+                limiting_reset_ts=_limiting_reset_ts,
+                parse_reset_ts=lambda r: r),
+            "settings": types.SimpleNamespace(
+                load_settings=lambda root: types.SimpleNamespace(model=None),
+                parse_model_names=lambda v: ("all",)),
+            "usage_store": types.SimpleNamespace(
+                UsageStore=type("S", (), {"adopt": None} if adopt else {})),
+        }
+        monkeypatch.setattr(
+            pp, "require", lambda name: modules.get(name, fake_module))
+        monkeypatch.setattr(pp, "_hand_in", _hand)
         pp._walled_switch_seen.clear()
         pp._walled_slots.clear()
+        pp._refused_slots.clear()
         pp._walled_switch_seen_by_session.clear()
-        pp._walled_headroom_seen.clear()
         pp._walled_slot_occupant.clear()
         pp._fleet_exhausted = (0.0, "five_hour")
-        # THE `_note_usage_headers` THROTTLES are memos of the SAME shape
-        # and outlive this case exactly like the three above: cases run
-        # alphabetically (`run_cases`'s `sorted(dir(cls))`), so a case that
-        # stamps `self.LIVE` leaves an entry in here for whichever case
-        # with that same bearer or slot sorts next, throttling it before it
-        # ever reaches the code it means to exercise. `_usage_header_seen`
-        # is keyed on the live SLOT; `_usage_header_spawn_seen` is the
-        # pre-spawn gate, keyed on the bearer.
-        pp._usage_header_seen.clear()
-        pp._usage_header_spawn_seen.clear()
         return calls
 
     @classmethod
@@ -22927,7 +22912,6 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         from cswap_pin import proxy as pp
         calls = self._wire(monkeypatch, switched=True, live_token=self.LIVE,
                            usage=self.HEADROOM)
-        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", lambda fn: None)
         monkeypatch.setattr(type(self), "UNIFIED_STATUS",
                             b"content-type: application/json")
         utilization = b"anthropic-ratelimit-unified-5h-utilization: %s\r\n"
@@ -22945,7 +22929,6 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         from cswap_pin import proxy as pp
         calls = self._wire(monkeypatch, switched=True, live_token=self.LIVE,
                            usage=self.HEADROOM)
-        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", lambda fn: None)
         monkeypatch.setattr(type(self), "UNIFIED_STATUS",
                             b"content-type: application/json")
         heads = (b"anthropic-ratelimit-unified-overage-utilization: 1.0\r\n"
@@ -22967,7 +22950,6 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         calls = self._wire(
             monkeypatch, switched=True, usage=self.HEADROOM,
             live_num=lambda: live["num"], live_token=lambda: live["token"])
-        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", lambda fn: None)
         cap = (self.CLAIM + b"overage\r\n"
                b"anthropic-ratelimit-unified-overage-utilization: 1.0\r\n")
         for num, reset in (("1", self.RESET_HEADER),
@@ -22982,9 +22964,8 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
     def case_a_quota_walls_log_lines_name_its_status_and_claim(
             self, monkeypatch):
         from cswap_pin import proxy as pp
-        self._wire(monkeypatch, switched=True, live_token=self.LIVE,
+        self._wire(monkeypatch, switched=False, live_token=self.LIVE,
                    usage=self.HEADROOM)
-        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", lambda fn: None)
         lines = []
         monkeypatch.setattr(pp, "_log_lifecycle", lines.append)
         heads = (self.CLAIM + b"five_hour\r\n"
@@ -23039,7 +23020,6 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
                                extra_headers=extra,
                                auth=f"Bearer {live['token']}")
 
-        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", lambda fn: None)
         assert wall(self.RESET_HEADER, "one\nagent-1").startswith(
             b"HTTP/1.1 401")
         live.update(num="2", token="second-token")
@@ -23070,15 +23050,12 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
 
     def case_a_second_wall_whose_account_reads_full_switches_again(
             self, monkeypatch):
-        from cswap_pin import proxy as pp
         live = {"num": "1", "token": self.LIVE}
         for window, utilization in ((b"7d", b"1.0"), (b"overage", b"1.02")):
             calls = self._wire(
                 monkeypatch, switched=True, usage=self.HEADROOM,
                 live_num=lambda: live["num"],
                 live_token=lambda: live["token"])
-            monkeypatch.setattr(
-                pp, "_spawn_usage_header_recorder", lambda fn: None)
             full = (b"anthropic-ratelimit-unified-%s-utilization: %s\r\n"
                     % (window, utilization))
             for num, reset in (("1", self.RESET_HEADER),
@@ -23117,19 +23094,6 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert len(calls) == 1, len(calls)
 
     # --- the fleet-exhausted fact (T1465) -----------------------------
-
-    def case_the_negative_lifecycle_line_carries_the_switch_reason(
-        self, monkeypatch,
-    ):
-        """`switched=False` alone conflates a fleet that is merely
-        exhausted with a switch that actually failed; the log line must
-        say which."""
-        from cswap_pin import proxy as pp
-        lines = []
-        self._wire(monkeypatch, switched=False)
-        monkeypatch.setattr(pp, "_log_lifecycle", lines.append)
-        self._relay()
-        assert any("reason=candidates-exhausted" in l for l in lines), lines
 
     def case_an_exhausted_fleet_relays_its_own_reset_instead_of_the_walls(
         self, monkeypatch,
@@ -23355,12 +23319,12 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         f7d = {"6": {"five_hour": {"pct": 100.0, "resets_at": now + 1800},
                      "seven_day": {"pct": 100.0,
                                    "resets_at": now + 86400 * 4}}}
-        own = f"anthropic-ratelimit-unified-reset: {int(now) + 600}".encode()
+        own = f"anthropic-ratelimit-unified-reset: {int(now) + 200}".encode()
         week = {"seven_day": {"pct": 40.0}}
         both = {**week, "five_hour": {"pct": 10.0}}
         live, frozen = self.LIVE, "frozen-account-token"
-        # a frozen bearer reaches `switch()` only when the live account is
-        # known walled, so those items set `entry_walled`
+        # a frozen bearer's 429 is relayed only when the live account is
+        # known full, so those items read it full
         for what, bearer, fleet, usage, upstream, relayed in (
                 ("no 5h, claim absent", live, f5h, week, b"", b"seven_day"),
                 ("no 5h, foreign name", live, f5h, week, b"seven_day_opus",
@@ -23378,8 +23342,10 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
                  b"seven_day_opus", b"five_hour"),
                 ("frozen bearer, no 5h live, names seven_day", frozen, f5h,
                  week, b"seven_day", b"seven_day")):
+            if bearer == frozen:
+                usage = {**usage, "seven_day": {"pct": 100.0}}
             self._wire(monkeypatch, switched=False, live_token=live,
-                       fleet=fleet, usage=usage, entry_walled=bearer == frozen)
+                       fleet=fleet, usage=usage)
             got = self._relay(reset=own, auth="Bearer " + bearer,
                               extra_headers=(
                 self.CLAIM + upstream + b"\r\n" if upstream else b""))
@@ -23500,17 +23466,16 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         minimum — the nearer fleet value — is what gets relayed; the far
         bearer reset never reaches the client.
 
-        The live slot is KNOWN WALLED (`entry_walled=True`, cswap's own
-        persisted wall) so the bearer branch falls through to `switch()`
-        instead of converting this to a 401 — exercising the actual
-        frozen-bearer path (proxy.py's `token != live` branch) rather than
-        skipping it via an unreadable credential store."""
+        The live slot is KNOWN full so the bearer branch relays instead of
+        converting this to a 401: the actual frozen-bearer path (proxy.py's
+        `token != live` branch), not one skipped via an unreadable credential
+        store."""
         now = time.time()
-        fleet_reset = int(now) + 1200
+        fleet_reset = int(now) + 200
         days_out = now + 86400 * 5
         self._wire(
             monkeypatch, switched=False, live_token=self.LIVE,
-            entry_walled=True,
+            usage=self.NO_HEADROOM,
             fleet={"6": {"five_hour": {"pct": 100.0}, "seven_day": {"pct": 0.0},
                          "_reset_ts": fleet_reset}},
         )
@@ -23532,17 +23497,16 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         fleet's provable worst case — the minimum, the bearer's own nearer
         reset, is what gets relayed.
 
-        The live slot is KNOWN WALLED (`entry_walled=True`, cswap's own
-        persisted wall) so the bearer branch falls through to `switch()`
-        instead of converting this to a 401 — exercising the actual
-        frozen-bearer path (proxy.py's `token != live` branch) rather than
-        skipping it via an unreadable credential store."""
+        The live slot is KNOWN full so the bearer branch relays instead of
+        converting this to a 401: the actual frozen-bearer path (proxy.py's
+        `token != live` branch), not one skipped via an unreadable credential
+        store."""
         now = time.time()
-        own_reset = int(now) + 900
+        own_reset = int(now) + 100
         days_out = now + 86400 * 5
         self._wire(
             monkeypatch, switched=False, live_token=self.LIVE,
-            entry_walled=True,
+            usage=self.NO_HEADROOM,
             fleet={"6": {"five_hour": {"pct": 100.0}, "seven_day": {"pct": 0.0},
                          "_reset_ts": days_out}},
         )
@@ -23712,19 +23676,6 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert b"anthropic-ratelimit-unified-status: rejected" not in got, got
         assert len(calls) == 1, calls
 
-    def case_the_fleet_fact_does_not_leak_across_a_different_reason(
-        self, monkeypatch,
-    ):
-        """A stale exhausted verdict from an earlier wall must not survive
-        into THIS decision when its own `switch()` reports a different
-        reason — the memo has to clear, not just fail to refresh."""
-        from cswap_pin import proxy as pp
-        self._wire(monkeypatch, switched=False, reason="some-other-reason")
-        pp._fleet_exhausted = (time.time() + 500, "seven_day")
-        got = self._relay()
-        assert b"anthropic-ratelimit-unified-status: rejected" not in got, got
-        assert pp._fleet_exhausted == (0.0, "five_hour"), pp._fleet_exhausted
-
     def case_the_fleet_fact_clears_on_a_landed_switch(self, monkeypatch):
         """A switch that actually lands says the fleet is not exhausted —
         even when a stale exhausted verdict from an earlier wall is still
@@ -23845,14 +23796,6 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
             assert got.startswith(b"HTTP/1.1 429"), got[:40]
         assert len(calls) == 1, len(calls)
 
-    def case_needs_login_is_not_a_usable_switch(self, monkeypatch):
-        """switched=True with needsLogin=True means the credential is gone,
-        not moved to a usable one — a 401 here dies on auth instead of
-        surviving a wait it could have survived."""
-        self._wire(monkeypatch, switched=True, needs_login=True)
-        got = self._relay()
-        assert got.startswith(b"HTTP/1.1 429"), got[:40]
-
     def case_an_absent_reset_header_is_never_walled(self, monkeypatch):
         """No header is no evidence of an account-level unified wall (an
         edge/gateway 429, or an org/key-scoped limit `switch()` cannot
@@ -23868,272 +23811,6 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         got = self._relay(status=b"200 OK")
         assert got.startswith(b"HTTP/1.1 200"), got[:40]
         assert not calls, len(calls)
-
-    # --- _note_usage_headers, the T1138 producer half ---------------------
-
-    _5H_HEADER = b"anthropic-ratelimit-unified-5h-utilization: 0.42\r\n"
-
-    @staticmethod
-    def _run_usage_thread_synchronously(monkeypatch):
-        """`_note_usage_headers` starts a daemon thread; racing a test
-        against it would be flaky, so this runs `fn` inline instead."""
-        from cswap_pin import proxy as pp
-        monkeypatch.setattr(pp, "_spawn_usage_header_recorder",
-                            lambda fn: fn())
-
-    def case_a_200_feeds_its_5h_headers_to_the_usage_store(self, monkeypatch):
-        """T1138: free evidence off a live reply lands on the SWAPPED
-        slot's own number, not the account the client believes it is on."""
-        self._run_usage_thread_synchronously(monkeypatch)
-        recorded = []
-        self._wire(monkeypatch, switched=True, live_token=self.LIVE,
-                   live_num="7",
-                   record_usage_headers=lambda num, headers:
-                       recorded.append((num, headers)))
-        self._relay(status=b"200 OK", reset=False, auth="Bearer " + self.LIVE,
-                    extra_headers=self._5H_HEADER)
-        assert len(recorded) == 1, recorded
-        num, headers = recorded[0]
-        assert num == "7", recorded
-        assert headers["anthropic-ratelimit-unified-5h-utilization"] == "0.42", (
-            recorded)
-
-    def case_a_threads_url_200_feeds_the_usage_store(self, monkeypatch):
-        self._run_usage_thread_synchronously(monkeypatch)
-        recorded = []
-        self._wire(monkeypatch, switched=True, live_token=self.LIVE,
-                   live_num="7",
-                   record_usage_headers=lambda num, headers:
-                       recorded.append(num))
-        self._relay(path=_THREADS_URL, status=b"200 OK", reset=False,
-                    auth="Bearer " + self.LIVE, extra_headers=self._5H_HEADER)
-        assert recorded == ["7"], recorded
-
-    def case_a_reply_with_no_utilization_header_at_all_never_calls_record(
-        self, monkeypatch,
-    ):
-        self._run_usage_thread_synchronously(monkeypatch)
-        recorded = []
-        self._wire(monkeypatch, switched=True, live_token=self.LIVE,
-                   record_usage_headers=lambda *a: recorded.append(a))
-        self._relay(status=b"200 OK", reset=False, auth="Bearer " + self.LIVE)
-        assert not recorded, recorded
-
-    def case_a_200_with_7d_headers_and_no_5h_header_records_the_7d_reading(
-        self, monkeypatch,
-    ):
-        """T3114: an account whose 5h limit is gone replies with a 7d reading
-        and no 5h header. It is a no-5h account, not an unmeasured one: the
-        reading goes to the store call with no 5h value in it (absent, never
-        0)."""
-        self._run_usage_thread_synchronously(monkeypatch)
-        recorded = []
-        self._wire(monkeypatch, switched=True, live_token=self.LIVE,
-                   live_num="8",
-                   record_usage_headers=lambda num, headers:
-                       recorded.append((num, headers)))
-        self._relay(status=b"200 OK", reset=False, auth="Bearer " + self.LIVE,
-                    extra_headers=_no_5h_headers())
-        assert len(recorded) == 1, recorded
-        num, headers = recorded[0]
-        assert num == "8", recorded
-        assert headers["anthropic-ratelimit-unified-7d-utilization"] == "0.96", (
-            recorded)
-        assert not [k for k in headers if "5h" in k], headers
-
-    def case_cswap_refusing_a_7d_only_reading_costs_the_reply_nothing(
-        self, monkeypatch,
-    ):
-        """A cswap older than its T3160 answers False for a reading with no 5h
-        value: the reply is relayed and nothing is logged as a raise."""
-        from cswap_pin import proxy as pp
-        logged = []
-        monkeypatch.setattr(pp, "_log_lifecycle", logged.append)
-        self._run_usage_thread_synchronously(monkeypatch)
-        asked = []
-        self._wire(monkeypatch, switched=True, live_token=self.LIVE,
-                   record_usage_headers=lambda *a: asked.append(a) or False)
-        got = self._relay(status=b"200 OK", reset=False,
-                          auth="Bearer " + self.LIVE,
-                          extra_headers=_no_5h_headers())
-        assert got.startswith(b"HTTP/1.1 200"), got[:40]
-        assert len(asked) == 1, asked
-        assert not any("usage-header record raised" in m for m in logged), logged
-
-    def case_many_200s_inside_30s_spawn_one_thread(self, monkeypatch):
-        """T1178: moving the throttle inside `_run` left NOTHING in front
-        of `_spawn_usage_header_recorder` -- every 200 carrying the 5h
-        header spawned its own thread, each building two
-        `ClaudeAccountSwitcher()`s before the in-thread check ever ran.
-        Counting spawns through the seam itself, without ever running
-        `fn`, isolates the pre-spawn gate from the in-thread per-slot
-        throttle the case below covers."""
-        from cswap_pin import proxy as pp
-        spawns = []
-        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", spawns.append)
-        self._wire(monkeypatch, switched=True, live_token=self.LIVE)
-        for _ in range(5):
-            self._relay(status=b"200 OK", reset=False,
-                        auth="Bearer " + self.LIVE,
-                        extra_headers=self._5H_HEADER)
-        assert len(spawns) == 1, (
-            f"many 200s inside the throttle window must spawn one thread, "
-            f"not one per reply: {len(spawns)}")
-
-    def case_a_second_reply_inside_30s_is_throttled_a_later_one_is_not(
-        self, monkeypatch,
-    ):
-        from cswap_pin import proxy as pp
-        self._run_usage_thread_synchronously(monkeypatch)
-        recorded = []
-        self._wire(monkeypatch, switched=True, live_token=self.LIVE,
-                   record_usage_headers=lambda *a: recorded.append(a))
-        pp._usage_header_seen.clear()
-        for _ in range(2):
-            self._relay(status=b"200 OK", reset=False,
-                        auth="Bearer " + self.LIVE,
-                        extra_headers=self._5H_HEADER)
-        assert len(recorded) == 1, (
-            f"a reply inside the throttle window must not record again: "
-            f"{recorded}")
-        # Age the one entry past the throttle instead of sleeping for it.
-        # Keyed on the live SLOT ("1", `_wire`'s default), not the bearer.
-        pp._usage_header_seen["1"] -= pp._USAGE_HEADER_THROTTLE_S + 1
-        # ... and the PRE-SPAWN gate, keyed on the bearer every relay above
-        # used -- unaged, it would swallow the third call before `_run`
-        # ever saw the slot entry aged above.
-        pp._usage_header_spawn_seen[self.LIVE] -= (
-            pp._USAGE_HEADER_THROTTLE_S + 1)
-        self._relay(status=b"200 OK", reset=False, auth="Bearer " + self.LIVE,
-                    extra_headers=self._5H_HEADER)
-        assert len(recorded) == 2, (
-            f"a reply after the throttle expires must record: {recorded}")
-
-    def case_a_delayed_thread_still_dates_its_slot_memo_from_its_spawn(
-        self, monkeypatch,
-    ):
-        """THE DEFECT (T1213): `_run` used to stamp `_usage_header_seen`
-        with its OWN, later `time.monotonic()` read instead of the spawn
-        gate's `now` -- so a thread that resolves after a scheduling delay
-        lands inside the OLD slot window. A second reply spawned exactly
-        30s after the FIRST one (which the pre-spawn gate must allow) then
-        found the slot memo still fresh and recorded nothing, stretching
-        two records that should be 30s apart to ~60s on a busy
-        single-token loop. Dating both memos from the SAME spawn-time
-        `now` fixes it."""
-        import time as _time
-        from cswap_pin import proxy as pp
-        captured = []
-        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", captured.append)
-        recorded = []
-        self._wire(monkeypatch, switched=True, live_token=self.LIVE,
-                   record_usage_headers=lambda *a: recorded.append(a))
-        clock = {"t": 0.0}
-        monkeypatch.setattr(_time, "monotonic", lambda: clock["t"])
-
-        self._relay(status=b"200 OK", reset=False, auth="Bearer " + self.LIVE,
-                    extra_headers=self._5H_HEADER)
-        assert len(captured) == 1, captured
-        # This thread does not get scheduled until 5s later.
-        clock["t"] = 5.0
-        captured.pop(0)()
-        assert len(recorded) == 1, recorded
-
-        # A second reply, 30s after the FIRST SPAWN -- the pre-spawn gate
-        # (keyed on spawn time) must allow it.
-        clock["t"] = 30.0
-        self._relay(status=b"200 OK", reset=False, auth="Bearer " + self.LIVE,
-                    extra_headers=self._5H_HEADER)
-        assert len(captured) == 1, captured
-        captured.pop(0)()
-        assert len(recorded) == 2, (
-            f"two replies 30s apart on one slot must each record, not be "
-            f"throttled by a slot memo dated from the first thread's late "
-            f"run time: {recorded}")
-
-    def case_two_tokens_of_the_same_slot_inside_30s_is_one_record(
-        self, monkeypatch,
-    ):
-        """THE DEFECT: keyed on the bearer, a token ROTATION on the same
-        account — the ordinary shape of a refreshed access token — was a
-        fresh key, so two different tokens of ONE slot each earned their own
-        record inside the window `record_usage_headers` means to collapse to
-        one. Keyed on the slot instead, a second reply from a rotated token
-        on the SAME live slot inside the TTL is the debounced repeat."""
-        from cswap_pin import proxy as pp
-        self._run_usage_thread_synchronously(monkeypatch)
-        recorded = []
-        # A real client always presents whatever is currently live, so the
-        # rotation moves BOTH the store's own answer and the request's own
-        # bearer together — only the slot ("1", `_wire`'s default) stays put.
-        tokens = iter([self.LIVE, self.LIVE + "-rotated"])
-        self._wire(monkeypatch, switched=True, live_token=lambda: next(tokens),
-                   record_usage_headers=lambda *a: recorded.append(a))
-        pp._usage_header_seen.clear()
-        self._relay(status=b"200 OK", reset=False, auth="Bearer " + self.LIVE,
-                    extra_headers=self._5H_HEADER)
-        self._relay(status=b"200 OK", reset=False,
-                    auth="Bearer " + self.LIVE + "-rotated",
-                    extra_headers=self._5H_HEADER)
-        assert len(recorded) == 1, (
-            f"two tokens of the same slot inside the TTL must be one "
-            f"record, not one per token: {recorded}")
-
-    def case_a_stale_token_never_calls_record(self, monkeypatch):
-        """The request's own token must equal the LIVE one, or a stale
-        session's headers would land on the healthy slot it is not
-        talking to."""
-        self._run_usage_thread_synchronously(monkeypatch)
-        recorded = []
-        self._wire(monkeypatch, switched=True, live_token=self.LIVE,
-                   record_usage_headers=lambda *a: recorded.append(a))
-        self._relay(status=b"200 OK", reset=False,
-                    auth="Bearer stale-account-token",
-                    extra_headers=self._5H_HEADER)
-        assert not recorded, recorded
-
-    def case_a_switcher_without_the_method_raises_nothing(self, monkeypatch):
-        """`_wire`'s default fake switcher has no `record_usage_headers` —
-        an older cswap, still installable as a peer.
-
-        THE HTTP STATUS ALONE CANNOT SEE THIS: `_run`'s own `except`
-        swallows an `AttributeError` from calling a method that is not
-        there and only logs it, so a reply that never even reaches `_run`
-        (the response head is already sent) reads 200 either way. The
-        assertion that actually exercises the `hasattr` guard is that
-        nothing was logged as a raise."""
-        from cswap_pin import proxy as pp
-        logged = []
-        monkeypatch.setattr(pp, "_log_lifecycle", logged.append)
-        self._run_usage_thread_synchronously(monkeypatch)
-        self._wire(monkeypatch, switched=True, live_token=self.LIVE)
-        got = self._relay(status=b"200 OK", reset=False,
-                          auth="Bearer " + self.LIVE,
-                          extra_headers=self._5H_HEADER)
-        assert got.startswith(b"HTTP/1.1 200"), got[:40]
-        assert not any("usage-header record raised" in m for m in logged), (
-            f"the missing method must be a no-op, not a caught exception: "
-            f"{logged}")
-
-    def case_a_thread_spawn_failure_does_not_abort_the_reply(self, monkeypatch):
-        """`_spawn_usage_header_recorder` is a bare `Thread.start()`, which
-        can raise `RuntimeError` under thread exhaustion — a statistic that
-        must never cost the reply it is riding on, exactly like `on_status`
-        just above it in `_relay_response`. Unguarded, this raise would
-        propagate out of `_note_usage_headers` and abort the response BEFORE
-        its head is sent."""
-        from cswap_pin import proxy as pp
-
-        def _raise(fn):
-            raise RuntimeError("can't start new thread")
-
-        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", _raise)
-        self._wire(monkeypatch, switched=True, live_token=self.LIVE)
-        got = self._relay(status=b"200 OK", reset=False,
-                          auth="Bearer " + self.LIVE,
-                          extra_headers=self._5H_HEADER)
-        assert got.startswith(b"HTTP/1.1 200"), (
-            f"a thread-spawn failure must not cost the reply: {got[:40]!r}")
 
     def case_the_switch_outcome_is_logged_both_ways(self, monkeypatch):
         """`_TRACE` is off on a daemon that is already serving, which is
@@ -24179,23 +23856,25 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         from cswap_pin import proxy as pp
         logged = []
         monkeypatch.setattr(pp, "_log_lifecycle", logged.append)
-        self._wire(monkeypatch, switched=True)
+        self._wire(monkeypatch, switched=False)
         self._relay()
         logged.clear()
         self._relay()
         assert any(b"9999999999" in m.encode() for m in logged), logged
 
     def case_a_second_429_on_the_same_wall_still_gets_the_401(self, monkeypatch):
-        """A retry that reused the stale bearer, or a second concurrent
-        connection on the same wall, must not re-attempt the switch — that
-        would either churn accounts or dogpile the cross-process locks ten
-        at once. But the account for THIS wall is already switched off, so
-        the client must still see the 401, not the wall 429 relayed
-        verbatim — a debounced switch is not a debounced conversion."""
-        calls = self._wire(monkeypatch, switched=True)
-        first = self._relay()
+        """A retry that reused the stale bearer must not hand the wall over
+        again, and the account for THIS wall has already moved, so the client
+        must still see the 401, not the wall 429 relayed verbatim: a
+        debounced hand-over is not a debounced conversion."""
+        live = {"num": "1", "token": self.LIVE}
+        calls = self._wire(
+            monkeypatch, switched=True, usage=self.HEADROOM,
+            live_num=lambda: live["num"], live_token=lambda: live["token"])
+        first = self._relay(auth="Bearer " + self.LIVE)
         assert first.startswith(b"HTTP/1.1 401"), first[:40]
-        second = self._relay()
+        live.update(num="2", token="second-token")
+        second = self._relay(auth="Bearer " + self.LIVE)
         assert second.startswith(b"HTTP/1.1 401"), second[:40]
         assert len(calls) == 1, len(calls)
 
@@ -24238,19 +23917,11 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
             f"one attempt is spent forever: {len(calls)}")
 
     def case_a_settled_conversion_never_expires(self, monkeypatch):
-        """ONLY A NEGATIVE EXPIRES. The account for this wall really is
-        switched off, so re-running `switch()` on a later repeat would churn
-        accounts for nothing — and `current_at_limit=True` would then pin the
-        HEALTHY account it just landed on to 0.0."""
+        """ONLY A NEGATIVE EXPIRES: a move is recorded with no retry time."""
         from cswap_pin import proxy as pp
-        monkeypatch.setattr(pp, "_WALLED_SWITCH_RAISE_TTL", 0.0)
-        calls = self._wire(monkeypatch, switched=True)
-        for _ in range(3):
-            got = self._relay()
-            assert got.startswith(b"HTTP/1.1 401"), got[:40]
-        assert len(calls) == 1, (
-            "a wall this daemon already converted is settled forever: "
-            f"{len(calls)}")
+        self._wire(monkeypatch, switched=True)
+        assert self._relay().startswith(b"HTTP/1.1 401")
+        assert pp._walled_switch_seen[(b"9999999999", "1")][:2] == (True, None)
 
     def case_a_stale_bearer_converts_without_switching(self, monkeypatch):
         """THE HALF THAT RELEASES THE SESSION, 2026-09-09 03:25:25Z.
@@ -24304,84 +23975,30 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         from Claude Code's partial-result set). The bearer being stale says
         the client would rebuild; it says nothing about whether what it
         rebuilds onto can serve. A relayed 429 costs a sleep the owner can
-        Esc; this must fall through to `switch()` and look for somewhere
-        better instead of forging the 401."""
+        Esc. The wall is another account's, so nothing is handed over."""
         calls = self._wire(monkeypatch, switched=False,
                            live_token=self.LIVE, usage=self.NO_HEADROOM)
         got = self._relay(auth="Bearer stale-account-token")
         assert got.startswith(b"HTTP/1.1 429"), got[:40]
-        assert len(calls) == 1, (
-            "no headroom on the live account is not a verdict to answer 401 "
-            f"on; the switch still owes an attempt: {len(calls)}")
+        assert not calls, calls
 
     def case_an_unknown_headroom_reading_converts_when_not_known_walled(
         self, monkeypatch,
     ):
-        """INVERTED (T1178): `decision_value` returns None for "no reading
+        """`decision_value` returns None for "no reading
         recent enough to act on" — a property of the CACHE, not evidence
         the account is walled. Failing closed on it forged the "nowhere to
         land" 429 whenever the cache was merely cold, with a perfectly
         healthy account sitting live — the OTHER direction of the
-        2026-09-07 opus Critical this reversal is safe against, because
-        `walled` (below) still fails closed on the wall this daemon or
-        cswap actually knows about."""
+        2026-09-07 opus Critical this is safe against, because a reading
+        that says full still relays."""
         calls = self._wire(monkeypatch, switched=False,
                            live_token=self.LIVE, usage=None)
         got = self._relay(auth="Bearer stale-account-token")
         assert got.startswith(b"HTTP/1.1 401"), got[:40]
         assert not calls, (
             f"an unknown reading on an account not known walled must "
-            f"convert without ever reaching switch(): {calls}")
-
-    def case_an_unknown_headroom_on_a_slot_this_daemon_walled_relays_the_429(
-        self, monkeypatch,
-    ):
-        """THE FIRST CONTROL. Unknown headroom converts only when the live
-        account is not KNOWN walled — `_walled_slots` is this daemon's own
-        record of a wall it saw directly on this slot, and a cold cache
-        must not override it."""
-        calls = self._wire(monkeypatch, switched=False,
-                           live_token=self.LIVE, usage=None)
-        from cswap_pin import proxy as pp
-        pp._walled_slots["1"] = time.time() + 3600
-        got = self._relay(auth="Bearer stale-account-token")
-        assert got.startswith(b"HTTP/1.1 429"), got[:40]
-        assert len(calls) == 1, (
-            f"a slot this daemon already knows is walled must not convert "
-            f"on an unknown reading: {calls}")
-
-    def case_an_unknown_headroom_on_cswaps_own_persisted_wall_relays_the_429(
-        self, monkeypatch,
-    ):
-        """THE SECOND CONTROL. `_live_account_headroom` reads `0.0`, not
-        `None`, off `entry.walled` — cswap's OWN persisted wall on the live
-        slot — so this is a KNOWN wall too, even though `_walled_slots`
-        (this daemon's own memory) never saw it."""
-        calls = self._wire(monkeypatch, switched=False, live_token=self.LIVE,
-                           usage=self.HEADROOM, entry_walled=True)
-        got = self._relay(auth="Bearer stale-account-token")
-        assert got.startswith(b"HTTP/1.1 429"), got[:40]
-        assert len(calls) == 1, (
-            f"cswap's own persisted wall must not be overridden by an "
-            f"otherwise-good reading: {calls}")
-
-    def case_the_headroom_read_refetches_rather_than_trusting_the_cache(
-        self, monkeypatch,
-    ):
-        """`fetch=set()` forbids every fetch, so `decision_value` is None on
-        any account nobody polled inside `STALE_OK_S` (300s) — and a wall is
-        exactly when nobody has. `switch()` itself refetches; so must this,
-        or the conversion is unavailable at the only moment it is needed."""
-        snap = []
-        self._wire(monkeypatch, switched=False, live_token=self.LIVE,
-                   usage=self.HEADROOM, snap=snap)
-        self._relay(auth="Bearer stale-account-token")
-        assert snap == [{"1"}], (
-            "the read must name the live slot: `fetch=None` reserves with "
-            "`respect_plans=True`, so a row that is stale but not yet "
-            "poll-due is NOT refetched and the reading can describe the "
-            "account as it was before it walled — and it sweeps every managed "
-            f"account over the network to do it: {snap}")
+            f"convert with nothing handed over: {calls}")
 
     def case_a_request_with_no_bearer_never_converts(self, monkeypatch):
         """NOTHING KILLED THE `token and` GUARD. Every case that predates the
@@ -24401,12 +24018,12 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         """`current_account_number()` answers None for a live login cswap does
         not own — deliberately, with no fallback to the recorded
         `activeAccountNumber`, so nobody evaluates the wrong account's usage.
-        There is then no live account to read headroom for."""
+        There is then no live account to hand anything over for."""
         calls = self._wire(monkeypatch, switched=False, live_token=self.LIVE,
                            usage=self.HEADROOM, live_num=None)
         got = self._relay(auth="Bearer stale-account-token")
         assert got.startswith(b"HTTP/1.1 429"), got[:40]
-        assert len(calls) == 1, len(calls)
+        assert not calls, calls
 
     def case_an_unreadable_live_account_never_converts(self, monkeypatch):
         """The identity half fails closed too: with no answer to "which
@@ -24496,25 +24113,6 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert agent(b"S\nagent-1") in repeat, repeat
         assert "this conversation already had its bearer" in repeat, repeat
 
-    def case_n_sessions_on_the_same_wall_share_one_headroom_read(
-        self, monkeypatch,
-    ):
-        """THE DEFECT (T1213): keying the 401 per session (above) is right,
-        but each of the N sessions then also asked `_live_account_headroom`
-        on its own -- N usage fetches under `_walled_switch_lock` where the
-        old SHARED memo used to pay for one. A short (reset, slot) verdict
-        cache lets the N sessions still each get their own 401 while the
-        underlying reading is asked for once."""
-        snap = []
-        self._wire(monkeypatch, switched=False, live_token=self.LIVE,
-                   usage=self.HEADROOM, snap=snap)
-        for sid in ("cse_a", "cse_b", "cse_c"):
-            got = self._relay(auth="Bearer stale-account-token", session=sid)
-            assert got.startswith(b"HTTP/1.1 401"), (sid, got[:40])
-        assert len(snap) == 1, (
-            f"N stale sessions on one wall must share one headroom read, "
-            f"not pay their own: {snap}")
-
     def case_one_session_gets_one_401_per_ttl_even_as_its_token_rotates(
         self, monkeypatch,
     ):
@@ -24561,79 +24159,19 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert not calls, (
             f"no repeat from this session may reach switch(): {calls}")
 
-    def case_a_reading_missing_a_base_window_converts(self, monkeypatch):
-        """INVERTED (T1178): `oauth.relevant_windows` appends 5h and 7d only
-        when each is present, so this reading is UNKNOWN (not "90% full") —
-        `account_headroom` never even runs on it, `_live_account_headroom`
-        returns `None`, and `None` now converts when the account is not
-        known walled, same as any other unknown reading."""
-        calls = self._wire(monkeypatch, switched=False, live_token=self.LIVE,
-                           usage={"five_hour": {"pct": 10.0}})
-        got = self._relay(auth="Bearer stale-account-token")
-        assert got.startswith(b"HTTP/1.1 401"), got[:40]
-        assert not calls, calls
-
-    def case_a_no_5h_account_has_its_headroom_from_its_week(self, monkeypatch):
-        """T3114. The row of an account whose 5h limit is gone has no
-        `five_hour` key (cswap's poller omits it) and a readable week, so its
-        headroom is the week's (and its scoped windows'), as the affinity rule
-        reads the same row: a complete reading, not an unknown one. Unknown
-        stays unknown (fails open, T1178) for a 5h key that is there and
-        unreadable, for no 7d window, and for a 5h window the fresh reading
-        dropped as rolled while `last_good` still has the key."""
-        from cswap_pin import proxy as pp
-        past = time.time() - 3600
-        week = {"seven_day": {"pct": 40.0}}
-        for what, usage, stored, want in (
-                ("week alone", week, None, 60.0),
-                ("week full", {"seven_day": {"pct": 100.0}}, None, 0.0),
-                ("week and scoped", {**week, "scoped": [
-                    {"name": "Fable", "pct": 90.0}]}, None, 10.0),
-                ("5h unreadable", {**week, "five_hour": {"pct": None}},
-                 None, None),
-                ("no 7d window", {"scoped": [{"name": "Fable", "pct": 90.0}]},
-                 None, None),
-                ("5h rolled out of the fresh reading", week,
-                 {"five_hour": {"pct": 30.0, "resets_at": past}, **week},
-                 None)):
-            self._wire(monkeypatch, switched=False, fleet={"6": usage},
-                       stored={"6": stored or usage})
-            assert pp._live_account_headroom("6") == want, what
-        # and through the bearer branch: a full week is a KNOWN wall there,
-        # so the stale bearer is not converted and switch() is asked
-        calls = self._wire(monkeypatch, switched=False, live_token=self.LIVE,
-                           usage={"seven_day": {"pct": 100.0}})
-        got = self._relay(auth="Bearer stale-account-token")
-        assert got.startswith(b"HTTP/1.1 429"), got[:40]
-        assert len(calls) == 1, len(calls)
-
-    def case_a_scoped_only_reading_converts(self, monkeypatch):
-        """INVERTED (T1178): with no 5h/7d measured at all this reading is
-        UNKNOWN too, by the same rule as the case above — `oauth.py` writes
-        `five_hour`/`seven_day` conditionally, so this shape is permitted by
-        the host, and an unknown reading on an account not known walled
-        converts."""
-        calls = self._wire(
-            monkeypatch, switched=False, live_token=self.LIVE,
-            usage={"scoped": [{"name": "Fable", "pct": 10.0}]})
-        got = self._relay(auth="Bearer stale-account-token")
-        assert got.startswith(b"HTTP/1.1 401"), got[:40]
-        assert not calls, calls
-
     def case_an_over_limit_reading_fails_closed(self, monkeypatch):
-        """A window past 100% gives a NEGATIVE headroom. `> 0` is the test,
-        not `is not None`, and not `>= 0`."""
+        """A window past 100% is full too: `>= 100` is the test."""
         calls = self._wire(
             monkeypatch, switched=False, live_token=self.LIVE,
             usage={"five_hour": {"pct": 120.0}, "seven_day": {"pct": 20.0}})
         got = self._relay(auth="Bearer stale-account-token")
         assert got.startswith(b"HTTP/1.1 429"), got[:40]
-        assert len(calls) == 1, len(calls)
+        assert not calls, calls
 
     def case_a_sentinel_reading_converts(self, monkeypatch):
-        """INVERTED (T1178): `decision_value` returns a SENTINEL STRING as
+        """`decision_value` returns a SENTINEL STRING as
         well as a dict or None — a rate-limited row says so that way. Not a
-        dict, so not a number, so UNKNOWN rather than "no headroom" — and an
+        dict, so no window of it reads full, and an
         unknown reading on an account not known walled converts."""
         calls = self._wire(monkeypatch, switched=False, live_token=self.LIVE,
                            usage="rate_limited")
@@ -24705,22 +24243,6 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
             f"the second wall never reached switch(), so the 429 above does "
             f"not show the bearer branch was closed: {calls}")
 
-    def case_a_hairline_headroom_is_logged_as_itself(self, monkeypatch):
-        """I1: `{headroom:.0f}` printed "0% headroom; relaying a 401" for the
-        very band the branch was taken on, so the only post-hoc evidence
-        contradicted the decision it recorded. This round's own event took two
-        analyzers to read out of daemon.log; a line that lies costs a third."""
-        from cswap_pin import proxy as pp
-        logged = []
-        monkeypatch.setattr(pp, "_log_lifecycle", logged.append)
-        self._wire(monkeypatch, switched=False, live_token=self.LIVE,
-                   usage={"five_hour": {"pct": 99.9}, "seven_day": {"pct": 20.0}})
-        self._relay(auth="Bearer stale-account-token")
-        line = next(m for m in logged if "no longer the live account" in m)
-        assert "0.1% headroom" in line, (
-            f"the headroom that decided the branch must be readable: {line!r}")
-        assert "0% headroom" not in line, line
-
     def case_two_accounts_sharing_a_reset_epoch_decide_separately(
         self, monkeypatch,
     ):
@@ -24755,22 +24277,10 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
     # carry a NAMED rationale for one combination; this one walks every row of
     # the model so a combination nobody imagined cannot go missing quietly.
 
-    HEADROOM_USAGE = {
-        "Ample": {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 20.0}},
-        "Hairline": {"five_hour": {"pct": 99.9}, "seven_day": {"pct": 20.0}},
-        "Exhausted": {"five_hour": {"pct": 100.0}, "seven_day": {"pct": 20.0}},
-        "OverLimit": {"five_hour": {"pct": 120.0}, "seven_day": {"pct": 20.0}},
-        "NoReading": None,
-        "Sentinel": "rate_limited",
-        "MissingBaseWindow": {"five_hour": {"pct": 10.0}},
-        "ScopedOnly": {"scoped": [{"name": "Fable", "pct": 10.0}]},
-    }
-    SWITCH_WIRING = {
-        "LandedValidated": dict(switched=True, validated=True),
-        "LandedUnvalidated": dict(switched=True, validated=None),
-        "NoCandidate": dict(switched=False),
-        "NeedsLogin": dict(switched=True, needs_login=True),
-        "Raised": dict(switched=True),
+    STORE_USAGE = {
+        "Full": {"five_hour": {"pct": 100.0}, "seven_day": {"pct": 20.0}},
+        "NotFull": {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 20.0}},
+        "Unreadable": OSError,
     }
 
     @classmethod
@@ -24800,28 +24310,27 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
     def _model_expects(row):
         """The SPEC, read off the model -- never a second copy of the code.
 
-        A wall 429 becomes a 401 when, and only when, one of two things is
+        A wall 429 becomes a 401 when, and only when, one of three things is
         true: an earlier call for this same (wall, account) already converted
-        it, or the client's bearer is no longer the live account AND that
-        account is not KNOWN to be walled (T1178: an UNKNOWN reading now
-        converts too, same as a good one -- every row here has an empty
-        `_walled_slots` and `entry.walled=False`, since neither is a
-        parameter of this model; the two known-walled controls live as their
-        own named cases instead of a ninth `Headroom` value). Only a
-        MEASURED non-positive headroom (Exhausted, OverLimit) still relays.
+        it (and no managed slot is live to be on it again), or the client's
+        bearer is no longer the live account AND that account is not KNOWN to
+        be full (an unreadable store converts like a reading with room: every
+        row here has an empty `_walled_slots`), or the wall is the live
+        account's own and cswap moved off it.
         """
         if row["ResetHeader"] == "Absent":
             return False, 0
-        if row["MemoEntry"] == "SettledConversion":
+        managed = row["LiveSlot"] == "Managed"
+        if row["MemoEntry"] == "SettledConversion" and not managed:
             return True, 0
         if row["MemoEntry"] == "LiveNegative":
             return False, 0
-        stale_bearer = (row["Authorization"] == "BearerStale"
-                        and row["LiveToken"] == "Readable"
-                        and row["LiveSlot"] == "Managed")
-        if stale_bearer and row["Headroom"] not in ("Exhausted", "OverLimit"):
-            return True, 0
-        return row["Switch"] == "LandedValidated", 1
+        if (row["Authorization"] == "BearerStale"
+                and row["LiveToken"] == "Readable"):
+            return managed and row["Store"] != "Full", 0
+        if not managed:
+            return False, 0
+        return row["Answer"] == "Moved", 1
 
     def case_every_row_of_the_pict_model(self, monkeypatch):
         """One row per pairwise combination, expected outcome derived from the
@@ -24838,17 +24347,13 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
             slot = "1" if row["LiveSlot"] == "Managed" else None
             calls = self._wire(
                 monkeypatch,
+                switched=row["Answer"] != "Kept",
                 live_token=self.LIVE if row["LiveToken"] == "Readable" else None,
-                usage=self.HEADROOM_USAGE[row["Headroom"]],
+                usage=self.STORE_USAGE[row["Store"]],
                 live_num=slot,
-                before=_raise if row["Switch"] == "Raised" else None,
-                **self.SWITCH_WIRING[row["Switch"]])
+                before=_raise if row["Answer"] == "Raised" else None)
             key = (b"9999999999", slot)
-            # `decided_at` in the past: this fixture's `ClaudeAccountSwitcher`
-            # has no `.switch` class attribute (`_wire`'s lambda returns an
-            # instance, not a class), so `_switch_takes_exclude` always reads
-            # False here and the re-decide gate this fix adds never opens —
-            # the model's own rows carry no case for it.
+            # in the past, so this request's own look postdates the verdict
             decided_at = time.monotonic() - 1.0
             if row["MemoEntry"] == "SettledConversion":
                 pp._walled_switch_seen[key] = (True, None, decided_at)
@@ -24931,51 +24436,6 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         line = next(m for m in logged if "no longer the live account" in m)
         assert " session=- (" in line and " agent=" not in line, line
 
-    def case_a_switch_without_a_validated_landing_relays_the_429_with_headers_stripped(
-        self, monkeypatch,
-    ):
-        """`switch()` landed a credential but never probed it live (an older
-        cswap on the host, or a probe that did not run) — no `validated`
-        key at all. A 401 here would rebuild CC onto a credential nobody
-        confirmed is alive, which is worse than the wall it replaces."""
-        from cswap_pin import proxy as pp
-        logged = []
-        monkeypatch.setattr(pp, "_log_lifecycle", logged.append)
-        calls = self._wire(monkeypatch, switched=True, validated=None)
-        got = self._relay()
-        assert got.startswith(b"HTTP/1.1 429"), got[:40]
-        assert self.RESET_HEADER not in got, got[:80]
-        assert self.RETRY_AFTER not in got, got[:80]
-        assert sum(
-            "did not validate the landing credential (validated absent), "
-            "relaying the 429 with headers stripped" in m for m in logged
-        ) == 1, logged
-        second = self._relay()
-        assert second.startswith(b"HTTP/1.1 429"), second[:40]
-        assert self.RESET_HEADER not in second, second[:80]
-        assert len(calls) == 1, len(calls)
-
-    def case_a_switch_with_validated_false_relays_the_429_with_headers_stripped(
-        self, monkeypatch,
-    ):
-        """Same as the missing-key case, spelled the other way: `switch()`
-        ran the probe and it came back dead."""
-        from cswap_pin import proxy as pp
-        logged = []
-        monkeypatch.setattr(pp, "_log_lifecycle", logged.append)
-        calls = self._wire(monkeypatch, switched=True, validated=False)
-        got = self._relay()
-        assert got.startswith(b"HTTP/1.1 429"), got[:40]
-        assert self.RESET_HEADER not in got, got[:80]
-        assert self.RETRY_AFTER not in got, got[:80]
-        assert sum(
-            "did not validate the landing credential (validated False), "
-            "relaying the 429 with headers stripped" in m for m in logged
-        ) == 1, logged
-        second = self._relay()
-        assert second.startswith(b"HTTP/1.1 429"), second[:40]
-        assert len(calls) == 1, len(calls)
-
     def case_two_concurrent_429s_on_the_same_wall_wait_for_the_switch(
         self, monkeypatch,
     ):
@@ -25019,62 +24479,23 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert results["b"].startswith(b"HTTP/1.1 401"), results["b"][:40]
         assert len(calls) == 1, len(calls)
 
-    def case_two_concurrent_429s_on_the_same_wall_wait_for_the_switch_with_the_gate_open(
-        self, monkeypatch,
-    ):
-        """THE STORM BOUND WITH THE RE-DECIDE GATE ABLE TO OPEN. The case
-        above runs on `_wire`, where `_switch_takes_exclude()` reads False,
-        so it never exercises the `redecide` branch at all — nothing there
-        proves the storm still collapses into one `switch()` call once a
-        host CAN take `exclude`. Thread b reads its own slot (`seen_at`)
-        while thread a's `switch()` is still blocked, so that read predates
-        `decided_at` by construction: `seen_at >= decided_at` must read
-        False for it, same as the case above, one `switch()` call for both
-        429s."""
-        entered = threading.Event()
-        release = threading.Event()
-
-        def _block():
-            entered.set()
-            assert release.wait(timeout=5), "release never set — test bug"
-
-        calls = self._wire_exclude_capable(monkeypatch, switched=True,
-                                            before=_block)
-
-        results = {}
-
-        def _run(key):
-            results[key] = self._relay()
-
-        t1 = threading.Thread(target=_run, args=("a",))
-        t1.start()
-        assert entered.wait(timeout=5), "switch() never started"
-
-        t2 = threading.Thread(target=_run, args=("b",))
-        t2.start()
-        time.sleep(0.2)
-        assert "b" not in results, results
-        release.set()
-        t1.join(timeout=5)
-        t2.join(timeout=5)
-
-        assert results["a"].startswith(b"HTTP/1.1 401"), results["a"][:40]
-        assert results["b"].startswith(b"HTTP/1.1 401"), results["b"][:40]
-        assert len(calls) == 1, len(calls)
-
     def case_a_different_wall_switches_again(self, monkeypatch):
         """The debounce keys on the WALL's own reset value, not on a time
-        window or the account identity: a different wall must switch again
-        even seconds later, and a wall already seen must never re-switch no
-        matter how long it persists — but its already-converted 401 is what
-        every later repeat of it sees."""
-        calls = self._wire(monkeypatch, switched=True)
-        first = self._relay(reset=self.RESET_HEADER)
-        assert first.startswith(b"HTTP/1.1 401"), first[:40]
-        second = self._relay(reset=self.RESET_HEADER_2)
-        assert second.startswith(b"HTTP/1.1 401"), second[:40]
+        window or the account identity: a different wall is handed over again
+        even seconds later, and a client still on a wall already left gets its
+        401 without another hand-over."""
+        live = {"num": "1"}
+        calls = self._wire(
+            monkeypatch, switched=True, usage=self.HEADROOM,
+            live_num=lambda: live["num"],
+            live_token=lambda: "token-" + live["num"])
+        for num, reset in (("1", self.RESET_HEADER), ("2", self.RESET_HEADER_2)):
+            live["num"] = num
+            got = self._relay(reset=reset, auth="Bearer token-" + num)
+            assert got.startswith(b"HTTP/1.1 401"), (num, got[:40])
         assert len(calls) == 2, len(calls)
-        third = self._relay(reset=self.RESET_HEADER)
+        live["num"] = "3"
+        third = self._relay(reset=self.RESET_HEADER, auth="Bearer token-1")
         assert third.startswith(b"HTTP/1.1 401"), third[:40]
         assert len(calls) == 2, len(calls)
 
@@ -25084,57 +24505,6 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
             got = self._relay(path=path)
             assert got.startswith(b"HTTP/1.1 429"), (path, got)
         assert not calls, "the switch must only ever be tried for a model route"
-
-    def case_a_wall_with_nowhere_to_land_is_relayed_not_converted(
-        self, monkeypatch, certdir,
-    ):
-        """THE EVENT, 2026-09-07 ~18:1xZ, through the real MITM.
-
-        Account-2 walled, the failover moved to Account-4, Account-4 was Fable
-        100%. The ranking never saw that window — `switch_off_at_limit_account`
-        weighs 5h/7d only — so the switch landed, the pin answered 401, Claude
-        Code rebuilt onto Account-4, walled again, and the retry loop exhausted
-        into `authentication_failed`. That reason is not in Claude Code's
-        partial-result set {rate_limit, overloaded, server_error}, so three
-        fable team leads lost their context outright instead of sleeping
-        (req_011Cepk7iQtQCjPtKjVxCxna and two siblings in the same minute).
-
-        THE ASSERTION THAT DISCRIMINATES IS THE BASIS, not the status: with no
-        candidate the pin relays a 429 either way. `models=("all",)` folds
-        EVERY scoped weekly window the account reports into the comparison
-        (`oauth.relevant_windows`, the `all` sentinel), which is the one thing
-        that makes a full Fable window able to stop the conversion. What the
-        host then decides on that basis is the host's.
-
-        End to end rather than straight into `_relay_response`, because the
-        request and the response are handled in different methods and a wiring
-        that never reaches the relay is invisible from the cases next door."""
-        from cswap_pin.proxy import PinProxy
-
-        calls = self._wire(monkeypatch, switched=False)
-        upstream = _FakeUpstream(certdir, reply=(
-            b"HTTP/1.1 429 Too Many Requests\r\n" + self.RESET_HEADER
-            + b"\r\n" + self.UNIFIED_STATUS + b"\r\n"
-            + self.RETRY_AFTER + b"\r\nContent-Length: 0\r\n"
-            b"Connection: close\r\n\r\n"))
-        proxy = PinProxy(certdir=certdir,
-                         pin_token_provider=lambda: "PIN-TOKEN",
-                         upstream=("127.0.0.1", upstream.port))
-        proxy.start()
-        try:
-            status = _request_through_proxy(
-                proxy.port, certdir / "ca.pem", "/v1/messages",
-                bearer="disk-token",
-                body=json.dumps({"model": "claude-fable-5-1", "max_tokens": 4}),
-            )
-        finally:
-            proxy.stop()
-            upstream.stop()
-        assert calls == [("all",)], (
-            "the ranking was not told to weigh the per-model weekly windows, "
-            "so a target full on the model this request needs is invisible to "
-            f"it and the wall becomes a 401 with nowhere to land: {calls}")
-        assert status == 429, status
 
     def case_the_bearer_reaches_the_relay_through_the_real_mitm(
         self, monkeypatch, certdir,
@@ -25259,236 +24629,42 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
 
     # --- a walled slot going live again inside its own wall (T1111) -------
 
-    @staticmethod
-    def _wire_exclude_capable(monkeypatch, switched, exclude_param=True,
-                               validated=True, live_token=None, live_num="1",
-                               before=None, occupant=None,
-                               refused_param=False, kwargs_log=None):
-        """`ClaudeAccountSwitcher` as a real CLASS carrying `switch` as an
-        ordinary method, so `_switch_takes_exclude`'s
-        `inspect.signature(...ClaudeAccountSwitcher.switch)` can actually see
-        whether `exclude` is in it. `_wire`'s lambda returns an INSTANCE, so
-        `ClaudeAccountSwitcher.switch` there has no `.switch` attribute at
-        all and `_switch_takes_exclude` reads False on the AttributeError —
-        which is what keeps every case above this one immune to the
-        re-decide gate regardless of timing. This wiring is what exercises
-        it. ``before``, as in `_wire`, runs at the top of `switch()`, for a
-        case that needs to block inside it. ``occupant`` is a ``{slot:
-        email}`` map `resolve_account` answers from, live, so a case can
-        change who holds a slot between two relays (`cswap move`); omitted,
-        every slot holds one fixed account of its own. ``refused_param``
-        adds `current_refused` to the signature (a host that can mark a
-        refusal); without it the signature is `exclude` alone, the older
-        host. ``kwargs_log``, when given, collects every `switch()` call's
-        keyword arguments as a dict, which `calls` (the `exclude` values)
-        cannot say. ``switched`` and ``live_token`` may be callables, a
-        fleet that moves: ``switched(exclude)`` answers whether this call
-        lands, ``live_token()`` which bearer is live now."""
-        from claude_swap.exceptions import AccountNotFoundError
-        from cswap_pin import proxy as pp
-        calls = []
-
-        def _read_credentials(self):
-            if live_token is None:
-                raise OSError("credential store unreadable")
-            return json.dumps({"claudeAiOauth": {"accessToken": (
-                live_token() if callable(live_token) else live_token)}})
-
-        def _current_account_number(self):
-            return live_num() if callable(live_num) else live_num
-
-        if refused_param:
-            def _switch(self, strategy=None, json_output=False, models=None,
-                        current_at_limit=False, current_refused=False,
-                        exclude=None):
-                calls.append(exclude)
-                if kwargs_log is not None:
-                    kwargs_log.append(dict(
-                        strategy=strategy, json_output=json_output,
-                        models=models, current_at_limit=current_at_limit,
-                        current_refused=current_refused, exclude=exclude))
-                if before is not None:
-                    before()
-                did = switched(exclude) if callable(switched) else switched
-                return {"switched": did, "needsLogin": False,
-                        "validated": validated,
-                        "reason": None if did else "candidates-exhausted"}
-        elif exclude_param:
-            def _switch(self, strategy=None, json_output=False, models=None,
-                        current_at_limit=False, exclude=None):
-                calls.append(exclude)
-                if before is not None:
-                    before()
-                return {"switched": switched, "needsLogin": False,
-                        "validated": validated,
-                        "reason": None if switched else "candidates-exhausted"}
-        else:
-            def _switch(self, strategy=None, json_output=False, models=None,
-                        current_at_limit=False):
-                calls.append(None)
-                if before is not None:
-                    before()
-                return {"switched": switched, "needsLogin": False,
-                        "validated": validated,
-                        "reason": None if switched else "candidates-exhausted"}
-
-        attrs = {
-            "_read_credentials": _read_credentials,
-            "current_account_number": _current_account_number,
-            "switch": _switch,
-        }
-        def _resolve_account(self, num):
-            if occupant is None:
-                return (num, f"acct-{num}@example.com", "org")
-            if num not in occupant:
-                raise AccountNotFoundError(num)
-            return (num, occupant[num], "org")
-
-        attrs["resolve_account"] = _resolve_account
-        if occupant is not None:
-            attrs["_get_sequence_data"] = lambda self: {"accounts": {
-                n: {"email": e, "organizationUuid": "org"}
-                for n, e in list(occupant.items())}}
-        fake_switcher = type("FakeSwitcher", (), attrs)
-        fake_module = type("M", (), {"ClaudeAccountSwitcher": fake_switcher})()
-        monkeypatch.setattr(pp, "require", lambda n: fake_module)
-        pp._walled_switch_seen.clear()
-        pp._walled_slots.clear()
-        pp._refused_slots.clear()
-        pp._walled_switch_seen_by_session.clear()
-        pp._walled_headroom_seen.clear()
-        pp._walled_slot_occupant.clear()
-        return calls
-
-    def case_a_walled_slot_live_again_re_decides_when_the_host_can_exclude_it(
+    def case_a_walled_slot_live_again_is_handed_over_again(
         self, monkeypatch,
     ):
         """THE DEFECT: a settled TRUE was permanent, so once cswap moved BACK
         onto the walled slot inside its own wall the pin kept relaying a
-        debounced 401 forever — measured 1055 times across 23 minutes on
+        debounced 401 forever: measured 1055 times across 23 minutes on
         2026-09-23 (wall reset unexpired, slot live again). A request whose
         own slot read happened AFTER the verdict, and still names the walled
         slot, is what tells this apart from a storm waiter (whose read
-        predates the verdict by construction): only that request re-decides,
-        and only when the host can be told to skip the slot it would
-        otherwise land right back on."""
+        predates the verdict by construction): only that request re-decides."""
         from cswap_pin import proxy as pp
-        calls = self._wire_exclude_capable(monkeypatch, switched=True,
-                                            live_num="6")
+        calls = self._wire(monkeypatch, switched=True, live_num="6")
         pp._walled_switch_seen[(b"9999999999", "6")] = (
             True, None, time.monotonic() - 1.0)
         got = self._relay()
         assert got.startswith(b"HTTP/1.1 401"), got[:40]
-        assert len(calls) == 1, (
-            "the walled slot is live again; a fresh switch() attempt was "
-            f"owed, not a bare debounce: {calls}")
+        assert calls == [("6", "limit")], (
+            f"the walled slot is live again, not a bare debounce: {calls}")
 
     def case_a_storm_waiter_reading_before_the_verdict_still_just_debounces(
         self, monkeypatch,
     ):
-        """THE CONTROL for the case above. Without the `seen_at < decided_at`
-        gate every debounced repeat would re-attempt `switch()` — exactly
+        """THE CONTROL for the case above. Without the `seen_at > decided_at`
+        gate every debounced repeat would hand the wall over again: exactly
         the ten-at-once storm `case_two_concurrent_429s_on_the_same_wall_
         wait_for_the_switch` exists to collapse into one call. Seeding
         `decided_at` far in the future stands in for a read that truly
         predates the verdict, deterministically and without a sleep."""
         from cswap_pin import proxy as pp
-        calls = self._wire_exclude_capable(monkeypatch, switched=True,
-                                            live_num="6")
+        calls = self._wire(monkeypatch, switched=True, live_num="6")
         pp._walled_switch_seen[(b"9999999999", "6")] = (
             True, None, time.monotonic() + 1e6)
         got = self._relay()
         assert got.startswith(b"HTTP/1.1 401"), got[:40]
         assert not calls, (
-            f"a storm waiter must not re-attempt the switch: {calls}")
-
-    def case_a_host_that_cannot_exclude_keeps_the_bare_debounce(
-        self, monkeypatch,
-    ):
-        """THE OTHER CONTROL. Without `exclude` a re-decide could ping-pong
-        between two walled slots, one consume per client retry — so on a
-        host whose `switch()` predates the kwarg (every host until a
-        separate cswap task ships it) the pin must keep debouncing exactly
-        as it did before this fix, even though the slot read postdates the
-        verdict."""
-        from cswap_pin import proxy as pp
-        calls = self._wire_exclude_capable(monkeypatch, switched=True,
-                                            exclude_param=False, live_num="6")
-        pp._walled_switch_seen[(b"9999999999", "6")] = (
-            True, None, time.monotonic() - 1.0)
-        got = self._relay()
-        assert got.startswith(b"HTTP/1.1 401"), got[:40]
-        assert not calls, (
-            "a host without `exclude` must not re-attempt the switch: "
-            f"{calls}")
-
-    def case_switch_excludes_a_slot_still_inside_its_own_wall(
-        self, monkeypatch,
-    ):
-        """THE SECOND CAUSE: the pin's own switch-off can land right back on
-        a slot it already knows is walled, because cswap's `switch()`
-        cannot be told to skip one — until a separate cswap task adds
-        `exclude`. `_walled_slots` is what feeds it: a fresh 429 on a
-        different slot, with no memo entry of its own, still must not switch
-        onto a slot this daemon already recorded a live, unexpired wall
-        for."""
-        from cswap_pin import proxy as pp
-        calls = self._wire_exclude_capable(
-            monkeypatch, switched=False, live_token=self.LIVE, live_num="4")
-        pp._walled_slots["6"] = time.time() + 3600
-        got = self._relay(auth="Bearer " + self.LIVE)
-        assert got.startswith(b"HTTP/1.1 429"), got[:40]
-        assert self.RESET_HEADER not in got, got[:80]
-        assert len(calls) == 1, calls
-        assert "6" in calls[0], (
-            f"the still-walled slot must be excluded from the switch: {calls}")
-
-    def case_an_expired_walled_slot_is_not_excluded(self, monkeypatch):
-        """THE CONTROL. `_walled_slots` is a decaying set, not a log: once
-        the slot's own wall has passed, keeping it excluded forever would
-        refuse a perfectly healthy account for no reason."""
-        from cswap_pin import proxy as pp
-        calls = self._wire_exclude_capable(
-            monkeypatch, switched=False, live_token=self.LIVE, live_num="4")
-        pp._walled_slots["6"] = time.time() - 10
-        got = self._relay(auth="Bearer " + self.LIVE)
-        assert got.startswith(b"HTTP/1.1 429"), got[:40]
-        assert len(calls) == 1, calls
-        assert "6" not in calls[0], (
-            f"an expired wall must not exclude its slot forever: {calls}")
-
-    def case_switch_caps_each_excluded_slot_at_its_own_reset(self, monkeypatch):
-        """cswap's `switch(wall_until=)` (cswap PR #199) caps each at-limit
-        mark at that slot's own reset: the pin sends the walls it bars with
-        `exclude`, the live slot's own, from this 429, included."""
-        from cswap_pin import proxy as pp
-        seen = []
-
-        def _switch(self, strategy=None, json_output=False, models=None,
-                    current_at_limit=False, exclude=None, wall_until=None):
-            seen.append((exclude, wall_until))
-            return {"switched": True, "needsLogin": False, "validated": True}
-
-        self._wire_exclude_capable(
-            monkeypatch, switched=True, live_token=self.LIVE, live_num="4")
-        monkeypatch.setattr(pp.require("switcher").ClaudeAccountSwitcher,
-                            "switch", _switch)
-        pp._walled_slots["6"] = other = time.time() + 3600
-        got = self._relay(auth="Bearer " + self.LIVE)
-        assert got.startswith(b"HTTP/1.1 401"), got[:40]
-        (exclude, wall_until), = seen
-        assert wall_until == {"4": 9999999999.0, "6": other}, wall_until
-        assert set(wall_until) == set(exclude), (wall_until, exclude)
-
-    def case_a_host_without_wall_until_is_sent_exclude_alone(self, monkeypatch):
-        """THE CONTROL: the kwarg is gated on the signature. An exclude-capable
-        host without it would raise TypeError into the except and relay the
-        429; here `switch()` runs and the walled 401 is answered."""
-        calls = self._wire_exclude_capable(
-            monkeypatch, switched=True, live_token=self.LIVE, live_num="4")
-        got = self._relay(auth="Bearer " + self.LIVE)
-        assert got.startswith(b"HTTP/1.1 401"), got[:40]
-        assert calls == [frozenset({"4"})], calls
+            f"a storm waiter must not hand the wall over: {calls}")
 
     def case_a_bearer_branch_conversion_records_no_walled_slot(
         self, monkeypatch,
@@ -25517,8 +24693,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         storm waiter's), calling `switch()` again on every repeat instead
         of holding the debounce."""
         from cswap_pin import proxy as pp
-        calls = self._wire_exclude_capable(monkeypatch, switched=True,
-                                            live_num=None)
+        calls = self._wire(monkeypatch, switched=True, live_num=None)
         pp._walled_switch_seen[(b"9999999999", None)] = (
             True, None, time.monotonic() - 1.0)
         got = self._relay()
@@ -25531,12 +24706,12 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
     def _wall_slot_5_then_a_stale_bearer(self, monkeypatch, held_after):
         """Wall slot 5 through a real live-token 429 while account A holds it,
         let `held_after` hold slot 5 (`cswap move`), settle the wall's memo the
-        way the incident's own `switch()` had, then relay a STALE bearer's 429
+        way the incident's own switch had, then relay a STALE bearer's 429
         for that same wall. Returns that relay's answer and the lifecycle
         lines it logged."""
         from cswap_pin import proxy as pp
         who = {"5": "a@example.com"}
-        self._wire_exclude_capable(
+        self._wire(
             monkeypatch, switched=False, live_token=self.LIVE, live_num="5",
             occupant=who)
         first = self._relay(auth="Bearer " + self.LIVE)
@@ -25570,8 +24745,9 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         self, monkeypatch,
     ):
         """THE CONTROL: same seed, same occupant. The wall is still its
-        account's, so the stale bearer still falls to `switch()` and the
-        relay still answers the 429 it answered before the guard existed."""
+        account's (the pin's record answers: this fake store has no row
+        for slot 5), so the stale bearer is relayed the 429 it got before the
+        guard existed."""
         got, lines = self._wall_slot_5_then_a_stale_bearer(
             monkeypatch, held_after="a@example.com")
         assert got.startswith(b"HTTP/1.1 429"), got[:40]
@@ -25580,28 +24756,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
             "the capture that proves the changed-hands case silent must see "
             f"the line fire here: {lines}")
 
-    def case_switch_does_not_exclude_a_slot_that_changed_hands(
-        self, monkeypatch,
-    ):
-        """`exclude=` also names slots OTHER than the live one. Slot 6 walled
-        under account A, cswap moved on to slot 4, and `cswap move` then put
-        account B in slot 6: excluding 6 would refuse B for A's wall, and
-        cswap persists a wall on whoever holds an excluded slot. The control
-        is slot 6 still held by A."""
-        for held_after, excluded in (("a@example.com", True),
-                                     ("b@example.com", False)):
-            who = {"6": "a@example.com", "4": "c@example.com"}
-            live = ["6"]
-            calls = self._wire_exclude_capable(
-                monkeypatch, switched=False, live_token=self.LIVE,
-                live_num=lambda: live[0], occupant=who)
-            self._relay(reset=self.RESET_HEADER, auth="Bearer " + self.LIVE)
-            live[0], who["6"] = "4", held_after
-            self._relay(reset=self.RESET_HEADER_2, auth="Bearer " + self.LIVE)
-            assert len(calls) == 2, calls
-            assert ("6" in calls[1]) is excluded, (held_after, calls)
-
-    def case_a_slot_that_changed_hands_forgets_all_four_memos_and_only_its_own(
+    def case_a_slot_that_changed_hands_forgets_all_three_memos_and_only_its_own(
         self, monkeypatch,
     ):
         """ONE guard for every memo keyed on the slot: re-keying
@@ -25609,13 +24764,12 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         re-decide. Slot 6 is the bystander whose occupant never changes."""
         from cswap_pin import proxy as pp
         who = {"5": "a@example.com", "6": "c@example.com"}
-        self._wire_exclude_capable(monkeypatch, switched=False, occupant=who)
+        self._wire(monkeypatch, switched=False, occupant=who)
         reset, soon = b"9999999999", time.monotonic() + 60
         for slot in ("5", "6"):
             pp._walled_slots[slot] = time.time() + 3600
             pp._walled_switch_seen[(reset, slot)] = (True, None, 0.0)
             pp._walled_switch_seen_by_session[(reset, slot, "s")] = soon
-            pp._walled_headroom_seen[(reset, slot)] = (50.0, 0.0)
         lines = []
         monkeypatch.setattr(pp, "_log_lifecycle", lines.append)
         pp._forget_walled_slots_that_changed_hands("5")
@@ -25624,8 +24778,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         pp._forget_walled_slots_that_changed_hands("5")
         assert len(lines) == 1 and "slot(s) 5 " in lines[0], lines
         assert set(pp._walled_slots) == {"6"}, pp._walled_slots
-        for memo in (pp._walled_switch_seen, pp._walled_switch_seen_by_session,
-                     pp._walled_headroom_seen):
+        for memo in (pp._walled_switch_seen, pp._walled_switch_seen_by_session):
             assert {k[1] for k in memo} == {"6"}, memo
 
     def case_a_slot_that_changed_hands_with_nothing_to_forget_logs_nothing(
@@ -25636,7 +24789,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         in the one place an operator reads to learn what the guard did."""
         from cswap_pin import proxy as pp
         who = {"5": "a@example.com"}
-        self._wire_exclude_capable(monkeypatch, switched=False, occupant=who)
+        self._wire(monkeypatch, switched=False, occupant=who)
         lines = []
         monkeypatch.setattr(pp, "_log_lifecycle", lines.append)
         pp._forget_walled_slots_that_changed_hands("5")
@@ -25649,12 +24802,11 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         self, monkeypatch,
     ):
         """T1804. The wall is the ACCOUNT's, so when account A, walled in slot
-        5, now lives under number 10, slot 10 is excluded until A's own reset
+        5, now lives under number 10, slot 10 is walled until A's own reset
         epoch and slot 5 is free: whether `cswap move` emptied 5 (relocate) or
         gave it to B (swap). When A has left the roster the wall goes with it.
         The epoch is the one A's wall carried, not a fresh one."""
         from cswap_pin import proxy as pp
-        reset3 = b"anthropic-ratelimit-unified-reset: 7777777777"
         a, b, c = "a@example.com", "b@example.com", "c@example.com"
         for name, after, dest in (
             ("relocate", {"4": c, "10": a}, "10"),
@@ -25662,9 +24814,8 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
             ("gone", {"4": c, "5": b}, None),
         ):
             who, live = {"4": c, "5": a}, ["5"]
-            calls = self._wire_exclude_capable(
-                monkeypatch, switched=False, live_token=self.LIVE,
-                live_num=lambda: live[0], occupant=who)
+            self._wire(monkeypatch, switched=False, live_token=self.LIVE,
+                       live_num=lambda: live[0], occupant=who)
             self._relay(reset=self.RESET_HEADER, auth="Bearer " + self.LIVE)
             assert pp._walled_slots == {"5": 9999999999.0}, (
                 name, pp._walled_slots)
@@ -25672,15 +24823,10 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
             who.update(after)
             live[0] = "4"
             self._relay(reset=self.RESET_HEADER_2, auth="Bearer " + self.LIVE)
-            assert len(calls) == 2, (name, calls)
-            assert "5" not in calls[1], (name, calls)
-            assert ("10" in calls[1]) is (dest is not None), (name, calls)
+            want = {"4": 8888888888.0}
             if dest is not None:
-                assert pp._walled_slots[dest] == 9999999999.0, (
-                    name, pp._walled_slots)
-                pp._walled_slots[dest] = time.time() - 10
-                self._relay(reset=reset3, auth="Bearer " + self.LIVE)
-                assert len(calls) == 3 and dest not in calls[2], (name, calls)
+                want[dest] = 9999999999.0
+            assert pp._walled_slots == want, (name, pp._walled_slots)
 
     class _Roster(dict):
         """A `{slot: email}` roster that can be torn and lists the slots it
@@ -25715,7 +24861,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         from cswap_pin import proxy as pp
         who = self._Roster({"5": "a@example.com"})
         who.torn = torn
-        self._wire_exclude_capable(
+        self._wire(
             monkeypatch, switched=False, live_token=self.LIVE, live_num="5",
             occupant=who)
         real, moves = pp._walled_switch_lock, [move]
@@ -25750,7 +24896,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
             monkeypatch, lambda who: who.update(
                 {"5": "b@example.com", "10": "a@example.com"}))
         assert first.startswith(b"HTTP/1.1 429"), first[:40]
-        assert left == ({}, {None}, {}), left
+        assert left == ({}, set(), {}), left
         assert got.startswith(b"HTTP/1.1 401"), got[:40]
 
     def case_a_wall_is_not_written_for_an_account_that_left_the_slot_while_waiting(
@@ -25763,7 +24909,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
             monkeypatch, lambda who: (who.pop("5"),
                                       who.update({"8": "a@example.com"})))
         assert first.startswith(b"HTTP/1.1 429"), first[:40]
-        assert left == ({}, {None}, {}), left
+        assert left == ({}, set(), {}), left
         assert got.startswith(b"HTTP/1.1 401"), got[:40]
 
     def case_a_wall_is_not_written_when_the_roster_fails_at_the_wall_writing_call(
@@ -25774,7 +24920,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         first, left, got = self._wall_while_the_roster_moves(
             monkeypatch, lambda who: setattr(who, "torn", True))
         assert first.startswith(b"HTTP/1.1 429"), first[:40]
-        assert left == ({}, {None}, {}), left
+        assert left == ({}, set(), {}), left
         assert got.startswith(b"HTTP/1.1 401"), got[:40]
 
     def case_a_wall_is_not_written_when_the_roster_is_unreadable_at_both_reads(
@@ -25786,7 +24932,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         first, left, got = self._wall_while_the_roster_moves(
             monkeypatch, lambda who: None, torn=True)
         assert first.startswith(b"HTTP/1.1 429"), first[:40]
-        assert left == ({}, {None}, {}), left
+        assert left == ({}, set(), {}), left
         assert got.startswith(b"HTTP/1.1 401"), got[:40]
 
     def case_a_stale_bearer_session_memo_is_not_written_for_a_slot_that_moved(
@@ -25816,7 +24962,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         so counting those reads says both are parked, with no sleep."""
         from cswap_pin import proxy as pp
         who = self._Roster({"5": "a@example.com"})
-        calls = self._wire_exclude_capable(
+        calls = self._wire(
             monkeypatch, switched=False, live_token=self.LIVE, live_num="5",
             occupant=who)
         answers = []
@@ -25834,9 +24980,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
             t.join(10)
         assert len(answers) == 2, answers
         assert not pp._walled_slots, pp._walled_slots
-        assert len(calls) == 1, (
-            f"both waiters are stale, and the storm still debounces to one "
-            f"switch(): {calls}")
+        assert not calls, f"both waiters are stale: {calls}"
 
     def case_a_followed_wall_never_shortens_the_account_own_newer_one(
         self, monkeypatch,
@@ -25846,7 +24990,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         entry alone): the follow keeps the later epoch."""
         from cswap_pin import proxy as pp
         who = {"5": "b@example.com", "10": "a@example.com"}
-        self._wire_exclude_capable(monkeypatch, switched=False, occupant=who)
+        self._wire(monkeypatch, switched=False, occupant=who)
         pp._walled_slots.update({"5": 1000.0, "10": 2000.0})
         pp._walled_slot_occupant.update(
             {"5": ("a@example.com", "org"), "10": ("a@example.com", "org")})
@@ -25857,68 +25001,31 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         self, monkeypatch,
     ):
         """THE RECORDING, COVERED. Every case above this one SEEDS
-        `_walled_slots` by hand, so deleting the two lines that write it
-        (`_walled_slots[slot] = float(reset)`, in
-        `_switch_off_walled_account`) leaves the whole suite green. Drive
-        it from two real relays instead: a 429 on slot "6" carrying slot
-        6's own live bearer must record the wall against "6" — then cswap
-        moves the live slot to "4" and a DIFFERENT wall's 429, carrying
-        slot 4's own bearer, must exclude "6" from that switch() call."""
+        `_walled_slots` by hand, so deleting the line that writes it leaves
+        the whole suite green. Drive it from two real relays instead."""
         from cswap_pin import proxy as pp
-        state = {"live_num": "6", "live_token": "token-6"}
-        calls = []
-
-        def _read_credentials(self):
-            return json.dumps(
-                {"claudeAiOauth": {"accessToken": state["live_token"]}})
-
-        def _current_account_number(self):
-            return state["live_num"]
-
-        def _switch(self, strategy=None, json_output=False, models=None,
-                    current_at_limit=False, exclude=None):
-            calls.append(exclude)
-            return {"switched": False, "needsLogin": False,
-                    "validated": True, "reason": "candidates-exhausted"}
-
-        fake_switcher = type("FakeSwitcher", (), {
-            "_read_credentials": _read_credentials,
-            "current_account_number": _current_account_number,
-            "resolve_account": lambda self, num: (
-                num, f"acct-{num}@example.com", "org"),
-            "switch": _switch,
-        })
-        fake_module = type("M", (), {"ClaudeAccountSwitcher": fake_switcher})()
-        monkeypatch.setattr(pp, "require", lambda n: fake_module)
-        pp._walled_switch_seen.clear()
-        pp._walled_slots.clear()
-        pp._walled_switch_seen_by_session.clear()
-        pp._walled_headroom_seen.clear()
-        pp._walled_slot_occupant.clear()
-
-        first = self._relay(reset=self.RESET_HEADER, auth="Bearer token-6")
-        assert first.startswith(b"HTTP/1.1 429"), first[:40]
-
-        state["live_num"] = "4"
-        state["live_token"] = "token-4"
-        second = self._relay(reset=self.RESET_HEADER_2, auth="Bearer token-4")
-        assert second.startswith(b"HTTP/1.1 429"), second[:40]
-        assert len(calls) == 2, calls
-        assert "6" in calls[1], (
-            f"slot 6's wall was recorded but not excluded: {calls}")
+        live = {"num": "6"}
+        self._wire(monkeypatch, switched=False,
+                   live_num=lambda: live["num"],
+                   live_token=lambda: "token-" + live["num"])
+        for num, reset in (("6", self.RESET_HEADER), ("4", self.RESET_HEADER_2)):
+            live["num"] = num
+            got = self._relay(reset=reset, auth="Bearer token-" + num)
+            assert got.startswith(b"HTTP/1.1 429"), got[:40]
+        assert pp._walled_slots == {"6": 9999999999.0, "4": 8888888888.0}, (
+            pp._walled_slots)
 
     def case_a_redecide_that_finds_no_candidate_relays_the_429_and_expires(
         self, monkeypatch,
     ):
         """THE RE-DECIDE'S OWN FAILURE PATH. The walled slot is live again,
-        so a fresh `switch()` is owed — but this time nothing else is
-        switchable. That answers exactly as a first-time miss would: the
+        so it is handed over again, but this time cswap has nowhere to
+        move. That answers exactly as a first-time miss would: the
         429 relays with its headers stripped, not the settled 401, and the
         verdict OVERWRITES the settled TRUE with an EXPIRING negative on
         the same key, not a permanent one."""
         from cswap_pin import proxy as pp
-        calls = self._wire_exclude_capable(monkeypatch, switched=False,
-                                            live_num="6")
+        calls = self._wire(monkeypatch, switched=False, live_num="6")
         pp._walled_switch_seen[(b"9999999999", "6")] = (
             True, None, time.monotonic() - 1.0)
         got = self._relay()
@@ -25931,103 +25038,6 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
             "a redecide miss must expire, not go permanent: "
             f"{pp._walled_switch_seen}")
 
-    def case_a_shared_negative_caps_on_the_live_walls_clock_not_the_stale_bearers(
-        self, monkeypatch,
-    ):
-        """THE DEFECT (T1213 pass 2, I1): while the live slot is KNOWN walled
-        (`_walled_slots`), a stale-bearer 429 skips the per-session headroom
-        branch (`not walled` is False) and falls through to the ordinary
-        `switch()` attempt, which writes its failure into the SHARED
-        `(reset, slot)` memo. That 429's own `reset` belongs to the STALE
-        account, not the live one -- its wall can clear long after the live
-        slot's own does, so capping the negative on it (instead of on
-        `_walled_slots[slot]`, the live slot's own clear time) lets the
-        debounce outlive the LIVE wall by up to the stale account's wait
-        instead of ending when the live wall does."""
-        from cswap_pin import proxy as pp
-        import time as _time
-        BASE = 2_000_000_000.0
-        LIVE_CLEAR = BASE + 2.0
-        STALE_RESET = int(BASE) + 100  # the STALE account's own wall
-        reset_header = (b"anthropic-ratelimit-unified-reset: "
-                         + str(STALE_RESET).encode())
-        clock = {"mono": 0.0, "wall": BASE}
-        monkeypatch.setattr(_time, "monotonic", lambda: clock["mono"])
-        monkeypatch.setattr(_time, "time", lambda: clock["wall"])
-        calls = self._wire(monkeypatch, switched=False, live_token=self.LIVE,
-                           usage=self.HEADROOM)
-        pp._walled_slots["1"] = LIVE_CLEAR
-
-        first = self._relay(reset=reset_header,
-                            auth="Bearer stale-account-token")
-        assert first.startswith(b"HTTP/1.1 429"), first[:40]
-        assert len(calls) == 1, calls
-
-        # Still inside the LIVE wall (it clears at +2s): the debounce must
-        # hold, and switch() must not run again for this same wall.
-        clock["mono"] = 1.0
-        clock["wall"] = BASE + 1.0
-        second = self._relay(reset=reset_header,
-                             auth="Bearer stale-account-token")
-        assert second.startswith(b"HTTP/1.1 429"), second[:40]
-        assert len(calls) == 1, (
-            f"the debounce must hold while the LIVE wall still stands: "
-            f"{calls}")
-
-        # The LIVE wall has now cleared (+2s); the stale account's own wall
-        # (STALE_RESET, +100s) has not -- and must not matter.
-        clock["mono"] = 2.5
-        clock["wall"] = BASE + 2.5
-        third = self._relay(reset=reset_header,
-                            auth="Bearer stale-account-token")
-        assert third.startswith(b"HTTP/1.1 401"), (
-            f"the live wall cleared 0.5s ago; the next stale-bearer 429 "
-            f"must convert at once, not wait out a debounce capped on the "
-            f"stale account's unrelated, later, wall: {third[:40]!r}")
-        assert len(calls) == 1, calls
-
-    def case_a_cap_already_past_does_not_reopen_switch_for_a_concurrent_429(
-        self, monkeypatch,
-    ):
-        """I2: on the live token's own 429 (`auth` is `self.LIVE`, not a
-        stale bearer) -- a non-walled path that never receives a cap -- a
-        reset at or before `time.time()` (clock skew, or a wall whose own
-        header already lagged) must not zero out the negative's expiry --
-        that let every OTHER concurrent 429 on the same wall, queued behind
-        `_walled_switch_lock`, find it already expired and re-run
-        `switch()` for itself. A cap taken from this reset would have expired
-        long before a second, genuinely concurrent 429 gets its turn on the
-        lock: 0.5s later, far longer than a cap already past allows but nowhere near main's 30s
-        TTL, is what a queued waiter's lock handoff actually costs. That
-        later waiter must still find the debounce standing and call
-        `switch()` once between them, not once each."""
-        from cswap_pin import proxy as pp
-        import time as _time
-        BASE = 2_000_000_000.0
-        PAST_RESET = int(BASE) - 5  # already expired when this 429 arrives
-        reset_header = (b"anthropic-ratelimit-unified-reset: "
-                         + str(PAST_RESET).encode())
-        clock = {"mono": 0.0, "wall": BASE}
-        monkeypatch.setattr(_time, "monotonic", lambda: clock["mono"])
-        monkeypatch.setattr(_time, "time", lambda: clock["wall"])
-        calls = self._wire(monkeypatch, switched=False, live_token=self.LIVE,
-                           usage=self.HEADROOM)
-
-        first = self._relay(reset=reset_header, auth=f"Bearer {self.LIVE}")
-        assert first.startswith(b"HTTP/1.1 429"), first[:40]
-        assert len(calls) == 1, calls
-
-        # 0.5s later, not the same instant: long past any 1ms floor, the
-        # shape of a queued waiter's actual lock handoff.
-        clock["mono"] = 0.5
-        clock["wall"] = BASE + 0.5
-        second = self._relay(reset=reset_header, auth=f"Bearer {self.LIVE}")
-        assert second.startswith(b"HTTP/1.1 429"), second[:40]
-        assert len(calls) == 1, (
-            f"a reset already in the past zeroed the debounce and let a "
-            f"second concurrent 429 call switch() again: {calls}")
-
-
 class TestAnAccessGrant403OnMessagesBecomesA401:
     """THE DEFECT (lmd42, 2026-10-06 01:56:59Z-01:59:21Z): after an engine
     switch the API answered `403 Access to this model requires an access
@@ -26036,9 +25046,8 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
     "Please run /login". Only the rendered text was captured, never the JSON
     `error.type`, so the arm matches the message and nothing else.
 
-    The 429 arm's helpers are reused, not copied: `_wire_exclude_capable` is
-    a real class so `inspect.signature` sees the parameters, and
-    `_relay` is the same socketpair relay with a body.
+    The 429 arm's helpers are reused, not copied: `_wire`, and `_relay`, the
+    same socketpair relay with a body.
     """
 
     def test_all(self, request, tmp_path_factory):
@@ -26046,7 +25055,6 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
 
     _T = TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount
     LIVE = _T.LIVE
-    _wire_exclude_capable = staticmethod(_T._wire_exclude_capable)
     _relay = _T._relay
     HEADS = (_T.RETRY_AFTER, _T.UNIFIED_STATUS, _T.SHOULD_RETRY)
 
@@ -26063,32 +25071,30 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
 
     B = "second-account-token"
 
-    def _wire(self, monkeypatch, log=None, **kw):
+    def _wire(self, monkeypatch, **kw):
         kw.setdefault("switched", True)
-        kw.setdefault("refused_param", True)
         kw.setdefault("live_token", self.LIVE)
-        return self._wire_exclude_capable(
-            monkeypatch, kwargs_log=log, **kw)
+        return self._T._wire(monkeypatch, **kw)
 
     def _moving_fleet(self, monkeypatch, tokens=None, **kw):
         """Two accounts (or ``tokens``, slot -> bearer), slot 1 (bearer
-        `LIVE`) live. A `switch()` lands on a slot that is neither the live
-        one nor in `exclude`, as cswap's candidate search does, and finds
-        `candidates-exhausted` when none is left. Returns the kwargs log and
-        the live-slot cell."""
+        `LIVE`) live. A hand-over bars its slot, and a live slot that is
+        barred is left for one that is not, when there is one. Returns the
+        hand-over log and the live-slot cell."""
         live = {"num": "1"}
         tokens = tokens or {"1": self.LIVE, "2": self.B}
+        barred = set()
 
-        def lands(exclude):
-            others = [n for n in tokens
-                      if n != live["num"] and n not in (exclude or ())]
-            if others:
+        def lands(slot):
+            barred.add(slot)
+            others = [n for n in tokens if n not in barred]
+            if live["num"] in barred and others:
                 live["num"] = others[0]
-            return bool(others)
+            return live["num"] != slot and live["num"] not in barred
 
-        log = []
-        self._wire(monkeypatch, log=log, switched=lands, live_num=lambda:
-                   live["num"], live_token=lambda: tokens[live["num"]], **kw)
+        log = self._wire(monkeypatch, switched=lands, live_num=lambda:
+                         live["num"], live_token=lambda: tokens[live["num"]],
+                         **kw)
         return log, live
 
     def _r403(self, body=None, auth=None, path="/v1/messages", **kw):
@@ -26112,25 +25118,18 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
         return (b"grant:" + hashlib.sha256(self.LIVE.encode()).hexdigest()[:16]
                 .encode(), "1")
 
-    def case_a_grant_403_becomes_a_401_after_exactly_one_switch(
+    def case_a_grant_403_becomes_a_401_after_exactly_one_report(
         self, monkeypatch,
     ):
         from cswap_pin import proxy as pp
-        monkeypatch.setattr(pp, "_fleet_exhausted", (777.0, "seven_day"))
         log = []
         self._wire(monkeypatch, log=log)
+        monkeypatch.setattr(pp, "_fleet_exhausted", (777.0, "seven_day"))
         got = self._r403()
         assert got.startswith(b"HTTP/1.1 401"), got[:60]
-        assert len(log) == 1, log
-        kw = log[0]
-        assert kw["current_refused"] is True, kw
-        assert kw["exclude"] == {"1"}, (
-            "the slot whose bearer drew the refusal, and no other, is what "
-            f"switch() must mark and leave: {kw}")
-        assert not kw["current_at_limit"], (
-            f"a refusal is not a wall: {kw}")
-        assert (kw["strategy"], kw["json_output"], kw["models"]) == (
-            "best", True, ("all",)), kw
+        assert log == [("1", "refused")], (
+            "the slot whose bearer drew the refusal, and no other, is handed "
+            f"over, as a refusal and not a limit: {log}")
         low = got.lower()
         assert b"retry-after" not in low and b"x-should-retry" not in low, (
             "a 401 that keeps the 403's retry hints is not the rebuild "
@@ -26152,8 +25151,8 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
         assert len(log) == 1, log
 
     def case_ten_concurrent_grant_403s_make_one_switch(self, monkeypatch):
-        """Run twice: with the live token fixed through the fake switch, and
-        with the switch moving it to B, where a 403 on A's bearer that
+        """Run twice: with the live token fixed through the hand-over, and
+        with the hand-over moving it to B, where a 403 on A's bearer that
         arrives AFTER the landing must be told from a waiter that read A as
         live before it, and gets the 401 too."""
         for moving in (False, True):
@@ -26194,7 +25193,7 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
                 late = self._r403()
                 assert late.startswith(b"HTTP/1.1 401"), late[:60]
             assert len(log) == 1, (
-                f"ten refusals made {len(log)} switch() calls (moving={moving})")
+                f"ten refusals made {len(log)} hand-overs (moving={moving})")
 
     def case_a_403_that_is_not_an_access_grant_is_relayed_byte_identical(
         self, monkeypatch,
@@ -26226,7 +25225,7 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
         (`claude-swap/` User-Agent) is not a session the grant conversion can
         rebuild, so its 403 is relayed byte for byte and nothing is read,
         switched or remembered. The control is
-        `case_a_grant_403_becomes_a_401_after_exactly_one_switch`: the same
+        `case_a_grant_403_becomes_a_401_after_exactly_one_report`: the same
         403 under any other User-Agent converts."""
         from cswap_pin import proxy as pp
         log = []
@@ -26241,18 +25240,16 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
     def case_an_older_cswap_relays_the_grant_403_unchanged_and_reads_no_body(
         self, monkeypatch,
     ):
-        """`switch()` there has `exclude` but not `current_refused`, so
-        passing the kwarg raises TypeError. The capability is read from the
-        signature BEFORE any body is read or any switch is attempted: a
-        `calls` list that stays empty would be just as empty if the pin had
-        tried and been refused."""
+        """Its store has no `adopt`, so nothing can be handed over. That is
+        read BEFORE any body is read: an empty log would be just as empty if
+        the pin had tried and failed."""
         from cswap_pin import proxy as pp
         attempts = []
         monkeypatch.setattr(pp, "_grant_refusal",
                             lambda *a: attempts.append("body") or (b"", True))
         monkeypatch.setattr(pp, "_switch_off_walled_account",
                             lambda *a, **k: attempts.append("switch") or True)
-        self._wire(monkeypatch, refused_param=False)
+        self._wire(monkeypatch, adopt=False)
         got = self._r403()
         assert got == self._untouched(), got[:200]
         assert got.startswith(b"HTTP/1.1 403"), got[:60]
@@ -26276,19 +25273,17 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
         self, monkeypatch,
     ):
         from cswap_pin import proxy as pp
-        monkeypatch.setattr(pp, "_fleet_exhausted", (777.0, "seven_day"))
 
         def _boom():
             raise RuntimeError("config lock held")
 
         for what, wire in {
-            "no candidate": dict(switched=False),
-            "landed but not validated": dict(validated=False),
-            "validation absent": dict(validated=None),
-            "switch() raised": dict(before=_boom),
+            "cswap kept it": dict(switched=False),
+            "the hand-over raised": dict(before=_boom),
         }.items():
             log = []
             self._wire(monkeypatch, log=log, **wire)
+            monkeypatch.setattr(pp, "_fleet_exhausted", (777.0, "seven_day"))
             got = self._r403()
             assert got == self._untouched(), (what, got[:200])
             assert got.startswith(b"HTTP/1.1 403"), (what, got[:60])
@@ -26300,10 +25295,10 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
             assert pp._walled_switch_seen[self._key()][0] is False, (
                 what, pp._walled_switch_seen)
             assert pp._fleet_exhausted == (777.0, "seven_day"), what
-            # A repeat inside the negative's expiry debounces: no second
-            # switch(), the 403 unchanged.
+            # A later refusal of the live bearer is handed over again, and
+            # the 403 still goes out unchanged.
             assert self._r403() == got, what
-            assert len(log) == 1, (what, "a repeat re-asked switch()", log)
+            assert len(log) == 2, (what, log)
 
     def case_a_bearer_that_is_not_a_bearer_relays_the_403_unchanged(
         self, monkeypatch,
@@ -26456,7 +25451,7 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
             f"{list(pp._walled_switch_seen)}")
         pp._refused_slots["1"] = time.time() - 1.0
         assert self._r403(session="s1").startswith(b"HTTP/1.1 401")
-        assert len(log) == 2 and log[1]["exclude"] == {"1"}, (
+        assert len(log) == 2 and log[1] == ("1", "refused"), (
             f"A's straggler was not found, so its slot was not re-marked: {log}")
 
     def case_a_late_403_on_the_bearer_the_pin_switched_off_gets_a_401(
@@ -26466,10 +25461,10 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
         in-flight request, a frozen bearer) drew "Please run /login" from the
         403 relayed unchanged. The validated switch on file for A's
         fingerprint earns it the 401, once per session like the 429 arm's
-        bearer branch, and no `switch()` call: A is marked already."""
+        bearer branch, and no hand-over: A is marked already."""
         from cswap_pin import proxy as pp
-        monkeypatch.setattr(pp, "_fleet_exhausted", (777.0, "seven_day"))
         log, live = self._moving_fleet(monkeypatch)
+        monkeypatch.setattr(pp, "_fleet_exhausted", (777.0, "seven_day"))
         assert self._r403(session="s1").startswith(b"HTTP/1.1 401")
         assert live["num"] == "2" and len(log) == 1, (live, log)
         late = self._r403(session="s1")
@@ -26480,7 +25475,7 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
         assert again == self._untouched(session="s1")
         assert self._r403(session="s2").startswith(b"HTTP/1.1 401"), (
             "another session's frozen bearer is owed its own 401")
-        assert len(log) == 1, f"a late 403 asked switch() again: {log}"
+        assert len(log) == 1, f"a late 403 was handed over again: {log}"
         assert pp._fleet_exhausted == (777.0, "seven_day"), pp._fleet_exhausted
         assert pp._walled_slots == {}, pp._walled_slots
 
@@ -26488,9 +25483,7 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
         self, monkeypatch,
     ):
         """I-1, the other half: A's mark at cswap lapses after 900 s, and a
-        straggler on A's bearer is how A is marked again. `exclude` names A
-        alone, so cswap marks it and leaves the healthy live account where it
-        is: one call, no credential write."""
+        straggler on A's bearer is how A is handed over again."""
         from cswap_pin import proxy as pp
         log, live = self._moving_fleet(monkeypatch)
         assert self._r403().startswith(b"HTTP/1.1 401")
@@ -26498,9 +25491,7 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
         got = self._r403(session="s1")
         assert got.startswith(b"HTTP/1.1 401"), got[:60]
         assert len(log) == 2, log
-        kw = log[1]
-        assert (kw["current_refused"], kw["exclude"]) == (True, {"1"}), kw
-        assert not kw["current_at_limit"], kw
+        assert log[1] == ("1", "refused"), log
         assert pp._refused_slots["1"] > time.time() + 800, pp._refused_slots
 
     def case_a_re_mark_that_raises_still_gives_the_straggler_its_401(
@@ -26525,7 +25516,7 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
     def case_a_switch_that_raises_leaves_no_bar_the_host_never_wrote(
         self, monkeypatch,
     ):
-        """`_mark_refused` ran as an argument, before `switch()` was entered,
+        """`_mark_refused` once ran before the call it records was entered,
         so a raise left the pin barring a slot claude-swap had not marked."""
         from cswap_pin import proxy as pp
 
@@ -26538,43 +25529,12 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
         assert len(log) == 1, log
         assert pp._refused_slots == {}, pp._refused_slots
 
-    def case_a_refusal_re_marks_every_slot_it_excludes(self, monkeypatch):
-        """claude-swap marks EVERY slot in `exclude` for a full bar, so the
-        pin restarts all of their bars too. Restarting only the live slot's
-        let A's bar lapse here while claude-swap still held it: A refused at
-        T0 (-> B), B at T0+600 (-> C, exclude {A, B}, both re-marked), C at
-        T0+1000 must carry A, whose mark from T0+600 is live."""
-        from cswap_pin import proxy as pp
-        tokens = {"1": self.LIVE, "2": self.B, "3": "third-account-token"}
-        log, live = self._moving_fleet(monkeypatch, tokens=tokens)
-
-        def _later(seconds):
-            for slot in pp._refused_slots:
-                pp._refused_slots[slot] -= seconds
-
-        assert self._r403().startswith(b"HTTP/1.1 401")
-        _later(600)
-        assert self._r403(auth="Bearer " + self.B).startswith(b"HTTP/1.1 401")
-        assert live["num"] == "3", live
-        assert log[1]["exclude"] == {"1", "2"}, log
-        assert pp._refused_slots["1"] > time.time() + 800, (
-            "A was excluded and marked again by switch(), its bar was not: "
-            f"{pp._refused_slots}")
-        _later(400)
-        got = self._r403(auth="Bearer " + tokens["3"])
-        assert log[2]["exclude"] == {"1", "2", "3"}, (
-            f"a refusal on the live account must not be offered A: {log}")
-        assert got.startswith(b"HTTP/1.1 403"), got[:60]
-        assert len(log) == 3, log
-
     def case_a_fleet_where_every_account_refuses_gets_one_401_and_then_403s(
         self, monkeypatch,
     ):
-        """I-2: cswap releases its own refusal bar when nothing else is left
-        and lands back on a refused account, so the pin names the slots it
-        saw refused as `exclude`. A refused at once, B (landed on, 401) too:
-        switch() #1 lands, #2 finds nothing and the 403 goes out unchanged,
-        and no later refusal on either bearer is a 401."""
+        """I-2: A refused at once, B (landed on, 401) too: report #1 moves,
+        #2 finds nowhere to go and the 403 goes out unchanged, and no later
+        refusal on either bearer is a 401."""
         log, live = self._moving_fleet(monkeypatch)
         b = "Bearer " + self.B
         assert self._r403().startswith(b"HTTP/1.1 401")
@@ -26583,21 +25543,21 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
         assert second.startswith(b"HTTP/1.1 403"), (
             f"a second 401, onto the refused account: {second[:60]}")
         assert second == self._untouched(auth=b)
-        assert log[1]["exclude"] == {"1", "2"}, log
+        assert log == [("1", "refused"), ("2", "refused")], log
         assert live["num"] == "2", live
         for auth in (b, None):
             for session in ("s1", "s2"):
                 got = self._r403(auth=auth, session=session)
                 assert got.startswith(b"HTTP/1.1 403"), (auth, session, got[:60])
-        assert len(log) == 2, f"later refusals asked switch() again: {log}"
+        assert live["num"] == "2", live
 
     def case_a_refused_slot_that_changed_hands_is_forgotten(self, monkeypatch):
-        """`_refused_slots` feeds `exclude`, so it follows the same guard as
+        """`_refused_slots` follows the same guard as
         `_walled_slots`: a slot `cswap move` gave to another account must not
         bar that account for 900 s."""
         from cswap_pin import proxy as pp
         who = {"5": "a@example.com", "6": "c@example.com"}
-        self._wire_exclude_capable(monkeypatch, switched=False, occupant=who)
+        self._wire(monkeypatch, switched=False, occupant=who)
         for slot in ("5", "6"):
             pp._refused_slots[slot] = time.time() + 600
         pp._forget_walled_slots_that_changed_hands("5")
@@ -26799,24 +25759,23 @@ def _headroom(usage, models=()):
 
 class _RescueHost:
     """A fake cswap, and the API in front of it: accounts with a bearer, full
-    or refused, and a live one that moves. ``flavour`` is what the host
-    offers the pin: ``switch`` is today's `switch()`, ``report`` is only
-    `autoswitch.report_reply` with a toy engine behind it (``auto`` off: it
-    moves nothing), and a `switch()` that must never be called. ``handed`` is
-    upstream cswap: no `report_reply`, entries with no `walled` and a
-    `decision_value()` that takes nothing, a `usage_store.UsageStore.adopt`,
-    and an engine (``auto`` off: none runs) that holds the LIVE lock, moves on
-    what was adopted and records it in its state file."""
+    or refused, and a live one that moves. The modules are upstream cswap's:
+    entries with no `walled`, a `decision_value()` that takes nothing, a
+    `usage_store.UsageStore.adopt`, and an engine (``auto`` off: none runs)
+    that holds the LIVE lock, moves on what was adopted and records it in its
+    state file. ``flavour`` ``handed`` runs the pin's own `_hand_in` over
+    them; ``answers`` replaces it with a cswap that decides at once, for a
+    case that scripts ``until`` or ``raises``."""
 
-    def __init__(self, monkeypatch, flavour, slots=3, auto=True):
+    def __init__(self, monkeypatch, flavour="handed", slots=3, auto=True):
         from cswap_pin import proxy as pp
 
         self.flavour = flavour
         self.live = "1"
         self.nums = [str(n) for n in range(1, slots + 1)]
         self.full = {}  # slot -> the reset its wall names: the API's truth
-        # Filled while live: the ``handed`` store's reading has not seen it,
-        # or a running engine would already have left that account.
+        # Filled while live: the store's reading has not seen it, or a running
+        # engine would already have left that account.
         self.unread = set()
         self.refusing = set()  # the API answers these a grant 403
         self.barred = set()  # what cswap knows it was refused on
@@ -26825,9 +25784,8 @@ class _RescueHost:
         self.slow = 0.0  # seconds cswap takes to decide
         self.auto = auto
         self.reports = []  # (slot, kind, reset, claim)
-        self.switch_calls = []  # on a ``report`` host only
-        self.raises = None  # what `report_reply` raises
-        self.hold = None  # an Event `report_reply` waits for
+        self.raises = None  # what the hand-over raises
+        self.hold = None  # an Event the hand-over waits for
         self.until = lambda: (
             min(self.full.values(), default=None) if self.auto
             else self.full.get(self.live))
@@ -26851,54 +25809,29 @@ class _RescueHost:
             def usage_entries_by_account(self, fetch=None):
                 return {n: host.entry(n) for n in host.nums}
 
-            def switch(self, strategy=None, json_output=False, models=None,
-                       current_at_limit=False, current_refused=False,
-                       exclude=(), wall_until=None):
-                time.sleep(host.slow)
-                if current_refused:
-                    host.barred |= set(exclude)
-                    if host.live not in exclude:  # a straggler's mark
-                        return {"switched": False, "reason": "not-the-live-one"}
-                moved = host.move(exclude)
-                return {"switched": moved, "validated": True,
-                        "needsLogin": False,
-                        "reason": None if moved else "candidates-exhausted"}
-
-        class _NoSwitch(_Switcher):
-            def switch(self, *args, **kwargs):
-                host.switch_calls.append(1)
-                raise AssertionError("switch() on a host with report_reply")
-
         poll_policy = types.SimpleNamespace(
             parse_reset_ts=_epoch,
             limiting_reset_ts=lambda u, models=(): max(
                 (_epoch(r) for _, pct, r
                  in pp.oauth.relevant_windows(u, models)
                  if pct >= 100.0 and r is not None), default=None))
-        report = flavour == "report"
-        handed = flavour == "handed"
-        modules = {
-            "switcher": types.SimpleNamespace(
-                ClaudeAccountSwitcher=_NoSwitch if report else _Switcher),
-            "poll_policy": poll_policy,
-            "autoswitch": types.SimpleNamespace(
-                **({"report_reply": self.report_reply} if report else {})),
-        }
-        if handed:
-            self._upstream(monkeypatch, modules, _NoSwitch)
+        modules = {"poll_policy": poll_policy}
+        self._upstream(monkeypatch, modules, _Switcher)
         monkeypatch.setattr(
             pp, "require",
             lambda name: modules.get(name, types.SimpleNamespace()))
+        # both ways: a case builds one host after another
+        monkeypatch.setattr(pp, "_hand_in", self.answer
+                            if flavour == "answers" else _REAL_HAND_IN)
         for memo in (pp._walled_switch_seen, pp._walled_slots,
                      pp._refused_slots, pp._walled_switch_seen_by_session,
-                     pp._walled_headroom_seen, pp._walled_slot_occupant,
-                     pp._usage_header_seen, pp._usage_header_spawn_seen):
+                     pp._walled_slot_occupant):
             memo.clear()
         monkeypatch.setattr(pp, "_fleet_exhausted", pp._FLEET_OPEN)
         monkeypatch.setattr(pp, "_log_lifecycle", self.log.append)
 
-    def _upstream(self, monkeypatch, modules, no_switch):
-        """The ``handed`` flavour's modules, over ``no_switch``."""
+    def _upstream(self, monkeypatch, modules, base):
+        """Upstream cswap's modules, its switcher over ``base``."""
         import weakref
 
         from cswap_pin import proxy as pp
@@ -26913,7 +25846,6 @@ class _RescueHost:
         self.adopted = []  # (readings, identities, hold_s)
         self.fetched = {}  # slot -> when that reading was taken
         self.replaced = []  # slots whose reading a call replaced
-        self.held = {}  # slot -> the last `hold_s` given
         self.model = None  # `autoswitch.model`
         self.after_store = lambda: None
         if self.auto:
@@ -26924,6 +25856,7 @@ class _RescueHost:
         class _UsageStore:
             def adopt(self, readings, identities, hold_s=None):
                 host.adopted.append((readings, identities, hold_s))
+                assert hold_s is None, hold_s  # when to read is cswap's
                 ((num, (usage, age_s)),) = readings.items()
                 host.reports.append((num, "handed", None, None))
                 time.sleep(host.slow)
@@ -26939,14 +25872,12 @@ class _RescueHost:
                     host.fetched[num], host.stored[num] = at, usage
                     host.replaced.append(num)
                     host.barred.add(num)
-                if hold_s is not None:
-                    host.held[num] = hold_s
                 host.after_store()
                 if host.auto and num == host.live:
                     threading.Thread(target=host._engine, daemon=True).start()
                 return {num} if newer else set()
 
-        class _Upstream(no_switch):
+        class _Upstream(base):
             backup_dir = host.backup
             _usage_store = _UsageStore()
 
@@ -26993,8 +25924,7 @@ class _RescueHost:
                               "resets_at": None}]
         return out
 
-    def report_reply(self, switcher, number, kind, *, reset=None, claim=None,
-                     headers=None, errors=0, calls=0):
+    def answer(self, sw, number, kind, *, reset=None, claim=None):
         self.reports.append((number, kind, reset, claim))
         time.sleep(self.slow)
         if self.hold is not None:
@@ -27018,23 +25948,15 @@ class _RescueHost:
             self.unread.add(num)
 
     def entry(self, num):
-        if self.flavour == "handed":
-            usage = self.reading(num)
-            return types.SimpleNamespace(
-                decision_value=lambda: usage, last_good=usage)
-        reset = self.full.get(num)
-        usage = {"five_hour": {"pct": 100.0 if reset else 10.0,
-                               "resets_at": reset},
-                 "seven_day": {"pct": 20.0, "resets_at": None}}
+        usage = self.reading(num)
         return types.SimpleNamespace(
-            decision_value=lambda models=(): usage, last_good=usage,
-            walled=num in self.marked)
+            decision_value=lambda: usage, last_good=usage)
 
-    def move(self, exclude=()):
+    def move(self):
         """To the first account neither full nor refused, if there is one."""
         for num in self.nums:
             if (num != self.live and num not in self.full
-                    and num not in self.barred and num not in exclude):
+                    and num not in self.barred):
                 self.moves.append((self.live, num))
                 self.live = num
                 return True
@@ -27068,20 +25990,59 @@ class TestALimitOrRefusalRescuesTheSession:
     live. Each row runs on every flavour of host (`_RescueHost`).
     """
 
-    FLAVOURS = ("switch", "report", "handed")
-    DECIDES = ("report", "handed")  # cswap decides, the pin never switches
+    FLAVOURS = ("handed", "answers")
 
     def test_all(self, request, tmp_path_factory):
         run_cases(self, request, tmp_path_factory)
 
     def _hosts(self, monkeypatch, flavours=FLAVOURS, **kw):
         for flavour in flavours:
-            host = _RescueHost(monkeypatch, flavour, **kw)
-            yield flavour, host
-            assert not host.switch_calls, "switch() beside report_reply"
+            yield flavour, _RescueHost(monkeypatch, flavour, **kw)
 
-    def _report_host(self, monkeypatch, flavours=("report",), **kw):
+    def _report_host(self, monkeypatch, flavours=("answers",), **kw):
         yield from (h for _, h in self._hosts(monkeypatch, flavours, **kw))
+
+    def case_the_names_a_cswap_may_still_offer_are_never_reached(
+            self, monkeypatch):
+        """Which account serves is cswap's: with `adopt` the pin hands over
+        what it saw, never switches and never has usage fetched."""
+        from cswap_pin import proxy as pp
+
+        host = _RescueHost(monkeypatch, "handed")
+        touched, fetches = [], []
+
+        class _Entry(types.SimpleNamespace):
+            walled = property(lambda self: touched.append("walled"))
+
+        def old(name):
+            return lambda *a, **k: touched.append(name)
+
+        sw = pp.require("switcher").ClaudeAccountSwitcher
+        entries = sw.usage_entries_by_account
+        sw.usage_entries_by_account = lambda self, fetch=None: (
+            fetches.append(fetch) or
+            {n: _Entry(**vars(e)) for n, e in entries(self).items()})
+        sw.switch = old("switch")
+        sw.record_usage_headers = old("record_usage_headers")
+        pp.require("autoswitch").report_reply = old("report_reply")
+        pp.require("autoswitch").last_engine_switch = old("last_engine_switch")
+        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", lambda fn: fn())
+        monkeypatch.setattr(pp, "_affinity_snap", {
+            **pp._affinity_snap, "tried": 1.0, "busy": True})
+
+        host.fill("1", 600)
+        host.send("1")  # a 429 on the live bearer
+        host.send("1", session="s2")  # ...and on one the host has left
+        host.refusing.add(host.live)
+        host.send(host.live)  # a grant 403
+        TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount._relay(
+            status=b"200 OK", reset=False, auth="Bearer " + host.token("3"),
+            extra_headers=b"anthropic-ratelimit-unified-5h-utilization: 0.4\r\n")
+        pp._affinity_rebuild(1.0)
+
+        assert touched == []
+        assert fetches and all(fetch == set() for fetch in fetches), fetches
+        assert host.reports, "no refusal was handed over: the paths did not run"
 
     def case_a_full_account_is_left_with_one_401_and_the_retry_goes_through(
             self, monkeypatch):
@@ -27182,7 +26143,7 @@ class TestALimitOrRefusalRescuesTheSession:
 
     def case_a_stale_bearer_beside_a_marked_full_live_account_gets_no_401(
             self, monkeypatch):
-        for host in self._report_host(monkeypatch, self.DECIDES):
+        for host in self._report_host(monkeypatch, self.FLAVOURS):
             host.fill("1", 200)  # inside the cap, so it is relayed as it is
             host.fill("2", 900)
             host.live = "2"
@@ -27197,16 +26158,6 @@ class TestALimitOrRefusalRescuesTheSession:
             assert not any("the live slot is unknown" in line
                            for line in host.log), host.log
 
-    def case_a_live_account_only_read_full_does_not_stop_the_401(
-            self, monkeypatch):
-        for host in self._report_host(monkeypatch):
-            host.fill("1", 600)
-            host.fill("2", 900)
-            host.live = "2"
-            got = host.send("1")
-            assert got.startswith(b"HTTP/1.1 401"), got[:60]
-            assert not host.reports, host.reports
-
     def case_the_pins_own_wall_counts_only_on_a_roster_or_host_failure(
             self, monkeypatch):
         from cswap_pin import proxy as pp
@@ -27215,7 +26166,7 @@ class TestALimitOrRefusalRescuesTheSession:
             raise OSError("roster or host failure")
 
         for readable, status in ((True, b"401"), (False, b"429")):
-            for host in self._report_host(monkeypatch, self.DECIDES):
+            for host in self._report_host(monkeypatch, self.FLAVOURS):
                 host.fill("1", 600)
                 host.live = "2"
                 pp._walled_slots["2"] = time.time() + 900
@@ -27259,7 +26210,7 @@ class TestALimitOrRefusalRescuesTheSession:
     def case_a_later_refusal_is_reported_again_and_a_later_wall_is_not(
             self, monkeypatch):
         for host in self._report_host(
-                monkeypatch, self.DECIDES, auto=False):
+                monkeypatch, self.FLAVOURS, auto=False):
             host.refusing.add("1")
             for session in ("s1", "s2"):
                 got = host.send("1", session=session)
@@ -27268,7 +26219,7 @@ class TestALimitOrRefusalRescuesTheSession:
             assert not any("again after the pin switched off" in line
                            for line in host.log), host.log
         for host in self._report_host(
-                monkeypatch, self.DECIDES, auto=False):
+                monkeypatch, self.FLAVOURS, auto=False):
             host.fill("1", 600)
             for session in ("s1", "s2"):
                 got = host.send("1", session=session)
@@ -27279,7 +26230,7 @@ class TestALimitOrRefusalRescuesTheSession:
         from cswap_pin import proxy as pp
         slot_occupant = pp._slot_occupant
         for host in self._report_host(
-                monkeypatch, self.DECIDES, auto=False):
+                monkeypatch, self.FLAVOURS, auto=False):
             host.refusing.add("1")
             # the report is held until all four have read the slot: each
             # reads the occupant next, before the lock
@@ -27309,7 +26260,7 @@ class TestALimitOrRefusalRescuesTheSession:
 
     def case_a_wall_on_the_account_cswap_moved_back_to_is_reported_again(
             self, monkeypatch):
-        for host in self._report_host(monkeypatch, self.DECIDES):
+        for host in self._report_host(monkeypatch, self.FLAVOURS):
             host.fill("1", 600)
             assert host.send("1").startswith(b"HTTP/1.1 401")
             host.live = "1"
@@ -27320,7 +26271,7 @@ class TestALimitOrRefusalRescuesTheSession:
     def case_a_stragglers_refusal_marks_its_own_slot_and_leaves_the_live_one(
             self, monkeypatch):
         from cswap_pin import proxy as pp
-        for host in self._report_host(monkeypatch, self.DECIDES):
+        for host in self._report_host(monkeypatch, self.FLAVOURS):
             host.refusing.add("1")
             assert host.send("1").startswith(b"HTTP/1.1 401")
             assert set(pp._refused_slots) == {"1"}, pp._refused_slots
@@ -27368,7 +26319,7 @@ class TestALimitOrRefusalRescuesTheSession:
 
     def case_a_raising_report_relays_the_refusal_as_it_came(
             self, monkeypatch):
-        for host in self._report_host(monkeypatch, self.DECIDES):
+        for host in self._report_host(monkeypatch, self.FLAVOURS):
             host.raises = RuntimeError("no engine")
             host.fill("1", 600)
             got = host.send("1")
@@ -27378,14 +26329,14 @@ class TestALimitOrRefusalRescuesTheSession:
             got = host.send("1")
             assert got.startswith(b"HTTP/1.1 403"), got[:60]
             assert host.live == "1" and len(host.reports) == 2, host.reports
-            # the line of a `report_reply` host names no slot
-            named = " for slot 1" if host.flavour == "handed" else ""
-            said = f"the report to cswap raised RuntimeError{named}, relaying "
+            said = "the report to cswap raised RuntimeError for slot 1, relaying "
             assert sum(said in line for line in host.log) == 2, host.log
+            (wall,) = [l for l in host.log if said in l and l.startswith("429")]
+            assert "(unified status " in wall and wall.count("for slot") == 1, wall
 
     def case_a_second_wall_right_after_a_move_is_not_reported(
             self, monkeypatch):
-        for host in self._report_host(monkeypatch, self.DECIDES):
+        for host in self._report_host(monkeypatch, self.FLAVOURS):
             host.fill("1", 600)
             assert host.send("1").startswith(b"HTTP/1.1 401")
             got = host.send("2", reset=b"9999999999")
@@ -27394,7 +26345,7 @@ class TestALimitOrRefusalRescuesTheSession:
 
     def case_the_log_says_cswap_decided_and_never_a_bearer(
             self, monkeypatch):
-        for host in self._report_host(monkeypatch, self.DECIDES):
+        for host in self._report_host(monkeypatch, self.FLAVOURS):
             host.fill("1", 600)
             host.send("1")
             host.refusing.add("2")
@@ -27425,7 +26376,7 @@ class TestALimitOrRefusalRescuesTheSession:
         got = host.send(num)
         return got, time.monotonic() - began
 
-    def case_the_stored_reading_keeps_its_windows_and_is_held(
+    def case_the_stored_reading_keeps_its_windows_and_no_hold_is_passed(
             self, monkeypatch):
         for host in self._handed(monkeypatch, auto=False):
             host.scoped["1"] = 40.0
@@ -27433,7 +26384,7 @@ class TestALimitOrRefusalRescuesTheSession:
             was = host.reading("1")
             host.send("1")
             ((readings, identities, hold_s),) = host.adopted
-            assert hold_s == 900.0, hold_s
+            assert hold_s is None, hold_s
             assert identities == {"1": ("acct-1@example.com", "org")}
             assert readings == {"1": ({**was, "rejected": {
                 "retry_after_s": None,
@@ -27452,7 +26403,7 @@ class TestALimitOrRefusalRescuesTheSession:
             end = _epoch(usage["rejected"]["resets_at"])
             assert before + 899 < end <= time.time() + 900, end - before
 
-    def case_the_real_usage_store_keeps_the_windows_and_holds_the_slot(
+    def case_the_real_usage_store_keeps_the_windows_and_holds_nothing(
             self, monkeypatch, tmp_path):
         """The one host piece not faked, so a rename or a new signature of
         `adopt` in cswap fails here."""
@@ -27464,7 +26415,7 @@ class TestALimitOrRefusalRescuesTheSession:
             end = time.time() + 600
             store, ids, switcher, windows = self._real_store(
                 monkeypatch, host, tmp_path, end)
-            assert pp._report_entry() is pp._hand_in
+            assert pp._has_adopt()
             pp._hand_in(switcher(), "1", "limit", reset=end,
                         claim="five_hour")
             entry = store.entries(ids)["1"]
@@ -27473,7 +26424,8 @@ class TestALimitOrRefusalRescuesTheSession:
             assert rejected["resets_at"] == _iso(end)
             assert rejected["claim"] == "five_hour", rejected
             assert stored == windows, stored
-            assert entry.held(time.time()), entry
+            assert not entry.held(time.time()), entry
+            assert entry.held_until is None, entry
             left = oauth.account_headroom(entry.last_good)
             assert left <= 0, left
             # ...so `_hand_in` still waits for the engine to leave it.
@@ -27507,66 +26459,96 @@ class TestALimitOrRefusalRescuesTheSession:
         monkeypatch.setattr(pp, "oauth", oauth)
         return store, ids, switcher, windows
 
-    def case_ten_refusals_keep_the_first_hold_and_the_next_usage_check(
+    def case_ten_refusals_hold_nothing_and_the_usage_check_falls_due(
             self, monkeypatch, tmp_path):
-        """A new reading renews the hold and `fetchedAt`: one per refusal, the
-        account is not checked for usage while refusals keep coming. Each
+        """Refusals that keep coming leave the row of the first and hold
+        nothing, so the account is due once cswap's poll plan has passed. Each
         refusal still writes the file, which cswap's sleeping engine watches."""
         from claude_swap import usage_store
 
         from cswap_pin import proxy as pp
 
-        # Whole seconds: `adopt` caps the hold at the refusal's ISO end.
+        # Whole seconds, as the refusal's ISO end is.
         now = [float(int(time.time()))]
         monkeypatch.setattr(time, "time", lambda: now[0])
         for kind in ("limit", "refused"):
             for host in self._handed(monkeypatch, auto=False):
                 first = now[0]
-                store, ids, switcher, windows = self._real_store(
+                store, ids, switcher, _ = self._real_store(
                     monkeypatch, host, tmp_path / kind, first + 7200,
                     clock=lambda: now[0])
-                rows, files = [], [store.path.stat().st_ino]
-                for i in range(10):
-                    now[0] = first + 80 * i
+
+                def refuse(at):
+                    now[0] = first + at
+                    was = store.path.stat().st_ino
                     pp._hand_in(switcher(), "1", kind, reset=(
                         first + 7200 if kind == "limit" else None))
                     # The inode: mtime is too coarse for writes this close.
-                    files.append(store.path.stat().st_ino)
-                    assert files[-1] != files[-2], (kind, i)
+                    assert store.path.stat().st_ino != was, (kind, at)
+                    assert pp._marked_walled("1") is True, (kind, at)
+                    entry = store.entries(ids)["1"]
+                    assert entry.held_until is None, (kind, at)
+                    return entry
+
+                # A poll plan of cswap's, not yet due.
+                store.set_poll_plan({"1": (first + 750, 900.0)}, ids)
+                rows = []
+                for i in range(10):
+                    assert refuse(80 * i).fetched_at == first, (kind, i)
                     rows.append(json.loads(
                         store.path.read_text())["accounts"]["1"])
                     assert rows[-1] == rows[0], (kind, i)
-                    entry = store.entries(ids)["1"]
-                    assert (entry.held_until, entry.fetched_at) == (
-                        first + 900, first), (kind, i)
-                    assert pp._marked_walled("1") is True, (kind, i)
-                store.set_poll_plan({"1": (first - 1, 300.0)}, ids)
-                for at, due in ((899, None), (901, "1")):
-                    now[0] = first + at
-                    assert usage_store.due_candidate(
-                        ["1"], store.entries(ids), now[0]) == due, (kind, at)
-                    if due is None:
-                        assert pp._marked_walled("1") is True, kind
-
-                def refuse(at):
-                    now[0] = at
-                    pp._hand_in(switcher(), "1", kind, reset=(
-                        first + 7200 if kind == "limit" else None))
-                    return store.entries(ids)["1"]
-
-                # Past the hold with no check through: the slot stays due.
-                for at in (905, 935, 1000):
-                    entry = refuse(first + at)
-                    assert entry.held_until == first + 900, (kind, at)
+                for at in (751, 785, 850):
+                    refuse(at)
                     assert usage_store.due_candidate(
                         ["1"], store.entries(ids), now[0]) == "1", (kind, at)
-                    assert pp._marked_walled("1") is True, (kind, at)
-                # A check gets through: the next refusal is a new streak.
-                now[0] = first + 1100
-                store.record({"1": usage_store.FetchRecord(usage=windows)}, ids)
-                assert "rejected" not in store.entries(ids)["1"].last_good
-                entry = refuse(first + 1200)
-                assert entry.held_until == first + 2100, kind
+
+    @pytest.mark.needs_host_seam
+    def test_ten_refusals_cost_one_usage_check_and_keep_the_account_out(
+            self, monkeypatch, tmp_path):
+        """Over a cswap with `UsageEntry.refused_at`, which checks a refused
+        account without a hold in the way: the refusals cause one check, and
+        neither what it reads nor its failing puts the account back in use."""
+        from claude_swap import oauth, usage_store
+
+        from cswap_pin import proxy as pp
+
+        assert hasattr(usage_store.UsageEntry, "refused_at")
+        now = [float(int(time.time()))]
+        monkeypatch.setattr(time, "time", lambda: now[0])
+        for kind, read in itertools.product(
+                ("limit", "refused"), ("room", "failed")):
+            for host in self._handed(monkeypatch, auto=False):
+                first = now[0]
+                store, ids, switcher, windows = self._real_store(
+                    monkeypatch, host, tmp_path / f"{kind}-{read}",
+                    first + 7200, clock=lambda: now[0])
+                # A plan in the future: an ordinary poll is not counted.
+                store.set_poll_plan({"1": (first + 600, 600.0)}, ids)
+                outcome = usage_store.FetchRecord(**(
+                    {"usage": windows} if read == "room"
+                    else {"error": "timeout"}))
+
+                def headroom():
+                    return oauth.account_headroom(
+                        store.entries(ids)["1"].ranking_value(now[0]))
+
+                checks = []
+                for i in range(10):
+                    now[0] = first + 2 * i  # inside one failure backoff
+                    pp._hand_in(switcher(), "1", kind, reset=(
+                        first + 7200 if kind == "limit" else None))
+                    assert headroom() == 0, (kind, read, i)
+                    if usage_store.due_candidate(
+                            ["1"], store.entries(ids), now[0]) != "1":
+                        continue
+                    claims = store.reserve(["1"], ids, respect_plans=True)
+                    if claims:
+                        store.record({"1": outcome}, ids, claims=claims)
+                        checks.append(i)
+                        assert headroom() == 0, (kind, read, i)
+                assert checks == [0], (kind, read, checks)
+                assert store.entries(ids)["1"].held_until is None
 
     def case_a_refusal_the_stored_reading_covers_does_not_replace_it(
             self, monkeypatch):
@@ -27596,7 +26578,7 @@ class TestALimitOrRefusalRescuesTheSession:
             host.stored["1"] = five_hour(100.0, _iso(end))
             pp._hand_in(sw, "1", "limit", reset=end)
             pp._hand_in(sw, "1", "refused")
-            assert not host.replaced and not host.held, host.adopted
+            assert not host.replaced, host.adopted
             assert len(host.adopted) == 2, host.adopted
             # ...but not a refusal for the week, ending later.
             pp._hand_in(sw, "1", "limit", reset=end + 90000)
@@ -27806,21 +26788,6 @@ class TestALimitOrRefusalRescuesTheSession:
                 got = pp._fleet_earliest_provable_reset()
                 assert got == (end, True, claim), (seconds, got)
 
-    def case_a_report_host_claims_a_refused_reading_as_the_week(
-            self, monkeypatch):
-        from cswap_pin import proxy as pp
-        for host in self._report_host(monkeypatch, slots=1):
-            end = int(time.time()) + 600
-            usage = {"source": "headers",
-                     "rejected": {"resets_at": _iso(end)}}
-            monkeypatch.setattr(host, "entry", lambda n: types.SimpleNamespace(
-                decision_value=lambda models=(): usage, last_good=usage,
-                walled=True))
-            monkeypatch.setattr(pp, "oauth", types.SimpleNamespace(
-                relevant_windows=_windows))
-            got = pp._fleet_earliest_provable_reset()
-            assert got == (end, True, "seven_day"), got
-
     def case_a_full_window_whose_reset_is_past_is_waited_on(
             self, monkeypatch):
         for host in self._handed(monkeypatch, slots=2):
@@ -27843,7 +26810,7 @@ class TestALimitOrRefusalRescuesTheSession:
     def case_a_switch_recorded_as_the_reading_lands_ends_the_wait(
             self, monkeypatch):
         for host in self._handed(monkeypatch):
-            host.move = lambda exclude=(): False
+            host.move = lambda: False
             host.after_store = lambda: host.state.write_text(
                 json.dumps({"lastSwitchAt": 1.0}))
             host.fill("1", 600)
@@ -27856,7 +26823,7 @@ class TestALimitOrRefusalRescuesTheSession:
         from cswap_pin import proxy as pp
         monkeypatch.setattr(pp, "_ENGINE_WAIT_S", 0.6, raising=False)
         for host in self._handed(monkeypatch):
-            host.move = lambda exclude=(): False
+            host.move = lambda: False
             host.fill("1", 600)
             got, took = self._timed(host)
             assert got.startswith(b"HTTP/1.1 429"), got[:60]
@@ -27889,12 +26856,12 @@ class TestALimitOrRefusalRescuesTheSession:
             assert {slot for slot, _ in pp._affinity_kept} == {"1", "2"}, (
                 pp._affinity_why, host.log)
 
-    def case_a_host_whose_store_cannot_adopt_reports_nothing(
+    def case_a_cswap_without_adopt_relays_the_refusal_as_it_came(
             self, monkeypatch):
         from cswap_pin import proxy as pp
-        for _ in self._handed(monkeypatch):
+        for host in self._handed(monkeypatch):
             real = pp.require
-            assert pp._report_entry() is pp._hand_in
+            assert pp._has_adopt()
 
             def _no_module(name):
                 if name == "usage_store":
@@ -27908,7 +26875,20 @@ class TestALimitOrRefusalRescuesTheSession:
 
             for require in (_no_module, _no_adopt):
                 monkeypatch.setattr(pp, "require", require)
-                assert pp._report_entry() is None, require
+                assert not pp._has_adopt(), require
+            # its 429 goes the way of a failed report, its 403 unread
+            sw = pp.require("switcher").ClaudeAccountSwitcher
+            monkeypatch.setattr(sw, "_usage_store", object())
+            host.fill("1", 600)
+            got = host.send("1")
+            assert got.startswith(b"HTTP/1.1 429"), got[:60]
+            assert b"anthropic-ratelimit-" not in got, got
+            assert any("raised AttributeError for slot 1, relaying" in line
+                       for line in host.log), host.log
+            host.refusing.add("1")
+            got = host.send("1")
+            assert got.startswith(b"HTTP/1.1 403"), got[:60]
+            assert (host.live, host.moves, host.adopted) == ("1", [], [])
 
 
 class TestASessionThatWaitedOutAReport:
@@ -27954,7 +26934,7 @@ class TestASessionThatWaitedOutAReport:
 
     def case_a_wall_report_that_moved_cswap_gets_the_waiter_a_401(
             self, monkeypatch):
-        host = _RescueHost(monkeypatch, "report")
+        host = _RescueHost(monkeypatch, "answers")
         host.fill("1", 900)
         host.fill("2", 600)
         first, waited = self._behind(monkeypatch, host)
@@ -27965,7 +26945,7 @@ class TestASessionThatWaitedOutAReport:
 
     def case_a_refusal_report_that_moved_cswap_gets_the_waiter_a_401(
             self, monkeypatch):
-        host = _RescueHost(monkeypatch, "report")
+        host = _RescueHost(monkeypatch, "answers")
         host.refusing.update(("1", "2"))
         host.barred.add("1")
         first, waited = self._behind(monkeypatch, host)
@@ -27975,14 +26955,14 @@ class TestASessionThatWaitedOutAReport:
             host.moves, host.reports)
 
     def case_a_report_that_moved_nothing_relays_the_waiter(self, monkeypatch):
-        host = _RescueHost(monkeypatch, "report", auto=False)
+        host = _RescueHost(monkeypatch, "answers", auto=False)
         host.fill("1", 900)
         host.fill("2", 600)
         first, waited = self._behind(monkeypatch, host)
         assert first.startswith(b"HTTP/1.1 429"), first[:60]
         assert waited.startswith(b"HTTP/1.1 429"), waited[:60]
         assert len(host.reports) == 1, host.reports
-        host = _RescueHost(monkeypatch, "report", auto=False)
+        host = _RescueHost(monkeypatch, "answers", auto=False)
         host.refusing.update(("1", "2"))
         first, waited = self._behind(monkeypatch, host)
         assert first.startswith(b"HTTP/1.1 403"), first[:60]
@@ -27991,7 +26971,7 @@ class TestASessionThatWaitedOutAReport:
 
     def case_an_unreadable_second_look_relays_as_before(self, monkeypatch):
         from cswap_pin import proxy as pp
-        host = _RescueHost(monkeypatch, "report")
+        host = _RescueHost(monkeypatch, "answers")
         host.fill("1", 600)
         host.live = "2"
         host.marked.add("2")
@@ -28006,7 +26986,7 @@ class TestASessionThatWaitedOutAReport:
         from cswap_pin import proxy as pp
         # nothing reported: nothing yet, then an earlier answer's time passed
         for earlier in (0.0, time.time() - 5):
-            host = _RescueHost(monkeypatch, "report")
+            host = _RescueHost(monkeypatch, "answers")
             host.fill("1", 2000)
             host.fill("2", 2000)
             host.live = "2"
@@ -28017,7 +26997,7 @@ class TestASessionThatWaitedOutAReport:
             assert before + 290 < sent <= time.time() + 300, sent - before
             assert not host.reports, host.reports
         # reported, and the answer had no time
-        host = _RescueHost(monkeypatch, "report", auto=False)
+        host = _RescueHost(monkeypatch, "answers", auto=False)
         host.fill("1", 2000)
         host.until = lambda: None
         before = time.time()
@@ -28035,7 +27015,7 @@ class TestASessionThatWaitedOutAReport:
             self, monkeypatch):
         from cswap_pin import proxy as pp
         for name, fake in self._unknown_slot():
-            host = _RescueHost(monkeypatch, "report")
+            host = _RescueHost(monkeypatch, "answers")
             host.fill("1", 2000)
             host.fill("2", 2000)
             monkeypatch.setattr(
@@ -28053,7 +27033,7 @@ class TestASessionThatWaitedOutAReport:
     def case_an_unknown_live_slot_says_so_in_the_log(self, monkeypatch):
         from cswap_pin import proxy as pp
         for name, fake in self._unknown_slot():
-            host = _RescueHost(monkeypatch, "report")
+            host = _RescueHost(monkeypatch, "answers")
             host.fill("1", 600)
             with monkeypatch.context() as patch:
                 patch.setattr(pp, name, fake)
@@ -28069,7 +27049,7 @@ class TestASessionThatWaitedOutAReport:
             self, monkeypatch):
         from cswap_pin import proxy as pp
         for name, fake in self._unknown_slot():
-            host = _RescueHost(monkeypatch, "report")
+            host = _RescueHost(monkeypatch, "answers")
             host.fill("1", 2000)
             host.fill("2", 2000)
             until = int(time.time()) + 30
@@ -28082,7 +27062,7 @@ class TestASessionThatWaitedOutAReport:
     def case_an_unreadable_roster_does_not_erase_an_earlier_time(
             self, monkeypatch):
         from cswap_pin import proxy as pp
-        host = _RescueHost(monkeypatch, "report")
+        host = _RescueHost(monkeypatch, "answers")
         monkeypatch.setattr(
             pp, "_fleet_exhausted", (time.time() + 1800, "seven_day"))
 
@@ -28096,7 +27076,7 @@ class TestASessionThatWaitedOutAReport:
         assert before + 290 < sent <= time.time() + 300, sent - before
 
     def case_an_earlier_answers_time_still_ahead_is_kept(self, monkeypatch):
-        host = _RescueHost(monkeypatch, "report", auto=False)
+        host = _RescueHost(monkeypatch, "answers", auto=False)
         host.fill("1", 1800)
         until = int(time.time()) + 1200
         host.until = lambda: until
@@ -28109,212 +27089,6 @@ class TestASessionThatWaitedOutAReport:
         host.marked.add("2")
         got = host.send("1", session="s3", reset=b"%d" % (own + 2))
         assert self._sent_reset(got) == until and len(host.reports) == 2
-
-
-class _OverloadHost(_RescueHost):
-    """A `_RescueHost` whose `report_reply` keeps the counts of an overload
-    report, with the pin's detached thread run on the spot."""
-
-    def __init__(self, monkeypatch, flavour="report"):
-        from cswap_pin import proxy as pp
-        super().__init__(monkeypatch, flavour)
-        self.spawns = 0
-        self.during = None  # run while the next report is in flight
-        pp._overload_seen.clear()
-        pp._overload_due.clear()
-        monkeypatch.setattr(pp, "_overload_busy", False)
-
-        def spawn(fn):
-            if fn is pp._report_overloads:
-                self.spawns += 1
-                fn()
-
-        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", spawn)
-
-    def report_reply(self, switcher, number, kind, *, errors=0, calls=0):
-        self.reports.append((number, kind, errors, calls))
-        during, self.during = self.during, None
-        if during:
-            during()
-        if self.raises is not None:
-            raise self.raises
-        return {"moved": False, "until": None}
-
-    def answer(self, code=200, num="1", **kw):
-        """An API reply on slot ``num``'s bearer, through `_relay_response`."""
-        return TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount._relay(
-            status=b"%d x" % code, reset=False,
-            auth="Bearer " + self.token(num), **kw)
-
-
-class TestAnOverloadIsReportedToCswap:
-    """The pin counts the live account's 529s and hands them to cswap's
-    `report_reply`, which alone decides whether they are a burst."""
-
-    def test_all(self, request, tmp_path_factory):
-        run_cases(self, request, tmp_path_factory)
-
-    def case_the_live_accounts_529s_are_reported_with_its_calls(
-            self, monkeypatch):
-        host = _OverloadHost(monkeypatch)
-        for code in (200, 529, 200, 529, 529):
-            got = host.answer(code)
-        t = TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount
-        assert got == (
-            b"HTTP/1.1 529 x\r\n" + t.RETRY_AFTER + b"\r\n" + t.UNIFIED_STATUS
-            + b"\r\n" + t.SHOULD_RETRY + b"\r\nContent-Length: 2\r\n\r\nno")
-        assert host.reports[-1] == ("1", "overload", 3, 5), host.reports
-
-    def case_nothing_is_reported_while_cswap_reads_the_trace_or_has_no_entry(
-            self, monkeypatch):
-        from cswap_pin import proxy as pp
-        host = _OverloadHost(monkeypatch)
-        pp.require("autoswitch")._message_error_burst = lambda: None
-        host.answer(529)
-        assert host.reports == []
-        host = _OverloadHost(monkeypatch, "switch")
-        host.answer(529)
-        assert host.reports == []
-        host = _OverloadHost(monkeypatch, "handed")
-        host.answer(529)
-        assert (host.reports, host.adopted) == ([], [])
-        assert not any("overload" in line for line in host.log), host.log
-
-    def case_only_the_live_accounts_model_calls_count(self, monkeypatch):
-        from cswap_pin import proxy as pp
-        interim = lambda host: pp._note_overload(
-            b"HTTP/1.1 100 Continue", "/v1/messages",
-            "Bearer " + host.token("1"), "", None)
-        # name -> (what arrives first, the calls the report of one 529 has)
-        rows = {
-            "count_tokens": (lambda h: h.answer(
-                529, path="/v1/messages/count_tokens"), 1),
-            "kept": (lambda h: h.answer(
-                529, affinity=("1", "acct-1@example.com")), 1),
-            "probe": (lambda h: h.answer(529, ua="claude-swap/1.0"), 1),
-            "interim": (interim, 1),
-            "another bearer": (lambda h: h.answer(529, num="2"), 1),
-            "503": (lambda h: h.answer(503), 2),
-            "500": (lambda h: h.answer(500), 2),
-        }
-        for name, (first, calls) in rows.items():
-            host = _OverloadHost(monkeypatch)
-            first(host)
-            assert host.reports == [], name
-            host.answer(529)
-            assert host.reports == [("1", "overload", 1, calls)], name
-
-    def case_a_bearer_that_is_no_longer_live_is_not_reported(self, monkeypatch):
-        host = _OverloadHost(monkeypatch)
-        host.live = "2"
-        host.answer(529)
-        assert (host.spawns, host.reports) == (1, [])
-
-    @staticmethod
-    def _clock(monkeypatch):
-        """The pin's monotonic clock, moved on by ``at[0]`` seconds."""
-        from cswap_pin import proxy as pp
-        real, at = time.monotonic, [0]
-        monkeypatch.setattr(pp, "time", types.SimpleNamespace(
-            **{**vars(time), "monotonic": lambda: real() + at[0]}))
-        return at
-
-    def case_healthy_replies_do_not_hide_a_storm_for_long(self, monkeypatch):
-        host = _OverloadHost(monkeypatch)
-        at = self._clock(monkeypatch)
-        for at[0] in range(0, 300, 10):
-            host.answer(200)
-        for at[0] in range(300, 421, 10):  # the storm's first two minutes
-            host.answer(529)
-        assert any(calls >= 5 and errors * 2 >= calls
-                   for _, _, errors, calls in host.reports), host.reports
-
-    def case_old_replies_are_dropped_down_to_five(self, monkeypatch):
-        # name -> (when each reply came, the last a 529; the calls counted)
-        rows = {
-            "a quiet host is heard": ((0, 130, 260, 390, 520), 5),
-            "only five outlast two minutes": ((0, 10, 20, 30, 40, 200), 5),
-            "none outlasts ten": ((0, 601), 1),
-        }
-        for name, (times, calls) in rows.items():
-            host = _OverloadHost(monkeypatch)
-            at = self._clock(monkeypatch)
-            for at[0] in times[:-1]:
-                host.answer(200)
-            at[0] = times[-1]
-            host.answer(529)
-            assert host.reports == [("1", "overload", 1, calls)], name
-
-    def case_at_most_eight_bearers_are_counted(self, monkeypatch):
-        from cswap_pin import proxy as pp
-        host = _OverloadHost(monkeypatch)
-        for n in (*range(8), 0, 8, 9):  # bearer 0 is used again when full
-            host.answer(200, num=str(n))
-        assert list(pp._overload_seen) == [
-            host.token(str(n)) for n in (3, 4, 5, 6, 7, 0, 8, 9)]
-
-    def case_a_slot_unknown_or_moved_between_the_reads_reports_nothing(
-            self, monkeypatch):
-        from cswap_pin import proxy as pp
-        host = _OverloadHost(monkeypatch)
-        with monkeypatch.context() as patch:
-            # cswap switches as whichever read comes first returns
-            for name in ("_live_account_slot", "_active_oauth_token"):
-                def read(real=getattr(pp, name)):
-                    got, host.live = real(), "2"
-                    return got
-
-                patch.setattr(pp, name, read)
-            host.answer(529)
-        assert (host.live, host.spawns, host.reports) == ("2", 1, [])
-        host = _OverloadHost(monkeypatch)
-        monkeypatch.setattr(pp, "_live_account_slot", lambda: None)
-        host.answer(529)
-        assert (host.spawns, host.reports) == (1, [])
-
-    def case_a_529_that_lands_while_the_slot_is_read_is_in_that_report(
-            self, monkeypatch):
-        from cswap_pin import proxy as pp
-        host = _OverloadHost(monkeypatch)
-        real = pp._live_account_slot
-
-        def read():
-            monkeypatch.setattr(pp, "_live_account_slot", real)
-            host.answer(529)
-            return real()
-
-        monkeypatch.setattr(pp, "_live_account_slot", read)
-        host.answer(529)
-        assert host.reports[0] == ("1", "overload", 2, 2), host.reports
-
-    def case_more_529s_during_a_report_go_out_on_the_same_thread(
-            self, monkeypatch):
-        host = _OverloadHost(monkeypatch)
-        host.during = lambda: [host.answer(529), host.answer(529)]
-        host.answer(529)
-        assert host.spawns == 1
-        assert host.reports == [("1", "overload", 1, 1), ("1", "overload", 3, 3)]
-        host.answer(529)  # that thread is gone: the next one starts another
-        assert (host.spawns, host.reports[-1]) == (2, ("1", "overload", 4, 4))
-
-    def case_a_report_or_thread_that_raises_is_not_the_last(self, monkeypatch):
-        from cswap_pin import proxy as pp
-        host = _OverloadHost(monkeypatch)
-        host.raises = RuntimeError("secret")
-        got = host.answer(529)
-        assert got.startswith(b"HTTP/1.1 529 "), got
-        assert host.log == ["overload report raised RuntimeError, dropped"]
-        host.raises = None
-        spawn = pp._spawn_usage_header_recorder
-
-        def no_thread(fn):
-            raise RuntimeError("can't start new thread")
-
-        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", no_thread)
-        assert host.answer(529).startswith(b"HTTP/1.1 529 ")
-        monkeypatch.setattr(pp, "_spawn_usage_header_recorder", spawn)
-        host.answer(529)
-        assert host.reports[-1] == ("1", "overload", 3, 3), host.reports
 
 
 class TestTheEvidenceSurvivesAHandover:
@@ -29587,7 +28361,7 @@ class TestSessionAffinityOnMessages:
     EMAIL = "acct-{}@example.com"
 
     @classmethod
-    def _wire(cls, monkeypatch, certdir, armed=True, pct=10.0, walled=False,
+    def _wire(cls, monkeypatch, certdir, armed=True, pct=10.0,
               expires=None, policies=None, disabled=None, fail=False,
               no_expiry=False, carry=False):
         """A fake switcher over two slots; returns what it was asked.
@@ -29600,7 +28374,7 @@ class TestSessionAffinityOnMessages:
         started pin's tick writes the bindings for a successor; off, so that
         the next pin built in this process (a stand-in for a handover only in
         a case that says so) does not read them. A case moves
-        ``seen.wall1`` to change what the next usage read says of slot 1,
+        ``seen.usage1`` to change what the next usage read says of slot 1,
         ``seen.expires1`` to change slot 1's `expiresAt` (None: far off), and
         ``seen.age1`` to say how many seconds before that read the store row
         was fetched (None: it never was).
@@ -29613,7 +28387,7 @@ class TestSessionAffinityOnMessages:
                                 lambda self: None)
         seen = types.SimpleNamespace(
             reads=[], fetches=[], consumed=[], switched=[], walled=[],
-            recorded=[], logs=[], fetch_times=[], wall1=walled, age1=0.0,
+            logs=[], fetch_times=[], age1=0.0,
             last_good1=None, expires1=expires, usage1=None if pct is None else {
                 "five_hour": {"pct": pct}, "seven_day": {"pct": pct}})
 
@@ -29635,33 +28409,20 @@ class TestSessionAffinityOnMessages:
             read_at = time.time()
             return {
                 "1": types.SimpleNamespace(
-                    walled=seen.wall1, decision_value=lambda models=(): seen.usage1,
+                    decision_value=lambda models=(): seen.usage1,
                     last_good=seen.last_good1,
                     fetched_at=None if seen.age1 is None
                     else read_at - seen.age1),
                 "2": types.SimpleNamespace(
-                    walled=False, decision_value=lambda models=(): low,
+                    decision_value=lambda models=(): low,
                     last_good=None, fetched_at=read_at),
             }
-
-        def _record(num, headers):  # the store keeps what a reply said
-            seen.recorded.append(num)
-            try:
-                pct = 100.0 * float(
-                    headers["anthropic-ratelimit-unified-5h-utilization"])
-            except (KeyError, ValueError):
-                return True
-            if num == "1":
-                seen.usage1 = {"five_hour": {"pct": pct},
-                               "seven_day": {"pct": pct}}
-            return True
 
         sw = types.SimpleNamespace(
             _get_sequence_data=lambda: {"accounts": {
                 n: {"email": cls.EMAIL.format(n)} for n in cls.TOKENS}},
             backup_dir=certdir, read_account_credentials=_creds,
             usage_entries_by_account=_entries,
-            record_usage_headers=_record,
             consume_backup_grant=lambda *a, **k: seen.consumed.append(a),
             switch=lambda *a, **k: seen.switched.append(k),
             current_account_number=lambda: "2",
@@ -29685,8 +28446,7 @@ class TestSessionAffinityOnMessages:
                       pp._affinity_dropped, pp._affinity_why,
                       pp._affinity_declined, pp._AFFINITY_CACHE,
                       pp._affinity_carried,
-                      pp._affinity_unseen, pp._affinity_hooks_warned,
-                      pp._usage_header_seen, pp._usage_header_spawn_seen):
+                      pp._affinity_unseen, pp._affinity_hooks_warned):
             state.clear()
         (certdir / pp._AFFINITY_CARRY_FILE).unlink(missing_ok=True)
         pp._affinity_snap.update(
@@ -29694,17 +28454,13 @@ class TestSessionAffinityOnMessages:
             failures=0, ms=None, switch=None)
         # ARMED BY CSWAP'S STRATEGY: `dynamic`. The CI host's claude-swap
         # turns it into `best`, so the loaded settings are faked;
-        # `seen.loaded` is what a case flips. The real modules are patched, not replaced: other cases patch
-        # attributes of `claude_swap.autoswitch` the pin reads.
-        from claude_swap import autoswitch, settings as cs_settings
+        # `seen.loaded` is what a case flips. The real module is patched, not replaced.
+        from claude_swap import settings as cs_settings
         seen.loaded = types.SimpleNamespace(
             strategy="dynamic" if armed else "best", threshold=90.0,
             cache_ttl_seconds=3600.0)
         monkeypatch.setattr(cs_settings, "load_settings",
                             lambda root: seen.loaded)
-        # cswap's last engine switch (T3320): none unless a case says
-        monkeypatch.setattr(autoswitch, "last_engine_switch",
-                            lambda _dir: None, raising=False)
         return seen
 
     @staticmethod
@@ -29789,8 +28545,7 @@ class TestSessionAffinityOnMessages:
 
     def case_switching_off_forgets_the_kept_slots(self, monkeypatch, certdir):
         """Slots kept while armed would otherwise outlive the switch: a reply
-        at the bar then drops one and records it to the store, for a feature
-        that is off."""
+        at the bar then drops one, for a feature that is off."""
         from cswap_pin import proxy as pp
         seen = self._wire(monkeypatch, certdir)
         self._send(certdir, [("tok-A", "S0")])
@@ -29801,7 +28556,6 @@ class TestSessionAffinityOnMessages:
         assert not (pp._affinity_kept or pp._affinity_dropped
                     or pp._affinity_why), (
             pp._affinity_kept, pp._affinity_dropped, pp._affinity_why)
-        assert seen.recorded == [], seen.recorded
 
     def case_a_warm_session_keeps_its_account(self, monkeypatch, certdir):
         seen = self._wire(monkeypatch, certdir)
@@ -29824,12 +28578,6 @@ class TestSessionAffinityOnMessages:
         self._wire(monkeypatch, certdir)
         self._seed("S1", "tok-A")
         _, auths = self._send(certdir, [("tok-B", "S2")])
-        assert auths == ["Bearer tok-B"], auths
-
-    def case_a_walled_kept_account_is_not_kept(self, monkeypatch, certdir):
-        self._wire(monkeypatch, certdir, walled=True)
-        self._seed("S", "tok-A")
-        _, auths = self._send(certdir, [("tok-B", "S")])
         assert auths == ["Bearer tok-B"], auths
 
     def case_no_reading_is_no_headroom(self, monkeypatch, certdir):
@@ -30277,17 +29025,6 @@ class TestSessionAffinityOnMessages:
         assert auths == ["Basic zzz", "Bearer tok-B"], auths
         assert not seen.reads, seen
 
-    def case_the_kept_accounts_usage_headers_are_recorded_to_its_slot(
-            self, monkeypatch, certdir):
-        seen = self._wire(monkeypatch, certdir)
-        self._seed("S", "tok-A")
-        _, auths = self._send(certdir, [("tok-B", "S")], reply=(
-            b"HTTP/1.1 200 OK\r\n"
-            b"anthropic-ratelimit-unified-5h-utilization: 0.42\r\n"
-            b"Content-Length: 2\r\n\r\n{}"))
-        assert auths == ["Bearer tok-A"], auths
-        assert seen.recorded == ["1"], seen.recorded
-
     @staticmethod
     def _pol(threshold=None, weekly_cap=None):
         """One slot of cswap's `account_policies()`. The released host's has
@@ -30343,14 +29080,13 @@ class TestSessionAffinityOnMessages:
         an older host and used to fall back in silence (T3312: three weeks of
         every slot on the global bar). Each is named once per daemon; the
         fallbacks still run."""
-        from claude_swap import autoswitch, poll_policy
+        from claude_swap import poll_policy
         from cswap_pin import proxy as pp
         seen = self._wire(monkeypatch, certdir, pct=75.0,
                           policies={"1": self._pol(weekly_cap=70.0)})
         sw = pp.require("switcher").ClaudeAccountSwitcher()
         del sw.account_policies, sw.is_account_disabled
         monkeypatch.delattr(poll_policy, "parse_reset_ts")
-        monkeypatch.delattr(autoswitch, "last_engine_switch")
         for _ in range(3):
             pp._affinity_snap.update(tried=float("-inf"), busy=False)
             pp._affinity_kick()
@@ -30359,8 +29095,6 @@ class TestSessionAffinityOnMessages:
             f"{hook} (falls back to {fallback})" for hook, fallback in (
                 ("account_policies", "no weekly cap"),
                 ("is_account_disabled", "no slot disabled"),
-                ("last_engine_switch",
-                 "the engine's state file and the roster"),
                 ("parse_reset_ts", "no window roll known")))), line
         assert self.IDENT in pp._affinity_kept, (
             "no cap is read, so it is kept: the fallback ran")
@@ -30375,7 +29109,7 @@ class TestSessionAffinityOnMessages:
         account left answers 529. Any other trigger, a target that is not the
         client's slot, and no switch keep it. The decline line names the
         trigger."""
-        from claude_swap import autoswitch
+        from cswap_pin import proxy as pp
         for pair, want, why in (
                 (("2", "expiring-window"), "tok-B",
                  "the engine moved to slot 2 for an expiring window"),
@@ -30388,8 +29122,7 @@ class TestSessionAffinityOnMessages:
                 (("1", "overloaded"), "tok-A", None),
                 (None, "tok-A", None)):
             seen = self._wire(monkeypatch, certdir)
-            monkeypatch.setattr(autoswitch, "last_engine_switch",
-                                lambda _dir: pair, raising=False)
+            monkeypatch.setattr(pp, "_state_file_switch", lambda _sw: pair)
             self._seed("S", "tok-A")
             _, auths = self._send(certdir, [("tok-B", "S")])
             assert auths == [f"Bearer {want}"], (pair, auths)
@@ -30397,29 +29130,26 @@ class TestSessionAffinityOnMessages:
             assert (len(lines) == 1 and why in lines[0]) if why else (
                 not lines), (pair, seen.logs)
 
-    def case_a_last_switch_hook_that_raises_keeps_the_session(
+    def case_a_switch_record_that_raises_keeps_the_session(
             self, monkeypatch, certdir):
-        from claude_swap import autoswitch
         from cswap_pin import proxy as pp
 
-        def boom(_dir):
+        def boom(_sw):
             raise OSError("state file")
 
         self._wire(monkeypatch, certdir)
-        monkeypatch.setattr(autoswitch, "last_engine_switch", boom,
-                            raising=False)
+        monkeypatch.setattr(pp, "_state_file_switch", boom)
         self._seed("S", "tok-A")
         _, auths = self._send(certdir, [("tok-B", "S")])
         assert auths == ["Bearer tok-A"], auths
         assert pp._affinity_snap["failures"] == 0, "the rebuild raised"
 
-    def case_a_host_without_the_switch_hook_reads_the_engines_state_file(
+    def case_the_engines_state_file_says_the_latest_switch(
             self, monkeypatch, certdir):
-        """Without `last_engine_switch` the latest switch is the one in the
+        """The latest switch is the one in the
         engine's `autoswitch_state.json`, where `consume-first` names the
         `expiring-window` move. A file that says no target slot is no switch,
         never a failed rebuild."""
-        from claude_swap import autoswitch
         from cswap_pin import proxy as pp
 
         def rec(to, trigger="consume-first"):
@@ -30436,7 +29166,6 @@ class TestSessionAffinityOnMessages:
                 ("no json", None, "tok-A"),
                 (rec(["2"]), None, "tok-A")):
             seen = self._wire(monkeypatch, certdir)
-            monkeypatch.delattr(autoswitch, "last_engine_switch")
             state.unlink(missing_ok=True)
             if text is not None:
                 state.write_text(text)
@@ -30451,18 +29180,16 @@ class TestSessionAffinityOnMessages:
             assert (len(lines) == 1 and why in lines[0]) if want == "tok-B" \
                 else not lines, (text, seen.logs)
 
-    def case_a_host_without_the_switch_hook_reads_a_hand_switch_off_the_roster(
+    def case_a_hand_switch_is_read_off_the_roster(
             self, monkeypatch, certdir):
-        """Such a cswap records only its engine's switches. An active account
+        """cswap records only its engine's switches. An active account
         other than the one the engine's record holds (`engineAccount`, else
         `lastSwitchTo`) was switched to by hand, and so was the way back from
         it. A `/login` the engine accepted rewrites `engineAccount`, and one it
         did not accept leaves the roster alone: neither moves anything."""
-        from claude_swap import autoswitch
         from cswap_pin import proxy as pp
 
         seen = self._wire(monkeypatch, certdir)
-        monkeypatch.delattr(autoswitch, "last_engine_switch")
         sw = pp.require("switcher").ClaudeAccountSwitcher()
         # slots 1 and 2 differ by their organization alone
         rows = {"1": {"email": "a@x"},
@@ -30583,11 +29310,6 @@ class TestSessionAffinityOnMessages:
         pp._affinity_snap["stuck"] = 1
         rebuild(1, -1.0)
         assert pp._affinity_snap["switch"] == ("2", "at-limit")
-        assert ask(2, "tok-A", "tok-B") == "tok-A"
-        # a cswap with the hook: its answer rules, not the roster
-        engine(1, "at-limit", 1200.0)
-        monkeypatch.setattr(autoswitch, "last_engine_switch",
-                            lambda _dir: ("2", "at-limit"), raising=False)
         assert ask(2, "tok-A", "tok-B") == "tok-A"
 
     def case_a_disabled_slot_is_not_kept(self, monkeypatch, certdir):
@@ -31004,7 +29726,7 @@ class TestSessionAffinityOnMessages:
             assert auths == ["Bearer tok-B"], (headers, auths)
             assert pp._affinity["S"] == at, (
                 headers, "a subagent moved its parent in a rest")
-            for wire in (dict(pct=100.0), dict(walled=True), dict(expires=1)):
+            for wire in (dict(pct=100.0), dict(expires=1)):
                 self._wire(monkeypatch, certdir, **wire)
                 self._send(certdir, [("tok-A", "S0")])
                 self._seed("S", "tok-A")
@@ -31166,21 +29888,19 @@ class TestSessionAffinityOnMessages:
         """`expiring-window`, `manual` and `overloaded` move a warm subagent as
         they move a main thread, and its binding with it: it stays there once
         the switch record is gone. Any other trigger keeps it."""
-        from claude_swap import autoswitch
         from cswap_pin import proxy as pp
         for trigger, want in (("expiring-window", "Bearer tok-B"),
                               ("manual", "Bearer tok-B"),
                               ("overloaded", "Bearer tok-B"),
                               ("alternation", "Bearer tok-A")):
             self._wire(monkeypatch, certdir)
-            monkeypatch.setattr(autoswitch, "last_engine_switch",
-                                lambda _dir: ("2", trigger))
+            monkeypatch.setattr(pp, "_state_file_switch",
+                                lambda _sw: ("2", trigger))
             self._seed("S", "tok-A")
             _, auths = self._send(certdir, [
                 self._agent("tok-A"), self._agent("tok-B")])
             assert auths == ["Bearer tok-A", want], (trigger, auths)
-            monkeypatch.setattr(autoswitch, "last_engine_switch",
-                                lambda _dir: None)
+            monkeypatch.setattr(pp, "_state_file_switch", lambda _sw: None)
             pp._affinity_snap.update(tried=float("-inf"), at=float("-inf"))
             _, auths = self._send(certdir, [self._agent("tok-B")])
             assert auths == [want], (trigger, "after the record", auths)
@@ -31241,7 +29961,7 @@ class TestSessionAffinityOnMessages:
         """At its bar, walled, or with a stored token that has expired: the
         main thread's own request leaves the account for good."""
         from cswap_pin import proxy as pp
-        for wire in (dict(pct=100.0), dict(walled=True), dict(expires=1)):
+        for wire in (dict(pct=100.0), dict(expires=1)):
             self._wire(monkeypatch, certdir, **wire)
             self._send(certdir, [("tok-A", "S0")])
             self._seed("S", "tok-A")
@@ -31343,9 +30063,11 @@ class TestSessionAffinityOnMessages:
         self._send(certdir, [("tok-A", "S0")])
         pp._affinity_snap["tried"] -= pp._AFFINITY_STALE_S + 1
         self._send(certdir, [("tok-A", "S0")])
-        seen.wall1 = True  # the store says slot 1 is walled now
+        was = seen.usage1
+        seen.usage1 = {"five_hour": {"pct": 100.0},  # the store says full now
+                       "seven_day": {"pct": 100.0}}
         queued[1]()
-        seen.wall1 = False  # and the hung rebuild, reading it as it was
+        seen.usage1 = was  # and the hung rebuild, reading it as it was
         queued[0]()
         self._seed("S", "tok-A")
         _, auths = self._send(certdir, [("tok-B", "S")])
@@ -31447,26 +30169,6 @@ class TestSessionAffinityOnMessages:
         _, auths = self._send(certdir, [("tok-B", "S")])
         assert auths == ["Bearer tok-B"], auths
 
-    def case_a_rebuild_started_after_a_drop_does_not_keep_the_slot_again(
-            self, monkeypatch, certdir):
-        """The reply that crossed the bar is a 200 inside the 30 s record
-        window: unless the drop carries it past both throttles into the store,
-        a rebuild that starts AFTER the drop reads the old figure and keeps
-        the slot, and the next kept reply drops it again."""
-        from cswap_pin import proxy as pp
-        seen = self._wire(monkeypatch, certdir)
-        self._seed("S", "tok-A")
-        for util in (0.42, 1.0):
-            _, auths = self._send(
-                certdir, [("tok-B", "S")], reply=self._util(util))
-            assert auths == ["Bearer tok-A"], (util, auths)
-        assert seen.recorded == ["1", "1"], (
-            "the crossing reading was throttled away", seen.recorded)
-        pp._affinity_snap["tried"] -= pp._AFFINITY_REFRESH_S + 1
-        _, auths = self._send(certdir, [("tok-B", "S")])
-        assert len(seen.fetches) == 2, "no rebuild started after the drop"
-        assert auths == ["Bearer tok-B"], auths
-
     def case_a_row_fetched_before_the_drop_does_not_keep_the_slot_again(
             self, monkeypatch, certdir):
         """A rebuild that starts after a drop still reads whatever the store
@@ -31491,15 +30193,6 @@ class TestSessionAffinityOnMessages:
                        for l in seen.logs) == (
                 want == "tok-B"), (age, seen.logs)
 
-    def case_a_drop_on_the_slots_own_bearer_records_to_that_slot(
-            self, monkeypatch, certdir):
-        """The crossing reply came back to a client still on the old bearer,
-        whose slot is not the live one: it is the slot's reading all the same."""
-        seen = self._wire(monkeypatch, certdir)
-        _, auths = self._send(certdir, [("tok-A", "S")], reply=self._util(1.0))
-        assert auths == ["Bearer tok-A"] and seen.recorded == ["1"], (
-            auths, seen.recorded)
-
     def case_each_utilization_header_is_read_on_its_own(
             self, monkeypatch, certdir):
         for five, seven in (("n/a", 1.0), (1.0, "n/a")):
@@ -31520,15 +30213,15 @@ class TestSessionAffinityOnMessages:
             self, monkeypatch, certdir):
         """T3114: an account with no 5h limit replies with a 7d reading alone.
         That reading is the whole of its use, so it drops the slot at the bar
-        and keeps it under, and either way records to the kept slot."""
+        and keeps it under."""
         for util, want in ((1.0, "tok-B"), (0.96, "tok-A")):
-            seen = self._wire(monkeypatch, certdir)
+            self._wire(monkeypatch, certdir)
             self._seed("S", "tok-A")
             _, auths = self._send(
                 certdir, [("tok-B", "S"), ("tok-B", "S")],
                 reply=self._no_5h(util))
             assert auths == ["Bearer tok-A", f"Bearer {want}"], (util, auths)
-            assert seen.recorded[:1] == ["1"], (util, seen.recorded)
+
 
     def case_a_7d_only_reply_updates_the_last_known_use(
             self, monkeypatch, certdir):
@@ -31553,22 +30246,6 @@ class TestSessionAffinityOnMessages:
         self._seed("S", "tok-A")
         _, auths = self._send(certdir, [("tok-B", "S")])
         assert auths == ["Bearer tok-B"], auths
-
-    def case_a_kept_accounts_429_headers_pass_the_spawn_gate(
-            self, monkeypatch, certdir):
-        """A wall reading must never be dropped: the 30 s throttle (per token
-        and per slot) is for the 200s that carry nothing new."""
-        seen = self._wire(monkeypatch, certdir)
-        self._seed("S", "tok-A")
-        self._send(certdir, [("tok-B", "S")], reply=self._util(0.42))
-        assert seen.recorded == ["1"], seen.recorded
-        _, auths = self._send(
-            certdir, [("tok-B", "S")], reject_bearer="tok-A",
-            reject_status=429, reject_headers=(
-                b"anthropic-ratelimit-unified-5h-utilization: 1.0\r\n"
-                + self._wall()))
-        assert auths == ["Bearer tok-A", "Bearer tok-B"], auths
-        assert seen.recorded == ["1", "1"], seen.recorded
 
     def case_folded_take_backs_reach_the_log_with_the_next_snapshot(
             self, monkeypatch, certdir):
@@ -31629,7 +30306,6 @@ class TestSessionAffinityOnMessages:
         from cswap_pin import proxy as pp
         for opts, why in (
                 (dict(pct=100.0), "(at its keep bar, 100%)"),
-                (dict(walled=True), "walled"),
                 (dict(disabled={"1"}), "disabled"),
                 (dict(no_expiry=True), "no expiry"),
                 (dict(pct=None), "too old to trust"),
@@ -31670,19 +30346,6 @@ class TestSessionAffinityOnMessages:
                    reject_status=403)
         assert "kept account refused" in trace.getvalue(), trace.getvalue()
         assert "swap refused" not in trace.getvalue(), trace.getvalue()
-
-    def case_a_refused_429s_usage_headers_reach_the_kept_slot(
-            self, monkeypatch, certdir):
-        seen = self._wire(monkeypatch, certdir)
-        self._seed("S", "tok-A")
-        _, auths = self._send(
-            certdir, [("tok-B", "S")], reject_bearer="tok-A",
-            reject_status=429, reject_headers=(
-                b"anthropic-ratelimit-unified-5h-utilization: 1.0\r\n"
-                + self._wall()))
-        assert auths == ["Bearer tok-A", "Bearer tok-B"], auths
-        assert seen.recorded == ["1"], (
-            "the wall the kept account hit never reached the store", seen)
 
     @staticmethod
     def _wire_bytes(tls, body, session):
@@ -31785,7 +30448,7 @@ class TestSessionAffinityOnMessages:
         status alone says the account is spent: after a switch no warm
         conversation is sent there to be refused and resent."""
         from cswap_pin import proxy as pp
-        seen = self._wire(monkeypatch, certdir)
+        self._wire(monkeypatch, certdir)
         two = ("2", self.EMAIL.format("2"))
         self._send(certdir, [("tok-A", "S0")])  # the first snapshot
         assert two in pp._affinity_kept, pp._affinity_why
@@ -31798,7 +30461,6 @@ class TestSessionAffinityOnMessages:
         assert (statuses, auths) == ([429], ["Bearer tok-B"]), (statuses, auths)
         assert two not in pp._affinity_kept, "the 429 did not drop it"
         assert 3000 < pp._affinity_rest[two] - time.time() < 3700
-        assert seen.recorded == ["2"], seen.recorded
         self._seed("S2", "tok-B")
         _, auths = self._send(certdir, [("tok-A", "S2")])  # after a switch
         assert auths == ["Bearer tok-A"], auths
@@ -33371,7 +32033,7 @@ class TestInferenceFollows:
             return True
 
         monkeypatch.setattr(pp, "_switch_off_walled_account", switch)
-        monkeypatch.setattr(pp, "_switch_takes_refused", lambda: True)
+        monkeypatch.setattr(pp, "_has_adopt", lambda: True)
         monkeypatch.setattr(pp, "_spawn_usage_header_recorder", queued.append)
         upstream = _FakeUpstream(certdir, reject_bearer="ACTIVE",
                                  reject_body=_GRANT_403)
