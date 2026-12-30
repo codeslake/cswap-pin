@@ -9686,6 +9686,31 @@ class TestMakePinTokenProvider:
                             lambda root: ("other@example.com", None))
         assert provider.can_pin_cached() is False
 
+    def case_a_token_that_expired_while_the_pin_stood_down_is_unasked_too(
+            self, monkeypatch):
+        import json
+        from cswap_pin import proxy as pin_proxy
+        monkeypatch.setattr(
+            pin_proxy, "pin_profile_for",
+            lambda token: {"emailAddress": "pin@example.com"})
+        creds = json.dumps({"claudeAiOauth": {
+            "accessToken": "pin-live",
+            "expiresAt": int((time.time() + 3600) * 1000)}})
+        sw = _FakeSwitcher(active_num="1", backups={"2": creds},
+                           roster_active="1")
+        provider = pin_proxy.make_pin_token_provider(sw, "2", "pin@example.com")
+        assert provider() == "pin-live"
+        sw.active_num = sw.roster_active = "2"
+        assert provider() is None
+        # Two hours pass: cswap's expiry check reads the clock plus this.
+        monkeypatch.setattr(
+            pin_proxy.oauth, "OAUTH_EXPIRY_BUFFER_MS", 2 * 3600 * 1000)
+        sw.active_num = sw.roster_active = "1"
+        sw.backups["2"] = ""
+        assert provider.can_pin_cached() is True
+        assert provider() is None
+        assert provider.can_pin_cached() is False
+
     def case_a_roster_on_the_pin_still_asks_for_the_live_login(
             self, monkeypatch):
         """A bare `/login` leaves the roster stale by design, so a roster that

@@ -10622,7 +10622,8 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
     # that a rotation by another process, never refreshed here, is not held.
     _transient_blob: list = [None]
     # The (num, mail) the pin last stood down for, being the live login, until
-    # the store is next asked: the cache is cold because nobody has asked.
+    # the store is next asked: a cold or expired cache is then unasked. A stale
+    # True ends at that ask, and it is a report only.
     _stood_down: list = [None]
     # SET/CLEARED ONLY BY WHOEVER HOLDS `refresh_lock`. Lets a reader that
     # peeks the lock non-blocking (`_mint_lock_busy`) say how long it has
@@ -11300,7 +11301,7 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
                     # racing writer's newer lineage — the exact failure the
                     # gate exists to prevent.
         finally:
-            # Asked: from here a cold cache means the store gave nothing.
+            # Asked: from here a cold or expired cache is the store's answer.
             # Before the release, and after any cache write above.
             _stood_down[0] = None
             provider._lock_acquired_at = None
@@ -11380,10 +11381,10 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
 
         True on a no-op pin (nothing to swap), a cached, still-live token, a
         cached token inside the buffer that is held after a transient refresh
-        failure (`_held_after_transient`), or a cache that is cold only
-        because the pin stood down and the store has not been asked since
-        (`_stood_down`). False otherwise: a cold or expired cache, which used
-        to be resolved by calling `provider()` from the health thread itself.
+        failure (`_held_after_transient`), or, whatever the cache holds, a pin
+        that stood down with the store not asked since (`_stood_down`). False
+        otherwise: a cold or expired cache, which used to be resolved by
+        calling `provider()` from the health thread itself.
         The daemon-start warm (`_warm_mint_cache`) is what keeps this True on
         a healthy daemon before the first real request arrives.
         """
@@ -11402,11 +11403,11 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
             return True
         # The cell BEFORE the cache: `provider` writes the cache first and
         # clears the cell after, so this order never misses both.
-        unasked = _stood_down[0] == target
+        if _stood_down[0] == target:
+            return True
         cached = _cred_cache.get(target)
-        if cached is None:
-            return unasked
-        return bool(_live_token(cached) or _held_after_transient(cached))
+        return bool(cached and (
+            _live_token(cached) or _held_after_transient(cached)))
 
     def can_pin_cached() -> bool:
         """`_can_pin_now`, writing one line per change of its answer. THE
@@ -28789,8 +28790,8 @@ def _hand_in(sw, slot: str, kind: str, *, reset=None, claim=None) -> dict:
     """`report_reply`'s answer for a limit or a refusal on a cswap without it:
     ``{"moved", "until"}``. Slot ``slot``'s stored reading is marked `rejected`
     (with ``claim``, the limit the API named, where there is one) and held,
-    then its running engine is waited for, unless the slot does not read full.
-    Call under `_walled_switch_lock`."""
+    unless it already holds the slot full until this refusal ends, then its
+    running engine is waited for. Call under `_walled_switch_lock`."""
     until = reset if kind == "limit" and reset else time.time() + _REFUSAL_BAR_S
     entries = sw.usage_entries_by_account(fetch=set())
     # No `retry_after_s`: cswap makes a backoff of its own of one.
@@ -28803,15 +28804,23 @@ def _hand_in(sw, slot: str, kind: str, *, reset=None, claim=None) -> dict:
     state = Path(sw.backup_dir) / "autoswitch_state.json"
     # Read before the reading is stored, so no switch can be missed.
     before = (_read_json(state) or {}).get("lastSwitchAt")
-    # `adopt` prints nothing: `transfer.import_usage` names the account on
-    # stderr, which is this daemon's log.
-    sw._usage_store.adopt(
-        {slot: (usage, 0.0)}, {slot: (email, org or "")},
-        hold_s=_REFUSAL_BAR_S)
+    # Not written again while the reading covers it: each write renews cswap's
+    # hold and `fetchedAt`, which puts off the slot's next usage check for as
+    # long as refusals keep coming. With no reset of its own a refusal ends at
+    # now + the bar, so that end is not compared.
+    covered = _marked_walled(slot) and (
+        not (kind == "limit" and reset)
+        or (require("poll_policy").limiting_reset_ts(
+            _decision_value(entries[slot]), _judged_models(sw)) or 0.0)
+        >= reset - 60)
+    if not covered:
+        # `adopt` prints nothing: `transfer.import_usage` names the account on
+        # stderr, which is this daemon's log.
+        sw._usage_store.adopt(
+            {slot: (usage, 0.0)}, {slot: (email, org or "")},
+            hold_s=_REFUSAL_BAR_S)
     enabled = [n for n in entries if not sw.is_account_disabled(n)]
-    # The engine never leaves a slot that does not read full (False, not None).
     if (_live_account_slot() == slot
-            and _marked_walled(slot) is not False
             and not all(_marked_walled(n) for n in enabled if n != slot)
             and _engine_running(sw)):
         # The state file, not the login: it is written once a switch is whole.
