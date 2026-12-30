@@ -23039,10 +23039,12 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
                                auth=f"Bearer {live['token']}")
 
         monkeypatch.setattr(pp, "_spawn_usage_header_recorder", lambda fn: None)
-        assert wall(self.RESET_HEADER, "one").startswith(b"HTTP/1.1 401")
+        assert wall(self.RESET_HEADER, "one\nagent-1").startswith(
+            b"HTTP/1.1 401")
         live.update(num="2", token="second-token")
-        # no window at 1.0, and a malformed value is no evidence either
-        got = wall(self.RESET_HEADER_2, "one", b"".join(
+        # Another agent of that session: this memo stays per session (T6279).
+        # No window at 1.0, and a malformed value is no evidence either.
+        got = wall(self.RESET_HEADER_2, "one\nagent-2", b"".join(
             b"anthropic-ratelimit-unified-%s-utilization: %s\r\n" % pair
             for pair in ((b"5h", b"0.99"), (b"7d", b"full"),
                          (b"7d_oi", b"inf"), (b"overage", b"nan"))))
@@ -24457,6 +24459,29 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert not calls, (
             f"no session's bearer conversion may reach switch(): {calls}")
 
+    def case_each_agent_of_one_session_gets_its_own_401(self, monkeypatch):
+        """T6279: the main thread and every agent of one Claude Code process
+        send the same `x-claude-code-session-id`, so a memo keyed on it gave
+        one of them the 401 per TTL and left the rest asleep on a stripped
+        429. Each conversation (`_conversation_key`) is owed its own, and the
+        log lines still name the bare session."""
+        import hashlib
+        from cswap_pin import proxy as pp
+        logged = []
+        monkeypatch.setattr(pp, "_log_lifecycle", logged.append)
+        self._wire(monkeypatch, switched=False, live_token=self.LIVE,
+                   usage=self.HEADROOM)
+        for conv in ("S", "S\nagent-1", "S\nagent-2"):
+            got = self._relay(auth="Bearer stale-account-token", session=conv)
+            assert got.startswith(b"HTTP/1.1 401"), (conv, got[:40])
+        again = self._relay(auth="Bearer stale-account-token",
+                            session="S\nagent-1")
+        assert again.startswith(b"HTTP/1.1 429"), again[:40]
+        assert b"anthropic-ratelimit" not in again, again
+        tag = " session=" + hashlib.sha256(b"S").hexdigest()[:12]
+        walls = [x for x in logged if "429 on /v1/messages" in x]
+        assert len(walls) == 4 and all(tag in x for x in walls), walls
+
     def case_n_sessions_on_the_same_wall_share_one_headroom_read(
         self, monkeypatch,
     ):
@@ -25183,6 +25208,38 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
             "session's own stale-bearer 429 was debounced against the "
             f"first session's shared-key negative instead of its own "
             f"per-session memo: {second}")
+
+    def case_the_agent_id_reaches_the_relay_through_the_real_mitm(
+        self, monkeypatch, certdir,
+    ):
+        """T6279: two agents of one session differ only in
+        `x-claude-code-agent-id`, so `_forward` has to hand the relay the
+        conversation key, not the bare session id."""
+        from cswap_pin.proxy import PinProxy
+
+        self._wire(monkeypatch, switched=False,
+                   live_token=self.LIVE, usage=self.HEADROOM)
+        upstream = _FakeUpstream(certdir, reply=(
+            b"HTTP/1.1 429 Too Many Requests\r\n" + self.RESET_HEADER
+            + b"\r\n" + self.UNIFIED_STATUS + b"\r\n"
+            + self.RETRY_AFTER + b"\r\nContent-Length: 0\r\n"
+            b"Connection: close\r\n\r\n"))
+        proxy = PinProxy(certdir=certdir,
+                         pin_token_provider=lambda: "PIN-TOKEN",
+                         upstream=("127.0.0.1", upstream.port))
+        proxy.start()
+        try:
+            got = [_request_through_proxy(
+                proxy.port, certdir / "ca.pem", "/v1/messages",
+                bearer="disk-token",
+                body=json.dumps({"model": "claude-fable-5-1", "max_tokens": 4}),
+                extra_headers={"x-claude-code-session-id": "S",
+                               "x-claude-code-agent-id": agent},
+            ) for agent in ("agent-1", "agent-2")]
+        finally:
+            proxy.stop()
+            upstream.stop()
+        assert got == [401, 401], got
 
     # --- a walled slot going live again inside its own wall (T1111) -------
 
@@ -26274,6 +26331,18 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
         assert got.startswith(b"HTTP/1.1 403"), got[:60]
         assert got == self._untouched(auth=other, session="s3")
         assert not log, log
+
+    def case_two_agents_of_one_session_get_one_401_between_them(
+        self, monkeypatch,
+    ):
+        """This arm stays per session, not per conversation (T6279): each of
+        its 401s costs the client a credential exchange."""
+        self._wire(monkeypatch)
+        old = "Bearer some-old-account-token"
+        assert self._r403(auth=old, session="S\nagent-1").startswith(
+            b"HTTP/1.1 401")
+        got = self._r403(auth=old, session="S\nagent-2")
+        assert got == self._untouched(auth=old, session="S\nagent-2"), got[:200]
 
     def case_the_old_bearer_log_lines_name_the_session(self, monkeypatch):
         """Both texts end in `session=<sha256(session)[:12]>`, the same
