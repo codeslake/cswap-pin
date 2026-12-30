@@ -9641,6 +9641,76 @@ class TestMakePinTokenProvider:
         assert provider.can_pin_cached() is True
         assert sw.asked == 0, sw.asked
 
+    def case_a_switch_away_from_the_pin_can_pin_until_the_store_says_no(
+            self, monkeypatch, tmp_path):
+        """While the pin is the live login nobody asks the store, so the
+        cache is cold. Right after a switch away that is no verdict (T6271)."""
+        import json
+        from cswap_pin import proxy as pin_proxy
+        monkeypatch.setattr(
+            pin_proxy, "pin_profile_for",
+            lambda token: {"emailAddress": "pin@example.com"})
+        creds = json.dumps({"claudeAiOauth": {
+            "accessToken": "pin-live", "expiresAt": 10_000_000_000_000,
+            "refreshToken": "rt"}})
+
+        def stood_down(stored, seen_by):
+            sw = _FakeSwitcher(active_num="2", backups={"2": stored},
+                               roster_active="2")
+            provider = pin_proxy.make_pin_token_provider(
+                sw, "2", "pin@example.com")
+            {"request": provider, "tick": provider.freshen,
+             "health": provider.can_pin_cached}[seen_by]()
+            sw.active_num = sw.roster_active = "1"
+            return sw, provider
+
+        for seen_by in ("request", "tick", "health"):
+            for stored, token, after in ((creds, "pin-live", True),
+                                         ("", None, False)):
+                _, provider = stood_down(stored, seen_by)
+                assert provider.can_pin_cached() is True, seen_by
+                assert provider.freshen() is None  # a cold tick asks nothing
+                assert provider.can_pin_cached() is True, seen_by
+                assert provider() == token
+                assert provider.can_pin_cached() is after, (seen_by, stored)
+        # never the live login: a cold cache cannot pin
+        sw = _FakeSwitcher(active_num="1", backups={"2": creds},
+                           roster_active="1")
+        provider = pin_proxy.make_pin_token_provider(sw, "2", "pin@example.com")
+        assert provider.can_pin_cached() is False
+        # a re-pin is another account: its cold cache reads as before
+        sw, provider = stood_down(creds, "request")
+        sw.backup_dir = tmp_path
+        sw.resolve_account = lambda who: ("3", "other@example.com", "org")
+        monkeypatch.setattr(pin_proxy, "load_pin",
+                            lambda root: ("other@example.com", None))
+        assert provider.can_pin_cached() is False
+
+    def case_a_token_that_expired_while_the_pin_stood_down_is_unasked_too(
+            self, monkeypatch):
+        import json
+        from cswap_pin import proxy as pin_proxy
+        monkeypatch.setattr(
+            pin_proxy, "pin_profile_for",
+            lambda token: {"emailAddress": "pin@example.com"})
+        creds = json.dumps({"claudeAiOauth": {
+            "accessToken": "pin-live",
+            "expiresAt": int((time.time() + 3600) * 1000)}})
+        sw = _FakeSwitcher(active_num="1", backups={"2": creds},
+                           roster_active="1")
+        provider = pin_proxy.make_pin_token_provider(sw, "2", "pin@example.com")
+        assert provider() == "pin-live"
+        sw.active_num = sw.roster_active = "2"
+        assert provider() is None
+        # Two hours pass: cswap's expiry check reads the clock plus this.
+        monkeypatch.setattr(
+            pin_proxy.oauth, "OAUTH_EXPIRY_BUFFER_MS", 2 * 3600 * 1000)
+        sw.active_num = sw.roster_active = "1"
+        sw.backups["2"] = ""
+        assert provider.can_pin_cached() is True
+        assert provider() is None
+        assert provider.can_pin_cached() is False
+
     def case_a_roster_on_the_pin_still_asks_for_the_live_login(
             self, monkeypatch):
         """A bare `/login` leaves the roster stale by design, so a roster that

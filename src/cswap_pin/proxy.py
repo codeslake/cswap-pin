@@ -10621,6 +10621,10 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
     # `refresh_lock`; read by `_held_after_transient`. A blob is not a flag so
     # that a rotation by another process, never refreshed here, is not held.
     _transient_blob: list = [None]
+    # The (num, mail) the pin last stood down for, being the live login, until
+    # the store is next asked: a cold or expired cache is then unasked. A stale
+    # True ends at that ask, and it is a report only.
+    _stood_down: list = [None]
     # SET/CLEARED ONLY BY WHOEVER HOLDS `refresh_lock`. Lets a reader that
     # peeks the lock non-blocking (`_mint_lock_busy`) say how long it has
     # been held -- the fact that tells a stalled Keychain read apart from a
@@ -11041,6 +11045,7 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
             return None
         num, mail = target
         if is_login:
+            _stood_down[0] = target
             # NOTHING TO MINT, SO NO REASON: one carried over a handover (see
             # `_carry_in_blind_reason`) would otherwise stand for good.
             _blind("")
@@ -11296,6 +11301,9 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
                     # racing writer's newer lineage — the exact failure the
                     # gate exists to prevent.
         finally:
+            # Asked: from here a cold or expired cache is the store's answer.
+            # Before the release, and after any cache write above.
+            _stood_down[0] = None
             provider._lock_acquired_at = None
             refresh_lock.release()
         # THE PROBE RUNS OUTSIDE THE LOCK: it only needs the token string,
@@ -11358,7 +11366,11 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
         target = _current_target()
         if target is None:
             return True  # pin cleared: leaving every bearer alone IS the job
-        return _pin_is_the_live_login(target[0])
+        live = _pin_is_the_live_login(target[0])
+        if live:
+            # HERE TOO, for a login only `/health` saw: see `_can_pin_now`.
+            _stood_down[0] = target
+        return live
 
     def _can_pin_now() -> bool:
         """Whether the pin can apply RIGHT NOW using only what is already in
@@ -11367,13 +11379,14 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
         exactly the call that can wedge (see `_MINT_LOCK_BOUND_S`), and
         `/health` must never make it -- see `_can_pin_from_cache`.
 
-        True on a no-op pin (nothing to swap), a cached, still-live token, or
-        a cached token inside the buffer that is held after a transient
-        refresh failure (`_held_after_transient`). False otherwise: a cold or
-        expired cache, which used to be resolved by calling `provider()` from
-        the health thread itself. The daemon-start warm (`_warm_mint_cache`)
-        is what keeps this True on a healthy daemon before the first real
-        request arrives.
+        True on a no-op pin (nothing to swap), a cached, still-live token, a
+        cached token inside the buffer that is held after a transient refresh
+        failure (`_held_after_transient`), or, whatever the cache holds, a pin
+        that stood down with the store not asked since (`_stood_down`). False
+        otherwise: a cold or expired cache, which used to be resolved by
+        calling `provider()` from the health thread itself.
+        The daemon-start warm (`_warm_mint_cache`) is what keeps this True on
+        a healthy daemon before the first real request arrives.
         """
         if pin_is_noop():
             return True
@@ -11387,6 +11400,10 @@ def make_pin_token_provider(switcher, account_num: str, email: str):
         # `_identity_ok` for why that dict must never gate this).
         target = _current_target()
         if target is None:
+            return True
+        # The cell BEFORE the cache: `provider` writes the cache first and
+        # clears the cell after, so this order never misses both.
+        if _stood_down[0] == target:
             return True
         cached = _cred_cache.get(target)
         return bool(cached and (
@@ -28774,7 +28791,10 @@ _ENGINE_WAIT_S = 30.0  # cswap's own `REPORT_WAIT_S`
 def _hand_in(sw, slot: str, kind: str, *, reset=None, claim=None) -> dict:
     """`report_reply`'s answer for a limit or a refusal on a cswap without it:
     ``{"moved", "until"}``. Slot ``slot``'s stored reading is marked `rejected`
-    and held, then its running engine is waited for. Call under
+    (with ``claim``, the limit the API named, where there is one), unless it
+    already holds the slot full until this refusal ends (the file is then
+    written with the row as it was). Only the first refusal of a streak holds
+    the row. Then its running engine is waited for. Call under
     `_walled_switch_lock`."""
     until = reset if kind == "limit" and reset else time.time() + _REFUSAL_BAR_S
     entries = sw.usage_entries_by_account(fetch=set())
@@ -28782,16 +28802,30 @@ def _hand_in(sw, slot: str, kind: str, *, reset=None, claim=None) -> dict:
     usage = {**(entries[slot].last_good or {}), "rejected": {
         "retry_after_s": None,
         "resets_at": _dt.datetime.fromtimestamp(
-            until, _dt.timezone.utc).isoformat()}}
+            until, _dt.timezone.utc).isoformat(),
+        **({"claim": claim} if claim else {})}}
     _, email, org = sw.resolve_account(slot)
     state = Path(sw.backup_dir) / "autoswitch_state.json"
     # Read before the reading is stored, so no switch can be missed.
     before = (_read_json(state) or {}).get("lastSwitchAt")
+    # With no reset of its own a refusal ends at now + the bar, so that end is
+    # not compared.
+    covered = _marked_walled(slot) and (
+        not (kind == "limit" and reset)
+        or (require("poll_policy").limiting_reset_ts(
+            _decision_value(entries[slot]), _judged_models(sw)) or 0.0)
+        >= reset - 60)
+    # Written even when covered: cswap's sleeping engine wakes only on the file
+    # changing. A covered one is dated at the epoch, so the row stays.
+    # While the stored reading carries `rejected`, this refusal continues a
+    # streak: a new hold would put its usage check off again.
+    keep_hold = covered or "rejected" in (entries[slot].last_good or {})
     # `adopt` prints nothing: `transfer.import_usage` names the account on
     # stderr, which is this daemon's log.
     sw._usage_store.adopt(
-        {slot: (usage, 0.0)}, {slot: (email, org or "")},
-        hold_s=_REFUSAL_BAR_S)
+        {slot: (usage, time.time() if covered else 0.0)},
+        {slot: (email, org or "")},
+        hold_s=None if keep_hold else _REFUSAL_BAR_S)
     enabled = [n for n in entries if not sw.is_account_disabled(n)]
     if (_live_account_slot() == slot
             and not all(_marked_walled(n) for n in enabled if n != slot)
@@ -29011,7 +29045,8 @@ def _fleet_earliest_provable_reset() -> tuple[float | None, bool, str]:
     walled override) has a weekly window at >=100%, else `five_hour`; and an
     entry whose stored reading has a "7d" window and no "5h" one (a no-5h
     account) is `seven_day`, tie or not. On a `_hand_in` host `rejected` (a
-    stored refusal) is no window: the stored 5h or 7d window or full model
+    stored refusal) is no window. The limit the API named in it decides where
+    it ends with the reset; else the stored 5h or 7d window or full model
     week ending with it is the wall, and with none a refusal over 5 hours away
     is `seven_day`.
     ``all_provable`` is False as soon as
@@ -29089,6 +29124,17 @@ def _fleet_earliest_provable_reset() -> tuple[float | None, bool, str]:
                         "5h" not in ends or stored_weekly)
                         if ends else reset - now > 5 * 3600)
                     claim = "seven_day" if no_5h or week else "five_hour"
+                # The limit the API named beats the guess, when its refusal is
+                # the one that ends at this reset.
+                told = handed and (entry.last_good or {}).get("rejected")
+                if isinstance(told, dict) and abs((poll_policy.parse_reset_ts(
+                        told.get("resets_at")) or 0.0) - reset) <= 60:
+                    named = str(told.get("claim"))
+                    if named == "five_hour":
+                        claim = named
+                    elif (named == "seven_day"
+                            or named.startswith("seven_day_")):
+                        claim = "seven_day"
         return earliest, all_provable, claim
     except Exception:  # noqa: BLE001 — never let this break the relay
         return None, True, "five_hour"

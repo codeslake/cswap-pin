@@ -26765,7 +26765,7 @@ def _windows(usage, models=()):
     out += [(w["name"], float(w["pct"]), w.get("resets_at"))
             for w in usage.get("scoped", ())
             if "all" in wanted or w["name"].lower() in wanted]
-    if "rejected" in usage:
+    if isinstance(usage.get("rejected"), dict):
         out.append(("rejected", 100.0, usage["rejected"].get("resets_at")))
     return out
 
@@ -26793,6 +26793,9 @@ class _RescueHost:
         self.live = "1"
         self.nums = [str(n) for n in range(1, slots + 1)]
         self.full = {}  # slot -> the reset its wall names: the API's truth
+        # Filled while live: the ``handed`` store's reading has not seen it,
+        # or a running engine would already have left that account.
+        self.unread = set()
         self.refusing = set()  # the API answers these a grant 403
         self.barred = set()  # what cswap knows it was refused on
         self.marked = set()  # what cswap's own store holds at its limit
@@ -26886,6 +26889,9 @@ class _RescueHost:
         self.stored = {}  # slot -> the reading `adopt` left there
         self.scoped = {}  # slot -> what its Fable week reads
         self.adopted = []  # (readings, identities, hold_s)
+        self.fetched = {}  # slot -> when that reading was taken
+        self.replaced = []  # slots whose reading a call replaced
+        self.held = {}  # slot -> the last `hold_s` given
         self.model = None  # `autoswitch.model`
         self.after_store = lambda: None
         if self.auto:
@@ -26896,19 +26902,27 @@ class _RescueHost:
         class _UsageStore:
             def adopt(self, readings, identities, hold_s=None):
                 host.adopted.append((readings, identities, hold_s))
-                ((num, (usage, _age_s)),) = readings.items()
+                ((num, (usage, age_s)),) = readings.items()
                 host.reports.append((num, "handed", None, None))
                 time.sleep(host.slow)
                 if host.hold is not None:
                     host.hold.wait(10)
                 if host.raises is not None:
                     raise host.raises
-                host.stored[num] = usage
-                host.barred.add(num)
+                # As the real one: only a newer reading replaces the stored
+                # one, and every call writes the file the engine watches.
+                at = time.time() - age_s
+                newer = at > host.fetched.get(num, time.time() - 60)
+                if newer:
+                    host.fetched[num], host.stored[num] = at, usage
+                    host.replaced.append(num)
+                    host.barred.add(num)
+                if hold_s is not None:
+                    host.held[num] = hold_s
                 host.after_store()
                 if host.auto and num == host.live:
                     threading.Thread(target=host._engine, daemon=True).start()
-                return {num}
+                return {num} if newer else set()
 
         class _Upstream(no_switch):
             backup_dir = host.backup
@@ -26947,8 +26961,9 @@ class _RescueHost:
         if num in self.stored:
             return self.stored[num]
         reset = self.full.get(num)
+        read = reset and num not in self.unread
         out = {"five_hour": {
-            "pct": 100.0 if reset or num in self.marked else 10.0,
+            "pct": 100.0 if read or num in self.marked else 10.0,
             "resets_at": _iso(reset) if reset else None},
             "seven_day": {"pct": 20.0, "resets_at": None}}
         if num in self.scoped:
@@ -26977,6 +26992,8 @@ class _RescueHost:
 
     def fill(self, num, seconds):
         self.full[num] = int(time.time()) + seconds
+        if num == self.live:
+            self.unread.add(num)
 
     def entry(self, num):
         if self.flavour == "handed":
@@ -27417,37 +27434,164 @@ class TestALimitOrRefusalRescuesTheSession:
             self, monkeypatch, tmp_path):
         """The one host piece not faked, so a rename or a new signature of
         `adopt` in cswap fails here."""
-        from claude_swap import oauth, usage_store
+        from claude_swap import oauth
 
         from cswap_pin import proxy as pp
 
         for host in self._handed(monkeypatch, auto=False):
-            store = usage_store.UsageStore(tmp_path)
-            ids = {n: (f"acct-{n}@example.com", "org") for n in host.nums}
             end = time.time() + 600
-            week = _iso(end + 90000)
-            windows = {
-                "five_hour": {"pct": 60.0, "resets_at": _iso(end)},
-                "seven_day": {"pct": 20.0, "resets_at": week},
-                "scoped": [{"name": "Fable", "pct": 40.0, "resets_at": week}]}
-            store.adopt({"1": (windows, 60.0)}, ids)
-            fake = pp.require
-            switcher = fake("switcher").ClaudeAccountSwitcher
-            switcher._usage_store = store
-            switcher.usage_entries_by_account = (
-                lambda self, fetch=None: store.entries(ids))
-            monkeypatch.setattr(
-                pp, "require",
-                lambda n: usage_store if n == "usage_store" else fake(n))
+            store, ids, switcher, windows = self._real_store(
+                monkeypatch, host, tmp_path, end)
             assert pp._report_entry() is pp._hand_in
-            pp._hand_in(switcher(), "1", "limit", reset=end)
+            pp._hand_in(switcher(), "1", "limit", reset=end,
+                        claim="five_hour")
             entry = store.entries(ids)["1"]
             stored = dict(entry.last_good)
-            assert stored.pop("rejected")["resets_at"] == _iso(end)
+            rejected = stored.pop("rejected")
+            assert rejected["resets_at"] == _iso(end)
+            assert rejected["claim"] == "five_hour", rejected
             assert stored == windows, stored
             assert entry.held(time.time()), entry
             left = oauth.account_headroom(entry.last_good)
             assert left <= 0, left
+            # ...so `_hand_in` still waits for the engine to leave it.
+            assert pp._marked_walled("1") is True
+
+    @staticmethod
+    def _real_store(monkeypatch, host, root, end, clock=time.time):
+        """``host`` over cswap's REAL `UsageStore`, its `oauth` and its
+        `poll_policy`, slot 1 read a minute ago with room and a 5h window
+        ending at ``end``."""
+        from claude_swap import oauth, poll_policy, usage_store
+
+        from cswap_pin import proxy as pp
+
+        root.mkdir(exist_ok=True)
+        store = usage_store.UsageStore(root, clock=clock)
+        ids = {n: (f"acct-{n}@example.com", "org") for n in host.nums}
+        week = _iso(end + 90000)
+        windows = {
+            "five_hour": {"pct": 60.0, "resets_at": _iso(end)},
+            "seven_day": {"pct": 20.0, "resets_at": week},
+            "scoped": [{"name": "Fable", "pct": 40.0, "resets_at": week}]}
+        store.adopt({"1": (windows, 60.0)}, ids)
+        fake = pp.require
+        switcher = fake("switcher").ClaudeAccountSwitcher
+        switcher._usage_store = store
+        switcher.usage_entries_by_account = (
+            lambda self, fetch=None: store.entries(ids))
+        real = {"usage_store": usage_store, "poll_policy": poll_policy}
+        monkeypatch.setattr(pp, "require", lambda n: real.get(n) or fake(n))
+        monkeypatch.setattr(pp, "oauth", oauth)
+        return store, ids, switcher, windows
+
+    def case_ten_refusals_keep_the_first_hold_and_the_next_usage_check(
+            self, monkeypatch, tmp_path):
+        """A new reading renews the hold and `fetchedAt`: one per refusal, the
+        account is not checked for usage while refusals keep coming. Each
+        refusal still writes the file, which cswap's sleeping engine watches."""
+        from claude_swap import usage_store
+
+        from cswap_pin import proxy as pp
+
+        # Whole seconds: `adopt` caps the hold at the refusal's ISO end.
+        now = [float(int(time.time()))]
+        monkeypatch.setattr(time, "time", lambda: now[0])
+        for kind in ("limit", "refused"):
+            for host in self._handed(monkeypatch, auto=False):
+                first = now[0]
+                store, ids, switcher, windows = self._real_store(
+                    monkeypatch, host, tmp_path / kind, first + 7200,
+                    clock=lambda: now[0])
+                rows, files = [], [store.path.stat().st_ino]
+                for i in range(10):
+                    now[0] = first + 80 * i
+                    pp._hand_in(switcher(), "1", kind, reset=(
+                        first + 7200 if kind == "limit" else None))
+                    # The inode: mtime is too coarse for writes this close.
+                    files.append(store.path.stat().st_ino)
+                    assert files[-1] != files[-2], (kind, i)
+                    rows.append(json.loads(
+                        store.path.read_text())["accounts"]["1"])
+                    assert rows[-1] == rows[0], (kind, i)
+                    entry = store.entries(ids)["1"]
+                    assert (entry.held_until, entry.fetched_at) == (
+                        first + 900, first), (kind, i)
+                    assert pp._marked_walled("1") is True, (kind, i)
+                store.set_poll_plan({"1": (first - 1, 300.0)}, ids)
+                for at, due in ((899, None), (901, "1")):
+                    now[0] = first + at
+                    assert usage_store.due_candidate(
+                        ["1"], store.entries(ids), now[0]) == due, (kind, at)
+                    if due is None:
+                        assert pp._marked_walled("1") is True, kind
+
+                def refuse(at):
+                    now[0] = at
+                    pp._hand_in(switcher(), "1", kind, reset=(
+                        first + 7200 if kind == "limit" else None))
+                    return store.entries(ids)["1"]
+
+                # Past the hold with no check through: the slot stays due.
+                for at in (905, 935, 1000):
+                    entry = refuse(first + at)
+                    assert entry.held_until == first + 900, (kind, at)
+                    assert usage_store.due_candidate(
+                        ["1"], store.entries(ids), now[0]) == "1", (kind, at)
+                    assert pp._marked_walled("1") is True, (kind, at)
+                # A check gets through: the next refusal is a new streak.
+                now[0] = first + 1100
+                store.record({"1": usage_store.FetchRecord(usage=windows)}, ids)
+                assert "rejected" not in store.entries(ids)["1"].last_good
+                entry = refuse(first + 1200)
+                assert entry.held_until == first + 2100, kind
+
+    def case_a_refusal_the_stored_reading_covers_does_not_replace_it(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        for host in self._handed(monkeypatch, auto=False):
+            sw = pp.require("switcher").ClaudeAccountSwitcher()
+            host.fill("1", 600)
+            end = host.full["1"]
+            pp._hand_in(sw, "1", "limit", reset=end)
+            for reset in (end, end + 60, end - 300, None):
+                pp._hand_in(sw, "1", "limit", reset=reset)
+                assert len(host.replaced) == 1, (reset, host.adopted)
+            pp._hand_in(sw, "1", "refused")
+            assert len(host.replaced) == 1, host.adopted
+            assert len(host.adopted) == 6, host.adopted  # each one wrote
+            pp._hand_in(sw, "1", "limit", reset=end + 61)  # a later reset
+            assert len(host.replaced) == 2, host.adopted
+            assert _epoch(host.stored["1"]["rejected"]["resets_at"]) == end + 61
+
+        def five_hour(pct, resets_at):
+            return {"five_hour": {"pct": pct, "resets_at": resets_at}}
+
+        for host in self._handed(monkeypatch, auto=False):
+            sw = pp.require("switcher").ClaudeAccountSwitcher()
+            end = int(time.time()) + 600
+            # A usage reading that says full covers it, no `rejected` needed.
+            host.stored["1"] = five_hour(100.0, _iso(end))
+            pp._hand_in(sw, "1", "limit", reset=end)
+            pp._hand_in(sw, "1", "refused")
+            assert not host.replaced and not host.held, host.adopted
+            assert len(host.adopted) == 2, host.adopted
+            # ...but not a refusal for the week, ending later.
+            pp._hand_in(sw, "1", "limit", reset=end + 90000)
+            assert len(host.replaced) == 1, host.adopted
+            # A reading since then with room: the next refusal is news.
+            for writes, kind in enumerate(("refused", "limit"), start=2):
+                host.stored["1"] = five_hour(30.0, _iso(end))
+                pp._hand_in(sw, "1", kind, reset=end)
+                assert len(host.replaced) == writes, (kind, host.adopted)
+            # Full, with no reset to compare: written where one is needed.
+            host.stored["1"] = five_hour(100.0, None)
+            pp._hand_in(sw, "1", "limit", reset=end)
+            assert len(host.replaced) == 4, host.adopted
+            # A slot nobody can judge is written.
+            monkeypatch.setattr(pp, "_marked_walled", lambda num: None)
+            pp._hand_in(sw, "1", "refused")
+            assert len(host.replaced) == 5, host.adopted
 
     def case_a_failed_store_relays_at_once_and_logs_the_slot_and_type(
             self, monkeypatch):
@@ -27522,6 +27666,98 @@ class TestALimitOrRefusalRescuesTheSession:
                 "rejected": {"resets_at": _iso(end)}}
             got = pp._fleet_earliest_provable_reset()
             assert got == (end, True, "seven_day"), got
+
+    def case_the_refusal_keeps_the_limit_the_api_named(self, monkeypatch):
+        for claim in ("five_hour", "seven_day_opus", None):
+            for host in self._handed(monkeypatch, auto=False):
+                host.fill("1", 600)
+                host.send("1", claim=claim)
+                rejected = host.stored["1"]["rejected"]
+                assert rejected.get("claim") == claim, rejected
+                assert ("claim" in rejected) == bool(claim), rejected
+        for host in self._handed(monkeypatch, auto=False):
+            host.refusing.add("1")  # access, not a limit
+            host.send("1", claim="five_hour")
+            rejected = host.stored["1"]["rejected"]
+            assert set(rejected) == {"retry_after_s", "resets_at"}, rejected
+
+    @staticmethod
+    def _refused(end, claim, five=None, week=None, at=None):
+        """A stored reading refused until ``at``, or ``end``: ``five`` and
+        ``week`` are a window's (pct, resets_at epoch)."""
+        rejected = {"resets_at": _iso(end if at is None else at)}
+        if claim is not None:
+            rejected["claim"] = claim
+        out = {"rejected": rejected}
+        for key, window in (("five_hour", five), ("seven_day", week)):
+            if window:
+                out[key] = {"pct": window[0], "resets_at": _iso(window[1])}
+        return out
+
+    def case_the_stored_claim_beats_the_guess(self, monkeypatch):
+        from cswap_pin import proxy as pp
+        for host in self._handed(monkeypatch, slots=1):
+            now = int(time.time())
+            end, long = now + 600, now + 259200
+            for claim, reset, five, week, want in (
+                    # over 5 h away and no window ends with it
+                    ("five_hour", long, None, None, "five_hour"),
+                    # tied with a full week
+                    ("five_hour", end, (60.0, end), (100.0, end), "five_hour"),
+                    ("seven_day", end, None, None, "seven_day"),
+                    ("seven_day_opus", end, None, None, "seven_day"),
+                    # no claim that names a window: the guess, either way
+                    ("overage", end, None, None, "five_hour"),
+                    ("overage", long, None, None, "seven_day"),
+                    ("seven_days", end, None, None, "five_hour"),
+                    (7, long, None, None, "seven_day")):
+                host.stored["1"] = self._refused(reset, claim, five, week)
+                got = pp._fleet_earliest_provable_reset()
+                assert got == (reset, True, want), (claim, five, week, got)
+
+    def case_a_claim_is_about_the_reset_its_refusal_ends_with(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        for host in self._handed(monkeypatch, slots=1):
+            end = int(time.time()) + 90000
+            # A full week ending later than the refusal sets the reset.
+            for gap, want in ((59, "five_hour"), (61, "seven_day"),
+                              (3600, "seven_day")):
+                host.stored["1"] = self._refused(
+                    end, "five_hour", week=(100.0, end), at=end - gap)
+                got = pp._fleet_earliest_provable_reset()
+                assert got == (end, True, want), (gap, got)
+
+    def case_the_claim_stands_without_a_rejected_window(self, monkeypatch):
+        """A usage reading may say 100% for the named window, with no
+        `rejected` beside it."""
+        from cswap_pin import proxy as pp
+        for host in self._handed(monkeypatch, slots=1):
+            monkeypatch.setattr(pp.oauth, "relevant_windows", lambda u, m=(): [
+                w for w in _windows(u, m) if w[0] != "rejected"])
+            end = int(time.time()) + 600
+            full, rest = (100.0, end), (20.0, end + 90000)
+            for claim, five, week, want in (
+                    ("seven_day", rest, full, "seven_day"),
+                    (None, rest, full, "seven_day"),
+                    ("five_hour", full, rest, "five_hour"),
+                    (None, full, rest, "five_hour"),
+                    ("five_hour", full, full, "five_hour")):
+                host.stored["1"] = self._refused(end, claim, five, week)
+                got = pp._fleet_earliest_provable_reset()
+                assert got == (end, True, want), (claim, five, week, got)
+
+    def case_an_unreadable_stored_refusal_leaves_the_guess(self, monkeypatch):
+        from cswap_pin import proxy as pp
+        for host in self._handed(monkeypatch, slots=1):
+            end = int(time.time()) + 600
+            for rejected in ("five_hour", ["five_hour"], None, 3,
+                             {"claim": "five_hour"}):
+                host.stored["1"] = {
+                    "seven_day": {"pct": 100.0, "resets_at": _iso(end)},
+                    "rejected": rejected}
+                got = pp._fleet_earliest_provable_reset()
+                assert got == (end, True, "seven_day"), (rejected, got)
 
     def case_a_week_the_setting_does_not_name_delays_no_reset(
             self, monkeypatch):
