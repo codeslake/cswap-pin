@@ -23025,6 +23025,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
 
     def case_one_sessions_second_wall_right_after_a_switch_does_not_switch_again(
             self, monkeypatch):
+        import hashlib
         from cswap_pin import proxy as pp
         live = {"num": "1", "token": self.LIVE}
         calls = self._wire(
@@ -23052,7 +23053,10 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert b"anthropic-ratelimit" not in got and b"retry" not in got, got
         assert len(calls) == 1, calls
         assert "2" not in pp._walled_slots, pp._walled_slots
-        assert sum("already switched" in l for l in lines) == 1, lines
+        (line,) = [l for l in lines if "already switched" in l]
+        assert (" session=" + hashlib.sha256(b"one").hexdigest()[:12]
+                + " agent=" + hashlib.sha256(b"one\nagent-2").hexdigest()[:12]
+                + " (") in line, line
         # another session on that wall still switches
         assert wall(self.RESET_HEADER_2, "two").startswith(b"HTTP/1.1 401")
         assert len(calls) == 2, calls
@@ -24464,7 +24468,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         send the same `x-claude-code-session-id`, so a memo keyed on it gave
         one of them the 401 per TTL and left the rest asleep on a stripped
         429. Each conversation (`_conversation_key`) is owed its own, and the
-        log lines still name the bare session."""
+        log lines name the session, plus an agent's own tag on a subagent's."""
         import hashlib
         from cswap_pin import proxy as pp
         logged = []
@@ -24480,8 +24484,17 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert b"anthropic-ratelimit" not in again, again
         tag = " session=" + hashlib.sha256(b"S").hexdigest()[:12]
         walls = [x for x in logged if "429 on /v1/messages" in x]
-        assert len(walls) == 4 and all(tag in x for x in walls), walls
-        assert "this conversation already had its bearer" in walls[-1], walls
+        assert len(walls) == 4, walls
+        main, one, two, repeat = walls
+        assert tag + " (" in main and " agent=" not in main, main
+
+        def agent(conv):
+            return tag + " agent=" + hashlib.sha256(conv).hexdigest()[:12] + " ("
+
+        assert agent(b"S\nagent-1") in one, one
+        assert agent(b"S\nagent-2") in two, two
+        assert agent(b"S\nagent-1") in repeat, repeat
+        assert "this conversation already had its bearer" in repeat, repeat
 
     def case_n_sessions_on_the_same_wall_share_one_headroom_read(
         self, monkeypatch,
@@ -24915,6 +24928,8 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
                    live_token=self.LIVE, usage=self.HEADROOM)
         self._relay(auth="Bearer stale-account-token")
         assert sum("no longer the live account" in m for m in logged) == 1, logged
+        line = next(m for m in logged if "no longer the live account" in m)
+        assert " session=- (" in line and " agent=" not in line, line
 
     def case_a_switch_without_a_validated_landing_relays_the_429_with_headers_stripped(
         self, monkeypatch,
@@ -26337,13 +26352,20 @@ class TestAnAccessGrant403OnMessagesBecomesA401:
         self, monkeypatch,
     ):
         """This arm stays per session, not per conversation (T6279): each of
-        its 401s costs the client a credential exchange."""
+        its 401s costs the client a credential exchange. Its lines name the
+        session alone."""
+        from cswap_pin import proxy as pp
+        logged = []
+        monkeypatch.setattr(pp, "_log_lifecycle", logged.append)
         self._wire(monkeypatch)
         old = "Bearer some-old-account-token"
         assert self._r403(auth=old, session="S\nagent-1").startswith(
             b"HTTP/1.1 401")
         got = self._r403(auth=old, session="S\nagent-2")
         assert got == self._untouched(auth=old, session="S\nagent-2"), got[:200]
+        lines = [x for x in logged if "403 access-grant refusal" in x]
+        assert len(lines) >= 2, logged
+        assert all(" session=" in x and " agent=" not in x for x in lines), lines
 
     def case_the_old_bearer_log_lines_name_the_session(self, monkeypatch):
         """Both texts end in `session=<sha256(session)[:12]>`, the same
