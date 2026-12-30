@@ -26830,12 +26830,12 @@ class PinProxy:
                 # and `original_headers` keeps the arrival copy.
                 auth=next((v for k, v in headers
                            if k.lower() == "authorization"), ""),
-                # STABLE PER SESSION, UNLIKE THE BEARER: lets a stale-bearer
-                # 401 debounce per client instead of per (reset, slot) — see
-                # `_switch_off_walled_account`. Absent on a client that never
+                # STABLE ACROSS RETRIES, UNLIKE THE BEARER: lets a stale-bearer
+                # 401 debounce per conversation (main thread or one agent, which
+                # share a session id) instead of per (reset, slot), see
+                # `_switch_off_walled_account`. Empty on a client that never
                 # sends it, which keeps today's shared-memo behaviour.
-                session=next((v for k, v in headers
-                              if k.lower() == "x-claude-code-session-id"), ""),
+                session=_conversation_key(headers),
                 # THE MOMENT A CUT STOPS BEING RETRYABLE. Before this fires the
                 # client has received nothing and the SDK retries; after it,
                 # part of an answer is already delivered.
@@ -28434,21 +28434,22 @@ _walled_slots: dict[str, float] = {}
 _refused_slots: dict[str, float] = {}
 _REFUSAL_BAR_S = 900.0
 
-# (reset, slot, session) -> the monotonic deadline the bearer branch's OWN
-# 401 is good until (`b"grant"` stands for `reset` on an access-grant 403).
-# Separate from `_walled_switch_seen`, on purpose: that memo is a SHARED
-# verdict (did `switch()` actually move the account, a fact every session
-# should see alike), while a stale bearer is a PER-CLIENT fact
-# — one session's frozen credential says nothing about another session's.
-# Sharing the key made N stale sessions take N * 30s to all recover (one
+# (reset, slot, conversation) -> the monotonic deadline the bearer branch's
+# OWN 401 is good until (an access-grant 403 keys `(b"grant", slot,
+# session)`). Separate from `_walled_switch_seen`, on purpose: that memo is a
+# SHARED verdict (did `switch()` actually move the account, a fact every
+# session should see alike), while a stale bearer is a PER-CLIENT fact
+# (one conversation's frozen credential says nothing about another's).
+# Sharing the key made N stale clients take N * 30s to all recover (one
 # converts, the other N-1 read its memo and relay raw 429s until it
-# expires); keying on the session too gives each its own one-401-per-TTL
-# instead. `(b"landed", None, session)` is the other entry: that session's
-# own wall just switched the account, so its next one inside the TTL does
-# not, unless it carries a utilization of 1.0 or more. Pruned
-# (`_prune_walled_sessions`) every time a session key is checked, before
-# the membership test and not tied to a write, so no cap is needed: it
-# self-limits to sessions that hit a wall within the last TTL.
+# expires); keying on the conversation (`_conversation_key`: the agents of one
+# session share its id) gives each its own one-401-per-TTL instead.
+# `(b"landed", None, session)` is the other entry: that session's own wall
+# just switched the account, so its next one inside the TTL does not, unless
+# it carries a utilization of 1.0 or more. Pruned (`_prune_walled_sessions`)
+# every time one of these keys is checked, before the membership test and not
+# tied to a write, so no cap is needed: it self-limits to conversations that
+# hit a wall within the last TTL.
 _walled_switch_seen_by_session: dict[tuple[bytes, str | None, str], float] = {}
 
 # ~ the cross-process lock timeouts this daemon and cswap itself use: long
@@ -28584,20 +28585,20 @@ def _live_account_headroom(num: str) -> float | None:
 
 _WALLED_HEADROOM_CACHE_S = 5.0
 # (reset, slot) -> (headroom, monotonic time recorded). `_walled_switch_seen_
-# by_session` keys the bearer branch's 401 per SESSION on purpose, so N
-# stale sessions on one wall each get their own conversion instead of N *
+# by_session` keys the bearer branch's 401 per CONVERSATION on purpose, so N
+# stale conversations on one wall each get their own conversion instead of N *
 # 30s to all recover — but that also means each of the N asked
 # `_live_account_headroom` on its own, paying N usage fetches under
 # `_walled_switch_lock` where the old shared memo paid one. This cache
 # keeps the READING shared for a few seconds while the VERDICT stays
-# per-session.
+# per-conversation.
 _walled_headroom_seen: dict[tuple[bytes, str], tuple[float | None, float]] = {}
 
 
 def _cached_live_account_headroom(reset: bytes, slot: str) -> float | None:
     """`_live_account_headroom(slot)`, shared across every stale-bearer
-    session on this SAME wall for `_WALLED_HEADROOM_CACHE_S` seconds. Call
-    under `_walled_switch_lock`, exactly like `_live_account_headroom`
+    conversation on this SAME wall for `_WALLED_HEADROOM_CACHE_S` seconds.
+    Call under `_walled_switch_lock`, exactly like `_live_account_headroom`
     itself."""
     now = time.monotonic()
     key = (reset, slot)
@@ -28670,9 +28671,10 @@ def _forget_walled_slots_that_changed_hands(slot: str | None) -> tuple | None:
     dropped, not moved (as is the slot's `_refused_slots` entry, silently):
     `_walled_switch_seen` and
     `_walled_switch_seen_by_session` answer for the LIVE slot's switch-off and
-    a session's one 401 toward it (30 s negatives; the worst a drop costs is
-    one extra `switch()` or 401), and `_walled_headroom_seen` is a 5 s reading
-    of whoever held the slot.
+    the one 401 toward it, per conversation for a wall and per session for a
+    grant (30 s negatives; the worst a drop costs is one extra `switch()` or
+    401), and `_walled_headroom_seen` is a 5 s reading of whoever held the
+    slot.
 
     UNKNOWN NEVER FORGETS: an unreadable roster keeps the memos, and a slot
     seen for the first time is recorded, not forgotten. (A roster that fails
@@ -29125,9 +29127,12 @@ def _switch_off_walled_account(
     the 403 is relayed UNCHANGED, on every path that does not end in a
     validated landing or in that bearer branch's 401.
 
-    ``session`` is the request's ``x-claude-code-session-id`` — stable per
-    session and never rotated on retry, unlike the bearer. The absolute-form
-    relay (`_plain_relay_request`) never reaches this function at all — it
+    ``session`` is the request's `_conversation_key` (the
+    ``x-claude-code-session-id``, plus the agent's id on a subagent's), never
+    rotated on retry, unlike the bearer. The wall's bearer 401 is owed per
+    conversation; the grant arm, the landed memo and the logs use the session
+    id alone. The absolute-form relay (`_plain_relay_request`) never reaches
+    this function at all: it
     calls `_relay_response` with no `path=`, so the `/v1/messages` gate above
     never matches. The only session-less caller is a request that DID reach
     `_forward`'s MITM path with no `x-claude-code-session-id` header (an
@@ -29173,10 +29178,10 @@ def _switch_off_walled_account(
     (three fable subagents' `authentication_failed` was the OTHER direction of
     this same mistake; a cold cache stalling a good retry is the direction
     this reverses). False (a KNOWN wall on the live account, `switch()`
-    raised, `switch()` landed a credential it never validated, this session
-    already spent its own bearer-branch 401 for this wall, had its own wall
-    switch the account within the TTL and this one carries no utilization of
-    1.0 or more, or a repeat of a
+    raised, `switch()` landed a credential it never validated, this
+    conversation already spent its own bearer-branch 401 for this wall, its
+    session had its own wall switch the account within the TTL and this one
+    carries no utilization of 1.0 or more, or a repeat of a
     wall that never earned a 401 and whose expiry has not passed) means relay
     the 429 with its rate-limit headers stripped, so the client backs off and
     retries instead of sleeping the wall's own reset window; a 401 onto a
@@ -29201,6 +29206,8 @@ def _switch_off_walled_account(
     """
     global _fleet_exhausted
     grant = kind == "grant"
+    # Only the wall's bearer 401 is owed per conversation, all else per session.
+    conversation, session = session, session.partition("\n")[0]
     # daemon.log's wall readers match "429 on /v1/messages" and "relaying the
     # 429"; a refusal that is not a wall must not read as one.
     said = ("403 access-grant refusal" if grant else "429") + " on /v1/messages"
@@ -29373,12 +29380,12 @@ def _switch_off_walled_account(
         # Measured 2026-09-09: account 8 went live 97s after the last 429 and
         # the session stayed walled for its whole window.
         if token and live and token != live and slot is not None:
-            # PER-SESSION DEBOUNCE FIRST, and cheaper than the headroom read
-            # it can skip. Keyed on (reset, slot, session) rather than the
-            # shared `key`: a stale bearer is a fact about ONE client, and
-            # sharing the memo made every OTHER stale session wait out the
-            # first one's TTL instead of getting its own 401 — N sessions
-            # took N * 30s. No `session` (a caller that reached this branch
+            # THE BEARER 401's OWN DEBOUNCE FIRST, and cheaper than the
+            # headroom read it can skip. Keyed on (reset, slot, conversation)
+            # rather than the shared `key`: a stale bearer is a fact about ONE
+            # client, and sharing the memo made every OTHER stale client wait
+            # out the first one's TTL instead of getting its own 401: N of
+            # them took N * 30s. No `session` (a caller that reached this branch
             # with no `x-claude-code-session-id` header — the absolute-form
             # relay never reaches this function at all, see the docstring
             # above) falls through unchanged and is recorded into the shared
@@ -29389,15 +29396,17 @@ def _switch_off_walled_account(
             # round spends a credential exchange. So a grant keys on
             # `b"grant"`: one 401 per session per window, whatever bearer it
             # sends.
-            session_key = (((b"grant" if grant else reset), slot, session)
+            session_key = (((b"grant" if grant else reset), slot,
+                            session if grant else conversation)
                            if session and not stale else None)
             now2 = time.monotonic()
             if session_key is not None:
                 _prune_walled_sessions(now2)
                 if session_key in _walled_switch_seen_by_session:
                     log(
-                        f"{said} — this session already had its bearer "
-                        f"converted for {ident}="
+                        f"{said} \u2014 this "
+                        f"{'session' if grant else 'conversation'} "
+                        f"already had its bearer converted for {ident}="
                         f"{reset.decode('latin1', 'replace')}, relaying "
                         f"{relay_no} rather than repeat the 401 with "
                         f"nothing changed{sess}"
@@ -30251,9 +30260,9 @@ def _relay_response(
     the stream 404 -> 503 rewrite, which `on_status` does not: a 404 must never
     arm it (bb5717c).
 
-    ``session`` is the request's ``x-claude-code-session-id``, threaded
-    through to `_switch_off_walled_account` so a stale-bearer 401 debounces
-    per session rather than per (reset, slot) — see that function. Empty
+    ``session`` is the request's `_conversation_key`, threaded through to
+    `_switch_off_walled_account` so a stale-bearer 401 debounces per
+    conversation rather than per (reset, slot), see that function. Empty
     for a caller that owes it nothing, same as `auth`/`path`/`certdir`.
 
     Response framing decides where this response ends, which is what makes
