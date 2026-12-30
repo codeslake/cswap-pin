@@ -28815,8 +28815,8 @@ def _hand_in(sw, slot: str, kind: str, *, reset=None, claim=None) -> dict:
         >= reset - 60)
     # Written even when covered: cswap's sleeping engine wakes only on the file
     # changing. A covered one is dated at the epoch, so the row stays.
-    # Only a successful usage check drops `rejected`: while it is there, a new
-    # hold would put that check off again.
+    # While the stored reading carries `rejected`, this refusal continues a
+    # streak: a new hold would put its usage check off again.
     keep_hold = covered or "rejected" in (entries[slot].last_good or {})
     # `adopt` prints nothing: `transfer.import_usage` names the account on
     # stderr, which is this daemon's log.
