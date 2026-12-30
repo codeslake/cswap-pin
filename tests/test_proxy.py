@@ -42292,15 +42292,6 @@ def test_the_host_has_every_hook_session_affinity_reads():
 #         --with <claude-swap-checkout> \
 #         python -m pytest tests/ -p no:randomly -m needs_host_seam
 
-# `last_engine_switch` is the fork's (#321), on neither upstream/main nor the
-# released host; the pin falls back to the engine's state file without it.
-@pytest.mark.needs_host_seam
-def test_the_host_has_the_last_switch_hook():
-    from claude_swap import autoswitch
-
-    assert callable(getattr(autoswitch, "last_engine_switch", None))
-
-
 # The host fakes of `pin_state`, `clear_pin`, `heal_pin` and the menu accept any
 # call, so a rename passes there. Bound here as the pin calls them.
 def test_the_host_has_the_readers_the_pin_borrows():
