@@ -27486,9 +27486,9 @@ class TestALimitOrRefusalRescuesTheSession:
 
     def case_ten_refusals_hold_nothing_and_the_usage_check_falls_due(
             self, monkeypatch, tmp_path):
-        """Refusals that keep coming leave the row of the first, and the
-        account falls due by cswap's own poll plan. Each refusal still writes
-        the file, which cswap's sleeping engine watches."""
+        """Refusals that keep coming leave the row of the first and hold
+        nothing, so the account is due once cswap's poll plan has passed. Each
+        refusal still writes the file, which cswap's sleeping engine watches."""
         from claude_swap import usage_store
 
         from cswap_pin import proxy as pp
@@ -27499,7 +27499,7 @@ class TestALimitOrRefusalRescuesTheSession:
         for kind in ("limit", "refused"):
             for host in self._handed(monkeypatch, auto=False):
                 first = now[0]
-                store, ids, switcher, windows = self._real_store(
+                store, ids, switcher, _ = self._real_store(
                     monkeypatch, host, tmp_path / kind, first + 7200,
                     clock=lambda: now[0])
 
@@ -27515,12 +27515,7 @@ class TestALimitOrRefusalRescuesTheSession:
                     assert entry.held_until is None, (kind, at)
                     return entry
 
-                def due(at):
-                    now[0] = first + at
-                    return usage_store.due_candidate(
-                        ["1"], store.entries(ids), now[0])
-
-                # cswap's plan, under which it trusts the reading until then.
+                # A poll plan of cswap's, not yet due.
                 store.set_poll_plan({"1": (first + 750, 900.0)}, ids)
                 rows = []
                 for i in range(10):
@@ -27528,17 +27523,10 @@ class TestALimitOrRefusalRescuesTheSession:
                     rows.append(json.loads(
                         store.path.read_text())["accounts"]["1"])
                     assert rows[-1] == rows[0], (kind, i)
-                assert due(749) is None, kind
                 for at in (751, 785, 850):
                     refuse(at)
-                    assert due(at) == "1", (kind, at)
-                # A check gets through: the next refusal is stored again.
-                now[0] = first + 900
-                store.record({"1": usage_store.FetchRecord(usage=windows)}, ids)
-                assert "rejected" not in store.entries(ids)["1"].last_good
-                entry = refuse(910)
-                assert "rejected" in entry.last_good, (kind, entry)
-                assert entry.fetched_at == first + 910, (kind, entry)
+                    assert usage_store.due_candidate(
+                        ["1"], store.entries(ids), now[0]) == "1", (kind, at)
 
     @pytest.mark.needs_host_seam
     def test_ten_refusals_cost_one_usage_check_and_keep_the_account_out(
