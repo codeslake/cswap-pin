@@ -26695,7 +26695,7 @@ def _windows(usage, models=()):
     out += [(w["name"], float(w["pct"]), w.get("resets_at"))
             for w in usage.get("scoped", ())
             if "all" in wanted or w["name"].lower() in wanted]
-    if "rejected" in usage:
+    if isinstance(usage.get("rejected"), dict):
         out.append(("rejected", 100.0, usage["rejected"].get("resets_at")))
     return out
 
@@ -27370,14 +27370,19 @@ class TestALimitOrRefusalRescuesTheSession:
                 pp, "require",
                 lambda n: usage_store if n == "usage_store" else fake(n))
             assert pp._report_entry() is pp._hand_in
-            pp._hand_in(switcher(), "1", "limit", reset=end)
+            pp._hand_in(switcher(), "1", "limit", reset=end,
+                        claim="five_hour")
             entry = store.entries(ids)["1"]
             stored = dict(entry.last_good)
-            assert stored.pop("rejected")["resets_at"] == _iso(end)
+            rejected = stored.pop("rejected")
+            assert rejected["resets_at"] == _iso(end)
+            assert rejected["claim"] == "five_hour", rejected
             assert stored == windows, stored
             assert entry.held(time.time()), entry
             left = oauth.account_headroom(entry.last_good)
             assert left <= 0, left
+            # ...so `_hand_in` still waits for the engine to leave it.
+            assert pp._marked_walled("1") is True
 
     def case_a_failed_store_relays_at_once_and_logs_the_slot_and_type(
             self, monkeypatch):
@@ -27399,6 +27404,32 @@ class TestALimitOrRefusalRescuesTheSession:
             assert got.startswith(b"HTTP/1.1 429"), got[:60]
             assert took < 1.0, took
             assert "rejected" in host.stored["1"], host.stored
+
+    def case_a_slot_the_engine_will_not_leave_is_not_waited_for(
+            self, monkeypatch):
+        """The coming cswap files a model's week under that model alone, with
+        no `rejected` window: with the model not named the slot is not full,
+        so no switch is coming. A slot nobody can judge is still waited for."""
+        from cswap_pin import proxy as pp
+        monkeypatch.setattr(pp, "_ENGINE_WAIT_S", 2.0)
+        for host in self._handed(monkeypatch):
+            monkeypatch.setattr(pp.oauth, "relevant_windows", lambda u, m=(): [
+                w for w in _windows(u, m) if w[0] != "rejected"])
+            monkeypatch.setattr(host, "_engine", lambda: None)  # stays
+            host.scoped["1"] = 100.0
+            reset = b"%d" % (int(time.time()) + 600)
+            began = time.monotonic()
+            got = host.send("1", reset=reset,
+                            claim="seven_day_overage_included")
+            took = time.monotonic() - began
+            assert got.startswith(b"HTTP/1.1 429"), got[:60]
+            assert took < 1.0, took
+            assert "rejected" in host.stored["1"], host.stored
+            monkeypatch.setattr(pp, "_marked_walled", lambda num: None)
+            sw = pp.require("switcher").ClaudeAccountSwitcher()
+            began = time.monotonic()
+            pp._hand_in(sw, "1", "limit")
+            assert time.monotonic() - began >= 2.0
 
     def case_a_full_fleet_is_answered_at_once_as_a_session_limit(
             self, monkeypatch):
@@ -27452,6 +27483,98 @@ class TestALimitOrRefusalRescuesTheSession:
                 "rejected": {"resets_at": _iso(end)}}
             got = pp._fleet_earliest_provable_reset()
             assert got == (end, True, "seven_day"), got
+
+    def case_the_refusal_keeps_the_limit_the_api_named(self, monkeypatch):
+        for claim in ("five_hour", "seven_day_opus", None):
+            for host in self._handed(monkeypatch, auto=False):
+                host.fill("1", 600)
+                host.send("1", claim=claim)
+                rejected = host.stored["1"]["rejected"]
+                assert rejected.get("claim") == claim, rejected
+                assert ("claim" in rejected) == bool(claim), rejected
+        for host in self._handed(monkeypatch, auto=False):
+            host.refusing.add("1")  # access, not a limit
+            host.send("1", claim="five_hour")
+            rejected = host.stored["1"]["rejected"]
+            assert set(rejected) == {"retry_after_s", "resets_at"}, rejected
+
+    @staticmethod
+    def _refused(end, claim, five=None, week=None, at=None):
+        """A stored reading refused until ``at``, or ``end``: ``five`` and
+        ``week`` are a window's (pct, resets_at epoch)."""
+        rejected = {"resets_at": _iso(end if at is None else at)}
+        if claim is not None:
+            rejected["claim"] = claim
+        out = {"rejected": rejected}
+        for key, window in (("five_hour", five), ("seven_day", week)):
+            if window:
+                out[key] = {"pct": window[0], "resets_at": _iso(window[1])}
+        return out
+
+    def case_the_stored_claim_beats_the_guess(self, monkeypatch):
+        from cswap_pin import proxy as pp
+        for host in self._handed(monkeypatch, slots=1):
+            now = int(time.time())
+            end, long = now + 600, now + 259200
+            for claim, reset, five, week, want in (
+                    # over 5 h away and no window ends with it
+                    ("five_hour", long, None, None, "five_hour"),
+                    # tied with a full week
+                    ("five_hour", end, (60.0, end), (100.0, end), "five_hour"),
+                    ("seven_day", end, None, None, "seven_day"),
+                    ("seven_day_opus", end, None, None, "seven_day"),
+                    # no claim that names a window: the guess, either way
+                    ("overage", end, None, None, "five_hour"),
+                    ("overage", long, None, None, "seven_day"),
+                    ("seven_days", end, None, None, "five_hour"),
+                    (7, long, None, None, "seven_day")):
+                host.stored["1"] = self._refused(reset, claim, five, week)
+                got = pp._fleet_earliest_provable_reset()
+                assert got == (reset, True, want), (claim, five, week, got)
+
+    def case_a_claim_is_about_the_reset_its_refusal_ends_with(
+            self, monkeypatch):
+        from cswap_pin import proxy as pp
+        for host in self._handed(monkeypatch, slots=1):
+            end = int(time.time()) + 90000
+            # A full week ending later than the refusal sets the reset.
+            for gap, want in ((59, "five_hour"), (61, "seven_day"),
+                              (3600, "seven_day")):
+                host.stored["1"] = self._refused(
+                    end, "five_hour", week=(100.0, end), at=end - gap)
+                got = pp._fleet_earliest_provable_reset()
+                assert got == (end, True, want), (gap, got)
+
+    def case_the_claim_stands_without_a_rejected_window(self, monkeypatch):
+        """The coming cswap: the named window itself reads 100% and
+        `relevant_windows` lists no `rejected` beside it."""
+        from cswap_pin import proxy as pp
+        for host in self._handed(monkeypatch, slots=1):
+            monkeypatch.setattr(pp.oauth, "relevant_windows", lambda u, m=(): [
+                w for w in _windows(u, m) if w[0] != "rejected"])
+            end = int(time.time()) + 600
+            full, rest = (100.0, end), (20.0, end + 90000)
+            for claim, five, week, want in (
+                    ("seven_day", rest, full, "seven_day"),
+                    (None, rest, full, "seven_day"),
+                    ("five_hour", full, rest, "five_hour"),
+                    (None, full, rest, "five_hour"),
+                    ("five_hour", full, full, "five_hour")):
+                host.stored["1"] = self._refused(end, claim, five, week)
+                got = pp._fleet_earliest_provable_reset()
+                assert got == (end, True, want), (claim, five, week, got)
+
+    def case_an_unreadable_stored_refusal_leaves_the_guess(self, monkeypatch):
+        from cswap_pin import proxy as pp
+        for host in self._handed(monkeypatch, slots=1):
+            end = int(time.time()) + 600
+            for rejected in ("five_hour", ["five_hour"], None, 3,
+                             {"claim": "five_hour"}):
+                host.stored["1"] = {
+                    "seven_day": {"pct": 100.0, "resets_at": _iso(end)},
+                    "rejected": rejected}
+                got = pp._fleet_earliest_provable_reset()
+                assert got == (end, True, "seven_day"), (rejected, got)
 
     def case_a_week_the_setting_does_not_name_delays_no_reset(
             self, monkeypatch):

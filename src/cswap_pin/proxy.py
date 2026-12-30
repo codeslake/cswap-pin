@@ -28772,15 +28772,17 @@ _ENGINE_WAIT_S = 30.0  # cswap's own `REPORT_WAIT_S`
 def _hand_in(sw, slot: str, kind: str, *, reset=None, claim=None) -> dict:
     """`report_reply`'s answer for a limit or a refusal on a cswap without it:
     ``{"moved", "until"}``. Slot ``slot``'s stored reading is marked `rejected`
-    and held, then its running engine is waited for. Call under
-    `_walled_switch_lock`."""
+    (with ``claim``, the limit the API named, where there is one) and held,
+    then its running engine is waited for, unless the slot does not read full.
+    Call under `_walled_switch_lock`."""
     until = reset if kind == "limit" and reset else time.time() + _REFUSAL_BAR_S
     entries = sw.usage_entries_by_account(fetch=set())
     # No `retry_after_s`: cswap makes a backoff of its own of one.
     usage = {**(entries[slot].last_good or {}), "rejected": {
         "retry_after_s": None,
         "resets_at": _dt.datetime.fromtimestamp(
-            until, _dt.timezone.utc).isoformat()}}
+            until, _dt.timezone.utc).isoformat(),
+        **({"claim": claim} if claim else {})}}
     _, email, org = sw.resolve_account(slot)
     state = Path(sw.backup_dir) / "autoswitch_state.json"
     # Read before the reading is stored, so no switch can be missed.
@@ -28791,7 +28793,9 @@ def _hand_in(sw, slot: str, kind: str, *, reset=None, claim=None) -> dict:
         {slot: (usage, 0.0)}, {slot: (email, org or "")},
         hold_s=_REFUSAL_BAR_S)
     enabled = [n for n in entries if not sw.is_account_disabled(n)]
+    # The engine never leaves a slot that does not read full (False, not None).
     if (_live_account_slot() == slot
+            and _marked_walled(slot) is not False
             and not all(_marked_walled(n) for n in enabled if n != slot)
             and _engine_running(sw)):
         # The state file, not the login: it is written once a switch is whole.
@@ -29009,7 +29013,8 @@ def _fleet_earliest_provable_reset() -> tuple[float | None, bool, str]:
     walled override) has a weekly window at >=100%, else `five_hour`; and an
     entry whose stored reading has a "7d" window and no "5h" one (a no-5h
     account) is `seven_day`, tie or not. On a `_hand_in` host `rejected` (a
-    stored refusal) is no window: the stored 5h or 7d window or full model
+    stored refusal) is no window. The limit the API named in it decides where
+    it ends with the reset; else the stored 5h or 7d window or full model
     week ending with it is the wall, and with none a refusal over 5 hours away
     is `seven_day`.
     ``all_provable`` is False as soon as
@@ -29087,6 +29092,17 @@ def _fleet_earliest_provable_reset() -> tuple[float | None, bool, str]:
                         "5h" not in ends or stored_weekly)
                         if ends else reset - now > 5 * 3600)
                     claim = "seven_day" if no_5h or week else "five_hour"
+                # The limit the API named beats the guess, when its refusal is
+                # the one that ends at this reset.
+                told = handed and (entry.last_good or {}).get("rejected")
+                if isinstance(told, dict) and abs((poll_policy.parse_reset_ts(
+                        told.get("resets_at")) or 0.0) - reset) <= 60:
+                    named = str(told.get("claim"))
+                    if named == "five_hour":
+                        claim = named
+                    elif (named == "seven_day"
+                            or named.startswith("seven_day_")):
+                        claim = "seven_day"
         return earliest, all_provable, claim
     except Exception:  # noqa: BLE001 — never let this break the relay
         return None, True, "five_hour"
