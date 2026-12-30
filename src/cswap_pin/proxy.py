@@ -28634,10 +28634,10 @@ def _hand_in(sw, slot: str, kind: str, *, reset=None, claim=None) -> dict:
     """Hand a limit or a refusal over to cswap and say what became of it:
     ``{"moved", "until"}``. Slot ``slot``'s stored reading is marked `rejected`
     (with ``claim``, the limit the API named, where there is one), unless it
-    already holds the slot full until this refusal ends (the file is then
-    written with the row as it was). Only the first refusal of a streak holds
-    the row. Then its running engine is waited for. Call under
-    `_walled_switch_lock`."""
+    already says the slot is full until this refusal ends (the file is then
+    written with the row as it was). No hold is passed: when the account's
+    usage is read is cswap's to decide. Then its running engine is waited for.
+    Call under `_walled_switch_lock`."""
     until = reset if kind == "limit" and reset else time.time() + _REFUSAL_BAR_S
     entries = sw.usage_entries_by_account(fetch=set())
     # No `retry_after_s`: cswap makes a backoff of its own of one.
@@ -28659,15 +28659,11 @@ def _hand_in(sw, slot: str, kind: str, *, reset=None, claim=None) -> dict:
         >= reset - 60)
     # Written even when covered: cswap's sleeping engine wakes only on the file
     # changing. A covered one is dated at the epoch, so the row stays.
-    # While the stored reading carries `rejected`, this refusal continues a
-    # streak: a new hold would put its usage check off again.
-    keep_hold = covered or "rejected" in (entries[slot].last_good or {})
     # `adopt` prints nothing: `transfer.import_usage` names the account on
     # stderr, which is this daemon's log.
     sw._usage_store.adopt(
         {slot: (usage, time.time() if covered else 0.0)},
-        {slot: (email, org or "")},
-        hold_s=None if keep_hold else _REFUSAL_BAR_S)
+        {slot: (email, org or "")})
     enabled = [n for n in entries if not sw.is_account_disabled(n)]
     if (_live_account_slot() == slot
             and not all(_marked_walled(n) for n in enabled if n != slot)
@@ -28995,11 +28991,12 @@ def _switch_off_walled_account(
     ``session`` is the request's `_conversation_key` (the
     ``x-claude-code-session-id``, plus the agent's id on a subagent's), never
     rotated on retry, unlike the bearer. The wall's bearer 401 is owed per
-    conversation; the grant arm, the landed memo and the logs use the session
-    id alone. The absolute-form relay (`_plain_relay_request`) never reaches
-    this function at all: it
-    calls `_relay_response` with no `path=`, so the `/v1/messages` gate above
-    never matches. The only session-less caller is a request that DID reach
+    conversation; the grant arm and the landed memo use the session id alone,
+    and so do the logs, except that a subagent's wall lines that name the
+    session also name the agent (`agent=`). The absolute-form relay
+    (`_plain_relay_request`) never reaches this function at all: it calls
+    `_relay_response` with no `path=`, so the `/v1/messages` gate above never
+    matches. The only session-less caller is a request that DID reach
     `_forward`'s MITM path with no `x-claude-code-session-id` header (an
     older Claude Code client, or cswap's own urllib fetch of the same
     routes): the bearer branch below then falls back to today's shared
@@ -29044,7 +29041,8 @@ def _switch_off_walled_account(
     """
     global _fleet_exhausted
     grant = kind == "grant"
-    # Only the wall's bearer 401 is owed per conversation, all else per session.
+    # Only the wall's bearer 401 is owed per conversation, all else per session
+    # (a subagent's wall lines that name the session also name the agent).
     conversation, session = session, session.partition("\n")[0]
     # daemon.log's wall readers match "429 on /v1/messages" and "relaying the
     # 429"; a refusal that is not a wall must not read as one.
@@ -29053,6 +29051,8 @@ def _switch_off_walled_account(
     ident = "refusal key" if grant else "wall reset"
     sess = (" session=" + hashlib.sha256(session.encode()).hexdigest()[:12]
             if session else " session=-")
+    if not grant and conversation != session:
+        sess += " agent=" + hashlib.sha256(conversation.encode()).hexdigest()[:12]
     heads = heads or {}
     if not reset:
         # "not an account-level wall" beside "relaying the 429" is how
