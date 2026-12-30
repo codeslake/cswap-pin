@@ -19,21 +19,12 @@ This module IS that shape. Listed once:
     exceptions.AccountNotFoundError   pin resolution failures
     exceptions.ConfigError            ...
     switcher.ClaudeAccountSwitcher    the account store
-    autoswitch.report_reply           takes a wall, a refusal or an overload
-                                      and decides (optional: else the pin
-                                      stores the wall or refusal as a reading
-                                      for cswap's engine, or, without
-                                      `adopt`, switches; no overload is
-                                      reported either way)
-    usage_store.UsageStore.adopt      stores that reading (optional)
+    usage_store.UsageStore.adopt      stores a limit or a refusal the pin saw
+                                      as a reading, for cswap's engine to act
+                                      on (optional: without it the 429 or 403
+                                      is relayed)
     locking.FileLock                  probes whether a `cswap auto` engine
                                       holds its lock
-    autoswitch._message_error_burst   probed only: while cswap has it, the pin
-                                      reports no overload
-    autoswitch.last_engine_switch     the latest switch on record, with its
-                                      trigger (optional: without it the pin
-                                      reads the engine's state file and the
-                                      roster)
     poll_policy                       reset times of the usage windows
     macos_keychain                    macOS: whether this process is
                                       refused the Keychain
