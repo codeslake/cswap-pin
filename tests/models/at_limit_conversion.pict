@@ -63,9 +63,11 @@ IF [ResetHeader] = "Absent" THEN [MemoEntry] = "Unseen" AND [Authorization] = "B
    AND [LiveToken] = "Readable" AND [LiveSlot] = "Managed" AND [Store] = "NotFull"
    AND [Answer] = "Kept";
 
-# A live memo entry returns before the bearer test and before the hand-over,
-# bar a settled conversion whose slot is live again.
-IF [MemoEntry] = "LiveNegative" OR ([MemoEntry] = "SettledConversion" AND [LiveSlot] = "Unmanaged")
+# The hand-over is never reached on a live memo entry (bar a settled conversion
+# whose slot is live again), an unmanaged slot, or a stale bearer beside a
+# readable live token.
+IF [MemoEntry] = "LiveNegative" OR [LiveSlot] = "Unmanaged"
+   OR ([Authorization] = "BearerStale" AND [LiveToken] = "Readable")
    THEN [Answer] = "Kept";
 
 # The store is only READ once the identity test passes: a stale bearer, a

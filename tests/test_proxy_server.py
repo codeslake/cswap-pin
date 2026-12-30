@@ -26331,6 +26331,8 @@ class TestALimitOrRefusalRescuesTheSession:
             assert host.live == "1" and len(host.reports) == 2, host.reports
             said = "the report to cswap raised RuntimeError for slot 1, relaying "
             assert sum(said in line for line in host.log) == 2, host.log
+            (wall,) = [l for l in host.log if said in l and l.startswith("429")]
+            assert "(unified status " in wall and wall.count("for slot") == 1, wall
 
     def case_a_second_wall_right_after_a_move_is_not_reported(
             self, monkeypatch):

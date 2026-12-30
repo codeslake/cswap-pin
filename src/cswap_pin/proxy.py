@@ -29358,10 +29358,10 @@ def _switch_off_walled_account(
                     "%Y-%m-%dT%H:%M:%SZ", time.gmtime(until))
             except Exception as exc:  # noqa: BLE001 (never break the relay)
                 # The type only: a message can hold a path or an email.
-                named = f" for slot {slot}"
                 log(
                     f"{said}: the report to cswap raised "
-                    f"{exc.__class__.__name__}{named}, relaying {relay_no}")
+                    f"{exc.__class__.__name__} for slot {slot}, "
+                    f"relaying {relay_no}")
                 if not grant:
                     _fleet_exhausted = _FLEET_OPEN
                 _remember_walled_switch(key, False)
@@ -29806,13 +29806,6 @@ def _relay_response(
                 + "\n"
             )
             _TRACE.flush()
-        if affinity:
-            # A refusal is still the KEPT account's own reading (a 429 carries
-            # the wall), and it returns before the usual call below.
-            try:
-                _note_usage_headers(status_line, lines, path, auth)
-            except Exception:  # noqa: BLE001 — never let a statistic break a reply
-                pass
         # ONLY BYTES [9:12] ARE GUARANTEED: the `startswith` above matched
         # "HTTP/1.1 " + one of the three `c` values at that exact offset,
         # and nothing else -- what follows could be a space, a reason
