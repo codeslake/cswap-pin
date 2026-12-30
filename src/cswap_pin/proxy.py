@@ -28439,7 +28439,7 @@ _REFUSAL_BAR_S = 900.0
 # session)`). Separate from `_walled_switch_seen`, on purpose: that memo is a
 # SHARED verdict (did `switch()` actually move the account, a fact every
 # session should see alike), while a stale bearer is a PER-CLIENT fact
-# — one conversation's frozen credential says nothing about another's.
+# (one conversation's frozen credential says nothing about another's).
 # Sharing the key made N stale clients take N * 30s to all recover (one
 # converts, the other N-1 read its memo and relay raw 429s until it
 # expires); keying on the conversation (`_conversation_key`: the agents of one
@@ -29131,7 +29131,7 @@ def _switch_off_walled_account(
     rotated on retry, unlike the bearer. The wall's bearer 401 is owed per
     conversation; the grant arm, the landed memo and the logs use the session
     id alone. The absolute-form relay (`_plain_relay_request`) never reaches
-    this function at all — it
+    this function at all: it
     calls `_relay_response` with no `path=`, so the `/v1/messages` gate above
     never matches. The only session-less caller is a request that DID reach
     `_forward`'s MITM path with no `x-claude-code-session-id` header (an
@@ -29383,7 +29383,7 @@ def _switch_off_walled_account(
             # headroom read it can skip. Keyed on (reset, slot, conversation)
             # rather than the shared `key`: a stale bearer is a fact about ONE
             # client, and sharing the memo made every OTHER stale client wait
-            # out the first one's TTL instead of getting its own 401 — N of
+            # out the first one's TTL instead of getting its own 401: N of
             # them took N * 30s. No `session` (a caller that reached this branch
             # with no `x-claude-code-session-id` header — the absolute-form
             # relay never reaches this function at all, see the docstring
