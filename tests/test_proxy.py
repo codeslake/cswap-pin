@@ -2168,21 +2168,30 @@ class TestLiveRemoteControlSessions:
         assert json.loads((cfg / "policy-limits.json").read_text()) == allows
 
     def _sweep_provider(self, tmp_path, state):
-        """A REAL provider that mints nothing, in one of three states:
+        """A REAL provider that mints nothing, in one of four states:
         `cleared` (the pin was cleared), `live login` (the pinned slot IS the
-        login) or `failed` (an unreadable credential: a pin that should have
-        answered and could not)."""
+        login), `failed` (an unreadable credential: a pin that should have
+        answered and could not) or `deferred` (`consume-busy`)."""
+        from claude_swap.oauth import RefreshOutcome
+
         from cswap_pin import proxy as pin_proxy
 
         sw = _FakeSwitcher(active_num="2" if state == "live login" else "1",
                            roster_active="2" if state == "live login" else "1")
         sw.backup_dir = tmp_path
+        if state == "deferred":
+            sw.backups = {"2": json.dumps({"claudeAiOauth": {
+                "accessToken": "t", "refreshToken": "rt", "expiresAt": 1}})}
+            sw.consume_backup_grant = \
+                lambda *a: RefreshOutcome(None, "consume-busy")
         if state == "cleared":
             pin_proxy.save_pin(tmp_path, None, None)
         else:
             pin_proxy.save_pin(tmp_path, "pin@example.com", "org")
         sw.resolve_account = lambda i: ("2", "pin@example.com", "org")
-        return pin_proxy.make_pin_token_provider(sw, "2", "pin@example.com")
+        provider = pin_proxy.make_pin_token_provider(sw, "2", "pin@example.com")
+        provider.switcher = sw  # for a case that switches accounts mid-sweep
+        return provider
 
     def case_with_no_pin_the_active_account_still_answers(
         self, tmp_path, monkeypatch
@@ -2261,6 +2270,94 @@ class TestLiveRemoteControlSessions:
         assert daemon.sweep_policy_once() is False
         assert wire == [], f"the sweep asked as another account: {wire}"
         assert json.loads((cfg / "policy-limits.json").read_text()) == pin_doc
+
+    def _title_sweep(self, monkeypatch, provider):
+        """One sweep over a complete listing holding one retitled live bridge.
+        Returns the daemon, the `(method, token, body)` of every request and
+        what the dead-record clear was handed."""
+        from cswap_pin import proxy as pin_proxy
+
+        sent, cleared = [], []
+
+        def api(method, path, token, body=None):
+            sent.append((method, token, body))
+            return {"data": [{"id": "cse_live", "title": "Account switching"}]}
+
+        monkeypatch.setattr(pin_proxy, "_active_oauth_token",
+                            lambda: "active-token")
+        monkeypatch.setattr(pin_proxy, "live_bridge_names",
+                            lambda: {"cse_live": "my-session"})
+        daemon = pin_proxy.PinProxy.__new__(pin_proxy.PinProxy)
+        daemon._pin_token_provider = provider
+        daemon._bridge_api = api
+        daemon.revive_archived_bridges = lambda sessions, token: 0
+        daemon.clear_dead_bridge_records = cleared.append
+        daemon.sweep_titles_once()
+        return daemon, sent, cleared
+
+    def case_the_title_sweep_runs_while_the_pin_is_the_live_login(
+        self, tmp_path, monkeypatch
+    ):
+        """THE PROVIDER ANSWERS None BY DESIGN while the pinned account is the
+        active one, and the sweep read that as nothing to do: no title was
+        restored for as long as the pin stayed active (nine hours measured).
+
+        The listing is complete and nothing is cleared: a switch in progress
+        can still hand over another account's token, whose listing has none of
+        our bridges."""
+        _, sent, cleared = self._title_sweep(
+            monkeypatch, self._sweep_provider(tmp_path, "live login"))
+
+        assert [(m, t) for m, t, _ in sent] == [
+            ("GET", "active-token"), ("PUT", "active-token")], sent
+        assert json.loads(sent[1][2]) == {"title": "my-session"}
+        assert cleared == [], "a borrowed token drove the dead-record clear"
+
+    def case_a_switch_during_the_token_read_drops_the_borrowed_token(
+        self, tmp_path, monkeypatch
+    ):
+        """The provider answered None for the live login, and the account
+        switched away before the active token was read: that token is another
+        account's, and its listing would read as every bridge gone deaf."""
+        from cswap_pin import proxy as pin_proxy
+
+        provider = self._sweep_provider(tmp_path, "live login")
+        sw, sent = provider.switcher, []
+
+        def switched_read():
+            sw.active_num = sw.roster_active = "1"
+            return "other-token"
+
+        monkeypatch.setattr(pin_proxy, "_active_oauth_token", switched_read)
+        daemon = pin_proxy.PinProxy.__new__(pin_proxy.PinProxy)
+        daemon._pin_token_provider = provider
+        daemon._bridge_api = lambda *a, **k: sent.append(a)
+        daemon._connected_bridges = {"cse_live"}
+        daemon.sweep_titles_once()
+
+        assert sent == [], "the sweep asked as another account"
+        assert daemon._title_sweep_fault == "no-token"
+        assert daemon._connected_bridges == {"cse_live"}
+
+    def case_the_title_sweep_borrows_no_token_from_any_other_pin(
+        self, tmp_path, monkeypatch
+    ):
+        """A cleared pin keeps sweeping nothing, and a pin that should have
+        answered and could not is never asked about as another account."""
+        for state in ("cleared", "failed", "deferred"):
+            certdir = tmp_path / state
+            certdir.mkdir()
+            provider = self._sweep_provider(certdir, state)
+
+            daemon, sent, _ = self._title_sweep(monkeypatch, provider)
+
+            assert sent == [], (state, sent)
+            assert daemon._title_sweep_fault == "no-token", state
+            assert provider.pin_is_noop() is (state != "failed"), state
+
+        # CONTROL: the pin's own token still drives the clear
+        _, _, cleared = self._title_sweep(monkeypatch, lambda: "pin-token")
+        assert cleared == [{"cse_live"}]
 
     def case_the_policy_fetch_trusts_the_pins_own_certificate(
         self, monkeypatch
