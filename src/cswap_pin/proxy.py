@@ -4109,7 +4109,8 @@ def _affinity_rebuild(started: float) -> None:
     which slots may be kept (a token with an `expiresAt` that is unexpired at
     pick time, not disabled, every window under the slot's bar,
     kept with that bar). The bar is 100% used: the account is kept until it
-    refuses. Its policy `weekly_cap` (`account_policies`) under 100 lowers it;
+    refuses, or until cswap's `account_headroom` reads its week spent. Its
+    policy `weekly_cap` (`account_policies`) under 100 lowers it;
     neither its `threshold` nor the engine's own lines do.
     A stored 7d window with no 5h one (an account whose 5h limit is gone) is a
     whole reading: the week is its only wall. A slot not kept is recorded with
@@ -4338,11 +4339,18 @@ def _affinity_rest_slot(ident: tuple, reset, spent: bool) -> float:
     return reset - now
 
 
+def _weekly_spent_pct() -> float:
+    """The percent of its week at which cswap counts an account spent. Its
+    figure, read at call time; a cswap without one: 100."""
+    return getattr(oauth, "WEEKLY_SPENT_PCT", 100.0)
+
+
 def _affinity_note_usage(token: str, headers: dict) -> None:
     """A reply's own 5h/7d utilization is the freshest reading there is of the
     account it came from, and the snapshot is up to `_AFFINITY_REFRESH_S`
-    older: when it puts a kept slot at or over that slot's bar, the slot is
-    not kept any more, and no snapshot that started before the reply keeps it
+    older: when it puts a kept slot at or over that slot's bar (its week: the
+    bar or cswap's `WEEKLY_SPENT_PCT`, whichever is less), the slot is not
+    kept any more, and no snapshot that started before the reply keeps it
     again (nor one that read a store row fetched before the reply). A reply
     with unified status `rejected` (a quota 429, or a paid 200 served as extra
     usage) says the account is spent whatever 5h and 7d read: dropped and
@@ -4352,14 +4360,13 @@ def _affinity_note_usage(token: str, headers: dict) -> None:
     never armed) returns before the lock."""
     if not _affinity_kept:
         return
-    seen = []
+    seen = {}
     for w in ("5h", "7d"):  # each on its own: a malformed one skips only itself
         try:
-            seen.append(100.0 * float(
-                headers[f"anthropic-ratelimit-unified-{w}-utilization"]))
+            seen[w] = 100.0 * float(
+                headers[f"anthropic-ratelimit-unified-{w}-utilization"])
         except (KeyError, ValueError):
             pass
-    used = max(seen, default=-math.inf)
     try:
         reset = float(headers["anthropic-ratelimit-unified-reset"])
     except (KeyError, ValueError):
@@ -4371,17 +4378,21 @@ def _affinity_note_usage(token: str, headers: dict) -> None:
                 "anthropic-ratelimit-unified-status") == "rejected":
             _affinity_rest_slot(ident, reset, spent=True)
             return
-        if stored is None or used < stored[2]:
+        if stored is None:
+            return
+        bars = {"5h": stored[2], "7d": min(stored[2], _weekly_spent_pct())}
+        full = next((bars[w] for w, pct in seen.items() if pct >= bars[w]),
+                    None)
+        if full is None:
             # the last known use, from a reading of both windows or, for a
             # no-5h account, of the 7d one it carries alone (a 5h header that
             # is there and unreadable leaves the reading short)
-            if stored is not None and (len(seen) == 2 or (
+            if len(seen) == 2 or (
                     seen and "anthropic-ratelimit-unified-5h-utilization"
-                    not in headers)):
-                _affinity_kept[ident] = (*stored[:4], used)
+                    not in headers):
+                _affinity_kept[ident] = (*stored[:4], max(seen.values()))
             return
-        _affinity_drop(ident, _AFFINITY_DROPPED_WHY.format(stored[2]),
-                       time.time())
+        _affinity_drop(ident, _AFFINITY_DROPPED_WHY.format(full), time.time())
 
 
 def _affinity_due(table: dict, key, now: float) -> "int | None":
@@ -29406,12 +29417,54 @@ def _switch_off_walled_account(
         return moved
 
 
+def _hand_in_spent_week(token: str, headers: dict, read_at: float) -> None:
+    """A 200 to the live account's own request read its week spent: hand the
+    reading to cswap, whose running engine wakes on it and leaves the account.
+    ``read_at`` (monotonic) dates it, so a reading stored since is not replaced;
+    the stored per-model weeks stay. On a thread of its own."""
+    try:
+        parse = getattr(oauth, "parse_unified_ratelimit_headers", None)
+        if parse is None or not _has_adopt():
+            return
+        # read again before `adopt`: a switch can leave this slot with the
+        # match still passing, and a `cswap move` can renumber it
+        slot = _live_account_slot()
+        if slot is None or token != _active_oauth_token():
+            return
+        sw = require("switcher").ClaudeAccountSwitcher()
+        entry = sw.usage_entries_by_account(fetch=set())[slot]
+        if any(label == "7d" and pct >= _weekly_spent_pct() for label, pct, _
+               in oauth.relevant_windows(_decision_value(entry))):
+            return
+        reply = oauth.build_usage_result(parse(headers))
+        usage = {**(entry.last_good or {}), **{
+            k: reply[k] for k in ("five_hour", "seven_day") if k in reply}}
+        _, email, org = sw.resolve_account(slot)
+        if _live_account_slot() != slot:
+            return
+        sw._usage_store.adopt(
+            {slot: (usage, time.monotonic() - read_at)},
+            {slot: (email, org or "")})
+        _log_lifecycle(
+            f"slot {slot}: a reply read its week {reply['seven_day']['pct']:g}% "
+            "used (spent), handed to cswap")
+    except Exception as exc:  # noqa: BLE001 — the class only: text may name more
+        _log_lifecycle(
+            f"handing a spent week to cswap raised {type(exc).__name__}")
+
+
+# bearer -> monotonic time `_hand_in_spent_week` was last started for it
+_spent_week_started: dict[str, float] = {}
+_SPENT_WEEK_RETRY_S = 30.0
+
+
 def _note_usage_headers(
     status_line: bytes, lines: list[bytes], path: str | None, auth: str,
 ) -> None:
     """Feed a model-route reply's usage headers to session affinity
     (`_affinity_note_usage`): a kept account's own answer says it is full
-    before any usage check does."""
+    before any usage check does. A 200 whose week is spent is handed to cswap
+    too (`_hand_in_spent_week`; a 429 is `_hand_in`'s)."""
     if not _model_route(path or ""):
         return
     if not (status_line.startswith(b"HTTP/1.1 200")
@@ -29429,10 +29482,26 @@ def _note_usage_headers(
     if not token:
         return
     _affinity_note_usage(token, headers)
+    if not status_line.startswith(b"HTTP/1.1 200"):
+        return
+    try:
+        week = 100.0 * float(
+            headers["anthropic-ratelimit-unified-7d-utilization"])
+    except (KeyError, ValueError):
+        return
+    if not week >= _weekly_spent_pct():
+        return
+    now = time.monotonic()
+    with _affinity_lock:
+        if now - _spent_week_started.get(token, -math.inf) < _SPENT_WEEK_RETRY_S:
+            return
+        _bounded_put(_spent_week_started, token, now)
+    _spawn_usage_header_recorder(
+        lambda: _hand_in_spent_week(token, headers, now))
 
 
 def _spawn_usage_header_recorder(fn) -> None:
-    """Where `_affinity_kick` and the create's carry in
+    """Where `_affinity_kick`, `_note_usage_headers` and the create's carry in
     `_reassert_pin_identity` start their detached thread, a seam so a test
     can run ``fn`` synchronously instead of racing a
     real one, same idea as `_config_home_for_policy`."""
