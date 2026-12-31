@@ -22519,7 +22519,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         calls = [] if log is None else log
         state = {"raised": False}
 
-        def _hand(sw, slot, kind, *, reset=None, claim=None):
+        def _hand(sw, slot, kind, *, seen_at=None, reset=None, claim=None):
             calls.append((slot, kind))
             if before is not None:
                 before()
@@ -24738,7 +24738,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         assert got.startswith(b"HTTP/1.1 401"), (
             "slot 5 holds a different account than the one that walled; the "
             f"wall is not B's: {got[:40]}")
-        assert not any("again after the pin switched off it" in x
+        assert not any("again after cswap switched off it" in x
                        for x in lines), lines
 
     def case_a_walled_slot_still_held_by_the_same_account_stays_walled(
@@ -24751,7 +24751,7 @@ class TestA429OnMessagesBecomesA401OnceCswapHasWalledTheAccount:
         got, lines = self._wall_slot_5_then_a_stale_bearer(
             monkeypatch, held_after="a@example.com")
         assert got.startswith(b"HTTP/1.1 429"), got[:40]
-        assert any("again after the pin switched off it" in x
+        assert any("again after cswap switched off it" in x
                    for x in lines), (
             "the capture that proves the changed-hands case silent must see "
             f"the line fire here: {lines}")
@@ -25924,7 +25924,8 @@ class _RescueHost:
                               "resets_at": None}]
         return out
 
-    def answer(self, sw, number, kind, *, reset=None, claim=None):
+    def answer(self, sw, number, kind, *, seen_at=None, reset=None,
+               claim=None):
         self.reports.append((number, kind, reset, claim))
         time.sleep(self.slow)
         if self.hold is not None:
@@ -26216,7 +26217,7 @@ class TestALimitOrRefusalRescuesTheSession:
                 got = host.send("1", session=session)
                 assert got.startswith(b"HTTP/1.1 403"), got[:60]
             assert len(host.reports) == 2, host.reports
-            assert not any("again after the pin switched off" in line
+            assert not any("again after cswap switched off" in line
                            for line in host.log), host.log
         for host in self._report_host(
                 monkeypatch, self.FLAVOURS, auto=False):
@@ -26407,7 +26408,7 @@ class TestALimitOrRefusalRescuesTheSession:
             self, monkeypatch, tmp_path):
         """The one host piece not faked, so a rename or a new signature of
         `adopt` in cswap fails here."""
-        from claude_swap import oauth
+        from claude_swap import oauth, usage_store
 
         from cswap_pin import proxy as pp
 
@@ -26424,8 +26425,11 @@ class TestALimitOrRefusalRescuesTheSession:
             assert rejected["resets_at"] == _iso(end)
             assert rejected["claim"] == "five_hour", rejected
             assert stored == windows, stored
-            assert not entry.held(time.time()), entry
-            assert entry.held_until is None, entry
+            # The path for a cswap without `REFUSAL_S` leaves nothing held;
+            # one with it holds a bare refusal by itself.
+            if not hasattr(usage_store, "REFUSAL_S"):
+                assert not entry.held(time.time()), entry
+                assert entry.held_until is None, entry
             left = oauth.account_headroom(entry.last_good)
             assert left <= 0, left
             # ...so `_hand_in` still waits for the engine to leave it.
@@ -26463,10 +26467,15 @@ class TestALimitOrRefusalRescuesTheSession:
             self, monkeypatch, tmp_path):
         """Refusals that keep coming leave the row of the first and hold
         nothing, so the account is due once cswap's poll plan has passed. Each
-        refusal still writes the file, which cswap's sleeping engine watches."""
+        refusal still writes the file, which cswap's sleeping engine watches.
+        This is the path for a cswap without `usage_store.REFUSAL_S`; one with
+        it is handed the refusal alone (the `needs_host_seam` tests below)."""
         from claude_swap import usage_store
 
         from cswap_pin import proxy as pp
+
+        if hasattr(usage_store, "REFUSAL_S"):
+            pytest.skip("asserts the row of a cswap without REFUSAL_S")
 
         # Whole seconds, as the refusal's ISO end is.
         now = [float(int(time.time()))]
@@ -26506,23 +26515,29 @@ class TestALimitOrRefusalRescuesTheSession:
     @pytest.mark.needs_host_seam
     def test_ten_refusals_cost_one_usage_check_and_keep_the_account_out(
             self, monkeypatch, tmp_path):
-        """Over a cswap with `UsageEntry.refused_at`, which checks a refused
-        account without a hold in the way: the refusals cause one check, and
-        neither what it reads nor its failing puts the account back in use."""
+        """Over a cswap with `usage_store.REFUSAL_S`, handed the refusal
+        alone: the refusals cause one check, neither what it reads nor its
+        failing puts the account back in use, and no hand-over moves the
+        figures or their date. What it holds is its own."""
         from claude_swap import oauth, usage_store
 
         from cswap_pin import proxy as pp
 
-        assert hasattr(usage_store.UsageEntry, "refused_at")
+        assert hasattr(usage_store, "REFUSAL_S")
         now = [float(int(time.time()))]
         monkeypatch.setattr(time, "time", lambda: now[0])
-        for kind, read in itertools.product(
-                ("limit", "refused"), ("room", "failed")):
+        for (kind, named), read in itertools.product(
+                (("limit", True), ("limit", False), ("refused", False)),
+                ("room", "failed")):
             for host in self._handed(monkeypatch, auto=False):
                 first = now[0]
                 store, ids, switcher, windows = self._real_store(
-                    monkeypatch, host, tmp_path / f"{kind}-{read}",
+                    monkeypatch, host, tmp_path / f"{kind}-{named}-{read}",
                     first + 7200, clock=lambda: now[0])
+                passed, adopt = [], store.adopt
+                monkeypatch.setattr(
+                    store, "adopt", lambda r, i, hold_s=None: passed.append(
+                        (r["1"][0], hold_s)) or adopt(r, i, hold_s=hold_s))
                 # A plan in the future: an ordinary poll is not counted.
                 store.set_poll_plan({"1": (first + 600, 600.0)}, ids)
                 outcome = usage_store.FetchRecord(**(
@@ -26533,11 +26548,22 @@ class TestALimitOrRefusalRescuesTheSession:
                     return oauth.account_headroom(
                         store.entries(ids)["1"].ranking_value(now[0]))
 
+                def figures():
+                    entry = store.entries(ids)["1"]
+                    return ({k: v for k, v in entry.last_good.items()
+                             if k != "rejected"}, entry.fetched_at)
+
                 checks = []
                 for i in range(10):
                     now[0] = first + 2 * i  # inside one failure backoff
-                    pp._hand_in(switcher(), "1", kind, reset=(
-                        first + 7200 if kind == "limit" else None))
+                    before, was = figures(), store.path.stat().st_ino
+                    pp._hand_in(switcher(), "1", kind,
+                                reset=first + 7200 if named else None)
+                    # Written even when covered: cswap's sleeping engine
+                    # wakes on the file.
+                    assert store.path.stat().st_ino != was, (kind, read, i)
+                    assert figures() == before, (kind, read, i)
+                    assert pp._marked_walled("1") is True, (kind, read, i)
                     assert headroom() == 0, (kind, read, i)
                     if usage_store.due_candidate(
                             ["1"], store.entries(ids), now[0]) != "1":
@@ -26548,7 +26574,37 @@ class TestALimitOrRefusalRescuesTheSession:
                         checks.append(i)
                         assert headroom() == 0, (kind, read, i)
                 assert checks == [0], (kind, read, checks)
-                assert store.entries(ids)["1"].held_until is None
+                assert len(passed) == 10 and all(
+                    set(usage) == {"rejected"} and hold_s is None
+                    for usage, hold_s in passed), passed
+
+    @pytest.mark.needs_host_seam
+    def test_a_refusal_without_a_reset_ends_by_itself(
+            self, monkeypatch, tmp_path):
+        """A bare refusal naming no reset puts the account out at once, over
+        fresh figures, figures over five minutes old or no row, and it is back
+        after `REFUSAL_S` with no usage check."""
+        from claude_swap import usage_store
+
+        from cswap_pin import proxy as pp
+
+        assert usage_store.REFUSAL_S == 900.0
+        now = [float(int(time.time()))]
+        monkeypatch.setattr(time, "time", lambda: now[0])
+        for kind, (num, later) in itertools.product(
+                ("limit", "refused"), (("1", 0), ("1", 600), ("2", 0))):
+            for host in self._handed(monkeypatch, auto=False):
+                _, _, switcher, _ = self._real_store(
+                    monkeypatch, host, tmp_path / f"{kind}-{num}-{later}",
+                    now[0] + 7200, clock=lambda: now[0])
+                now[0] += later
+                at = now[0]
+                assert pp._marked_walled(num) is False, (kind, num, later)
+                pp._hand_in(switcher(), num, kind)
+                for passed, out in ((0, True), (899, True), (901, False)):
+                    now[0] = at + passed
+                    assert pp._marked_walled(num) is out, (
+                        kind, num, later, passed)
 
     def case_a_refusal_the_stored_reading_covers_does_not_replace_it(
             self, monkeypatch):
@@ -26855,6 +26911,89 @@ class TestALimitOrRefusalRescuesTheSession:
             pp._affinity_rebuild(1.0)
             assert {slot for slot, _ in pp._affinity_kept} == {"1", "2"}, (
                 pp._affinity_why, host.log)
+
+    # --- a cswap with `REFUSAL_S` is handed the refusal alone --------
+
+    def _bare(self, monkeypatch, **kw):
+        """`_handed` over a cswap with `usage_store.REFUSAL_S`."""
+        from cswap_pin import proxy as pp
+
+        for host in self._handed(monkeypatch, **kw):
+            pp.require("usage_store").REFUSAL_S = 900.0
+            yield host
+
+    @staticmethod
+    def _told(host, *rejected):
+        assert [{n: usage for n, (usage, _) in readings.items()}
+                for readings, _, _ in host.adopted] == [
+                    {"1": {"rejected": r}} for r in rejected], host.adopted
+        for readings, identities, hold_s in host.adopted:
+            assert identities == {"1": ("acct-1@example.com", "org")}
+            assert hold_s is None, hold_s
+            assert 0 <= readings["1"][1] < 5, readings
+
+    def case_a_cswap_with_refusal_s_is_told_who_and_until_when(
+            self, monkeypatch):
+        for host in self._bare(monkeypatch, auto=False):
+            host.scoped["1"] = 40.0  # no figure is copied
+            host.fill("1", 600)
+            host.send("1", claim="seven_day")
+            self._told(host, {"resets_at": _iso(host.full["1"]),
+                              "claim": "seven_day"})
+        for host in self._bare(monkeypatch, auto=False):
+            host.send("1", reset=b"soon", claim="seven_day")  # no reset named
+            self._told(host, {"claim": "seven_day"})
+        for host in self._bare(monkeypatch, auto=False):
+            host.refusing.add("1")  # access: no limit, no reset
+            for session in ("s1", "s2"):  # a repeat is handed over too
+                host.send("1", claim="five_hour", session=session)
+            self._told(host, {}, {})
+
+    def case_a_login_cswap_cannot_read_is_still_waited_on(self, monkeypatch):
+        """cswap's reading of such a slot is a string, which says nothing of
+        its limit. Its engine, which may read the login, still moves."""
+        for host in self._bare(monkeypatch):
+            real = host.entry
+            monkeypatch.setattr(host, "entry", lambda n: types.SimpleNamespace(
+                decision_value=lambda: "keychain unavailable", last_good=None)
+                if n == "1" else real(n))
+            host.fill("1", 600)
+            got = host.send("1")
+            assert got.startswith(b"HTTP/1.1 401"), got[:60]
+            assert host.live == "2", host.live
+
+    def case_the_age_handed_over_counts_the_wait_for_the_lock(
+            self, monkeypatch):
+        """The hand-over waits for `_walled_switch_lock`, up to 30 s, and
+        cswap dates the refusal by the age: all three hand-overs count it."""
+        from cswap_pin import proxy as pp
+        occupant = pp._slot_occupant
+
+        def waited(host, num, **kw):
+            looked = threading.Event()  # set once the request saw the slot
+            monkeypatch.setattr(pp, "_slot_occupant",
+                                lambda *a: looked.set() or occupant(*a))
+            with pp._walled_switch_lock:
+                sent = threading.Thread(
+                    target=host.send, args=(num,), kwargs=kw)
+                sent.start()
+                assert looked.wait(10)
+                time.sleep(0.3)
+            sent.join(timeout=10)
+            monkeypatch.setattr(pp, "_slot_occupant", occupant)
+            ((slot, (_, age_s)),) = host.adopted[-1][0].items()
+            assert slot == num and 0.3 <= age_s < 10, (slot, age_s)
+
+        for host in self._bare(monkeypatch, auto=False):
+            host.fill("1", 600)
+            waited(host, "1")
+        for host in self._bare(monkeypatch):
+            host.refusing.add("1")
+            waited(host, "1")  # the live account's grant refusal
+            assert host.live == "2", host.live
+            pp._refused_slots.clear()  # the pin's own bar lapsed
+            waited(host, "1", session="s2")  # a straggler's
+            assert len(host.adopted) == 2, host.adopted
 
     def case_a_cswap_without_adopt_relays_the_refusal_as_it_came(
             self, monkeypatch):

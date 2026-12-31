@@ -19,17 +19,26 @@ This module IS that shape. Listed once:
     exceptions.AccountNotFoundError   pin resolution failures
     exceptions.ConfigError            ...
     switcher.ClaudeAccountSwitcher    the account store
-    usage_store.UsageStore.adopt      stores a limit or a refusal the pin saw
-                                      as a reading, for cswap's engine to act
-                                      on (optional: without it the 429 or 403
-                                      is relayed)
+    usage_store.UsageStore.adopt      takes a limit or a refusal the pin saw,
+                                      or a reply's reading of a spent week,
+                                      for cswap's engine to act on (optional:
+                                      without it the 429 or 403 is relayed and
+                                      no spent week is handed over)
+    usage_store.REFUSAL_S             says `adopt` takes a refusal without
+                                      figures (optional: without it the pin
+                                      hands over the stored figures with it)
     locking.FileLock                  probes whether a `cswap auto` engine
                                       holds its lock
     poll_policy                       reset times of the usage windows
     macos_keychain                    macOS: whether this process is
                                       refused the Keychain
     credentials                       the Keychain service name it asks for
-    oauth                             token extraction and refresh
+    oauth                             token extraction and refresh, a reading's
+                                      windows, and for a spent week (optional)
+                                      `parse_unified_ratelimit_headers` with
+                                      `build_usage_result` (without them none
+                                      is handed over) and `WEEKLY_SPENT_PCT`
+                                      (without it 100)
     claude_locks.claude_config_lock   serialize config rewrites
     claude_locks.proper_lockfile      the same lock on each config, for the
                                       clear and heal (with DEFAULT_TIMEOUT_S),

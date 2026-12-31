@@ -28440,7 +28440,7 @@ _walled_switch_seen: dict[tuple[bytes, str | None],
 _walled_slots: dict[str, float] = {}
 
 # slot -> the epoch until which the API is known to have refused it on an
-# access grant: cswap's `REFUSAL_BAR_S` (usage_store.py). Says whether the
+# access grant: cswap's `REFUSAL_S` (usage_store.py). Says whether the
 # live slot is itself refused, and when a straggler's slot is due to be
 # handed over again. `_walled_slots`' shape, and its guard
 # (`_forget_walled_slots_that_changed_hands`).
@@ -28641,40 +28641,64 @@ def _has_adopt() -> bool:
 _ENGINE_WAIT_S = 30.0  # cswap's own `REPORT_WAIT_S`
 
 
-def _hand_in(sw, slot: str, kind: str, *, reset=None, claim=None) -> dict:
-    """Hand a limit or a refusal over to cswap and say what became of it:
-    ``{"moved", "until"}``. Slot ``slot``'s stored reading is marked `rejected`
-    (with ``claim``, the limit the API named, where there is one), unless it
-    already says the slot is full until this refusal ends (the file is then
-    written with the row as it was). No hold is passed: when the account's
-    usage is read is cswap's to decide. Then its running engine is waited for.
-    Call under `_walled_switch_lock`."""
+# Goes once the pin requires a claude-swap release that has `REFUSAL_S`.
+def _refusal_over_the_stored_reading(
+    sw, slot: str, entry, kind: str, reset, claim,
+) -> "tuple[dict, float]":
+    """``(usage, age_s)`` for an `adopt` that replaces the whole reading: the
+    stored figures marked `rejected` until ``reset``, else `_REFUSAL_BAR_S`
+    from now. Where the reading already says the slot is full until this
+    refusal ends, it is dated at the epoch: the row stays as it was."""
     until = reset if kind == "limit" and reset else time.time() + _REFUSAL_BAR_S
-    entries = sw.usage_entries_by_account(fetch=set())
     # No `retry_after_s`: cswap makes a backoff of its own of one.
-    usage = {**(entries[slot].last_good or {}), "rejected": {
+    usage = {**(entry.last_good or {}), "rejected": {
         "retry_after_s": None,
         "resets_at": _dt.datetime.fromtimestamp(
             until, _dt.timezone.utc).isoformat(),
         **({"claim": claim} if claim else {})}}
-    _, email, org = sw.resolve_account(slot)
-    state = Path(sw.backup_dir) / "autoswitch_state.json"
-    # Read before the reading is stored, so no switch can be missed.
-    before = (_read_json(state) or {}).get("lastSwitchAt")
     # With no reset of its own a refusal ends at now + the bar, so that end is
     # not compared.
     covered = _marked_walled(slot) and (
         not (kind == "limit" and reset)
         or (require("poll_policy").limiting_reset_ts(
-            _decision_value(entries[slot]), _judged_models(sw)) or 0.0)
+            _decision_value(entry), _judged_models(sw)) or 0.0)
         >= reset - 60)
-    # Written even when covered: cswap's sleeping engine wakes only on the file
-    # changing. A covered one is dated at the epoch, so the row stays.
+    # Handed over even when covered: cswap's sleeping engine wakes only on the
+    # file changing.
+    return usage, time.time() if covered else 0.0
+
+
+def _hand_in(
+    sw, slot: str, kind: str, *, seen_at=None, reset=None, claim=None,
+) -> dict:
+    """Hand a limit or a refusal over to cswap and say what became of it:
+    ``{"moved", "until"}``. cswap is told that slot ``slot`` was refused, by
+    ``claim``, the limit the API named, and until ``reset``, where the API
+    named those, as long ago as ``seen_at`` (monotonic; None is now). On a
+    cswap without `REFUSAL_S` the stored reading is marked `rejected` instead
+    (`_refusal_over_the_stored_reading`). No hold is passed: when the
+    account's usage is read is cswap's to decide. Then its running engine is
+    waited for. Call under `_walled_switch_lock`."""
+    entries = sw.usage_entries_by_account(fetch=set())
+    _, email, org = sw.resolve_account(slot)
+    state = Path(sw.backup_dir) / "autoswitch_state.json"
+    # Read before the reading is stored, so no switch can be missed.
+    before = (_read_json(state) or {}).get("lastSwitchAt")
+    # `REFUSAL_S` came with an `adopt` that takes a refusal without figures,
+    # dates it by its age and joins it to the stored ones itself.
+    if hasattr(require("usage_store"), "REFUSAL_S"):
+        rejected = {"claim": claim} if claim else {}
+        if kind == "limit" and reset:
+            rejected["resets_at"] = _dt.datetime.fromtimestamp(
+                reset, _dt.timezone.utc).isoformat()
+        reading = ({"rejected": rejected},
+                   0.0 if seen_at is None else time.monotonic() - seen_at)
+    else:
+        reading = _refusal_over_the_stored_reading(
+            sw, slot, entries[slot], kind, reset, claim)
     # `adopt` prints nothing: `transfer.import_usage` names the account on
     # stderr, which is this daemon's log.
-    sw._usage_store.adopt(
-        {slot: (usage, time.time() if covered else 0.0)},
-        {slot: (email, org or "")})
+    sw._usage_store.adopt({slot: reading}, {slot: (email, org or "")})
     enabled = [n for n in entries if not sw.is_account_disabled(n)]
     if (_live_account_slot() == slot
             and not all(_marked_walled(n) for n in enabled if n != slot)
@@ -28978,7 +29002,7 @@ def _switch_off_walled_account(
     """Switch cswap off the account that just 429'd, at most once per wall.
 
     WHO DECIDES: cswap. The pin hands over what it saw about the live account
-    (`_hand_in`: the limit or refusal, stored as a reading for cswap's
+    (`_hand_in`: the limit or refusal, put in cswap's usage store for its
     running engine to act on) and relays the answer; "switched" below then
     reads "cswap moved". The pin picks no account and has no usage fetched. A
     later refusal is handed over again, and `_marked_walled` alone says
@@ -29102,6 +29126,7 @@ def _switch_off_walled_account(
     # reason: it dates this request's own look at the slot, which is what
     # tells a storm waiter (its look predates the verdict) from a later
     # request finding the walled slot live again (its look postdates it).
+    # It is also the refusal's age as `_hand_in` tells it, the wait included.
     seen_at = time.monotonic()
     slot = _live_account_slot()
     live = _active_oauth_token()
@@ -29192,7 +29217,7 @@ def _switch_off_walled_account(
                     log(
                         f"{said} — {ident}="
                         f"{reset.decode('latin1', 'replace')} is on slot "
-                        f"{slot} again after the pin switched off it; "
+                        f"{slot} again after cswap switched off it; "
                         "re-deciding"
                     )
                 # Falls through to the ordinary decision path below.
@@ -29261,7 +29286,7 @@ def _switch_off_walled_account(
                         and _refused_slots.get(straggler, 0.0) <= time.time()):
                     try:
                         sw = require("switcher").ClaudeAccountSwitcher()
-                        _hand_in(sw, straggler, "refused")
+                        _hand_in(sw, straggler, "refused", seen_at=seen_at)
                         _mark_refused(straggler)
                     except Exception as exc:  # noqa: BLE001 — never break the relay
                         log(
@@ -29347,7 +29372,7 @@ def _switch_off_walled_account(
             try:
                 sw = require("switcher").ClaudeAccountSwitcher()
                 if grant:
-                    answer = _hand_in(sw, slot, "refused")
+                    answer = _hand_in(sw, slot, "refused", seen_at=seen_at)
                     _mark_refused(slot)
                 else:
                     try:
@@ -29361,7 +29386,7 @@ def _switch_off_walled_account(
                         b"anthropic-ratelimit-unified-representative-claim"
                     ) if live else None
                     answer = _hand_in(
-                        sw, slot, "limit",
+                        sw, slot, "limit", seen_at=seen_at,
                         reset=own if math.isfinite(own) else None,
                         claim=claim.decode("latin1") if claim else None)
                 moved, until = bool(answer["moved"]), answer["until"]
