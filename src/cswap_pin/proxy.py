@@ -28689,9 +28689,7 @@ def _hand_in(
     # stderr, which is this daemon's log.
     sw._usage_store.adopt({slot: reading}, {slot: (email, org or "")})
     enabled = [n for n in entries if not sw.is_account_disabled(n)]
-    # A slot cswap's store does not hold out (a dropped refusal) moves nobody.
     if (_live_account_slot() == slot
-            and _marked_walled(slot) is not False
             and not all(_marked_walled(n) for n in enabled if n != slot)
             and _engine_running(sw)):
         # The state file, not the login: it is written once a switch is whole.

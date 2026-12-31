@@ -26949,29 +26949,18 @@ class TestALimitOrRefusalRescuesTheSession:
                 host.send("1", claim="five_hour", session=session)
             self._told(host, {}, {})
 
-    def case_a_refusal_cswap_drops_is_not_waited_on(self, monkeypatch):
-        """cswap drops a refusal older than its stored figures, so its engine
-        has no reason to move. A slot nobody can judge is still waited on."""
-        from cswap_pin import proxy as pp
-        monkeypatch.setattr(pp, "_ENGINE_WAIT_S", 2.0)
-        marked = pp._marked_walled
+    def case_a_login_cswap_cannot_read_is_still_waited_on(self, monkeypatch):
+        """cswap's reading of such a slot is a string, which says nothing of
+        its limit. Its engine, which may read the login, still moves."""
         for host in self._bare(monkeypatch):
-            host.fetched["1"] = time.time() + 60  # figures newer than it
-            host.move = lambda: False
+            real = host.entry
+            monkeypatch.setattr(host, "entry", lambda n: types.SimpleNamespace(
+                decision_value=lambda: "keychain unavailable", last_good=None)
+                if n == "1" else real(n))
             host.fill("1", 600)
-            got, took = self._timed(host)
-            assert got.startswith(b"HTTP/1.1 429"), got[:60]
-            assert took < 1.0, took
-            assert len(host.adopted) == 1 and not host.replaced, host.adopted
-            sw = pp.require("switcher").ClaudeAccountSwitcher()
-            answer = pp._hand_in(sw, "1", "limit", reset=host.full["1"])
-            assert answer == {"moved": False, "until": None}, answer
-            monkeypatch.setattr(
-                pp, "_marked_walled",
-                lambda n: None if n == "1" else marked(n))
-            began = time.monotonic()
-            pp._hand_in(sw, "1", "limit", reset=host.full["1"])
-            assert time.monotonic() - began >= 2.0
+            got = host.send("1")
+            assert got.startswith(b"HTTP/1.1 401"), got[:60]
+            assert host.live == "2", host.live
 
     def case_the_age_handed_over_counts_the_wait_for_the_lock(
             self, monkeypatch):
