@@ -167,11 +167,15 @@ abandoned ones are left waiting: a store stuck for good costs four threads
 `daemon.log` says affinity stays off until one of them returns or the daemon
 restarts.
 
-The keep bar is 100% used: a warm conversation stays until its account is
-really full, whatever threshold the engine switches at (cswap's or the
-account's own). A weekly cap under 100 on the account lowers the bar. So a warm
-conversation stays through the engine's other moves until its slot reads full
-or refuses a request, or serves one as extra usage. A 401, a 403 and a quota
+The keep bar is 100% used: a warm conversation stays until the 5-hour window of
+its account is full or its week is spent, whatever threshold the engine
+switches at (cswap's or the account's own). Where the week counts as spent is
+cswap's figure, not the pin's (`WEEKLY_SPENT_PCT`; a cswap without it: 100%).
+When a 200 reply to the live account's own request reads the week there, the pin
+hands that reading to cswap, whose running engine then leaves the account. A
+weekly cap under 100 on the account lowers the bar. So a warm conversation stays
+through the engine's other moves until its slot reads full or spent, refuses a
+request or serves one as extra usage. A 401, a 403 and a quota
 429 are taken back as above. A switch for an
 `expiring-window`, one away from an `overloaded` account or one made by hand
 moves it to the target. The pin reads the switch from the engine's
