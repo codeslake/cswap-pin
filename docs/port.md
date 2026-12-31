@@ -122,7 +122,7 @@ keeps the account it was on: the pin sends that request with the kept slot's
 `x-claude-code-agent-id`): each has a cache of its own and is kept on its own,
 a new one on the account its first request arrives on. The pin sends a stored
 token only while it has an `expiresAt` and is unexpired (it never refreshes one
-and never spends a grant), the slot is not walled or disabled and every window
+and never spends a grant), the slot is not disabled and every window
 reads under the slot's keep bar (below), and the client's token and the kept one
 both belong to a slot in your roster and to different
 ones. A new or cold conversation, a Console API key or an expired one is forwarded
@@ -143,10 +143,8 @@ the client, which replays the conversation in full and is routed to the kept
 slot again; the conversation stays on it and the account is not rested. Each
 take-back writes a line to `daemon.log` (the slot, the status code, the rest in
 seconds, at most one a minute per slot and code; the take-backs it folded into
-"; N more" are written by the next snapshot rebuild once the minute is up), the
-account's usage headers on that reply always reach cswap's usage store (a 429
-is never held back by the 30 s throttle), and a request sent on a kept token
-shows `kept=<slot>` in the `trace-to` log.
+"; N more" are written by the next snapshot rebuild once the minute is up),
+and a request sent on a kept token shows `kept=<slot>` in the `trace-to` log.
 
 A request never waits on the store or the Keychain for any of this. A
 snapshot of the roster (which slot stores which token, which slots have
@@ -176,10 +174,10 @@ conversation stays through the engine's other moves until its slot reads full
 or refuses a request, or serves one as extra usage. A 401, a 403 and a quota
 429 are taken back as above. A switch for an
 `expiring-window`, one away from an `overloaded` account or one made by hand
-moves it to the target. In a cswap without `last_engine_switch` the pin reads
-the engine's `autoswitch_state.json`, where that first move is named
-`consume-first` and a switch made by hand or by the pin is not recorded. The
-pin sees one when the account cswap records as active (in `sequence.json`) is
+moves it to the target. The pin reads the switch from the engine's
+`autoswitch_state.json`, where that first move is named `consume-first` and a
+switch made by hand is not recorded. The pin sees one when the account cswap
+records as active (in `sequence.json`) is
 not the one that file holds as the engine's (`engineAccount`, else
 `lastSwitchTo`). A `/login` reaches `sequence.json` when the engine accepts it,
 and then `engineAccount` too, so it moves nothing; `cswap add` after a `/login`
