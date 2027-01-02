@@ -3926,7 +3926,13 @@ def slow_report_ms(certdir) -> "float | None":
 # arms it.
 _AFFINITY_RECHECK_S = 5.0
 _AFFINITY_CACHE: dict = {}
-_AFFINITY_MAX = 2048  # entries per table below
+# Entries per table below, the oldest going silently. `_affinity`'s must exceed
+# the conversations of one cache time (23,289 requests were measured in an hour,
+# most a conversation each), or a warm one is forgotten and the next switch
+# moves it.
+# shortcut: 32768 conversations in one cache time, raise it when an hour brings
+# more.
+_AFFINITY_MAX = 32768
 # cswap's engine reads this before it drains an account
 HOLDS_CONVERSATIONS = True
 # THE SNAPSHOT (see `_affinity_rebuild`) is rebuilt at most this often, started

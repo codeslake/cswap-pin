@@ -31292,11 +31292,28 @@ class TestSessionAffinityOnMessages:
     def case_the_session_table_is_bounded(self, monkeypatch, certdir):
         from cswap_pin import proxy as pp
         self._wire(monkeypatch, certdir)
-        for i in range(pp._AFFINITY_MAX + 50):
+        monkeypatch.setattr(pp, "_AFFINITY_MAX", 4)
+        for i in range(6):
             pp._affinity_pick(certdir, [
                 ("Authorization", "Bearer tok-A"),
                 ("x-claude-code-session-id", f"s{i}")])
-        assert len(pp._affinity) == pp._AFFINITY_MAX
+        assert list(pp._affinity) == ["s2", "s3", "s4", "s5"]
+
+    def case_a_warm_session_outlasts_an_hour_of_other_conversations(
+            self, monkeypatch, certdir):
+        from cswap_pin import proxy as pp
+        self._wire(monkeypatch, certdir)
+
+        def pick(token, session):
+            return pp._affinity_pick(certdir, [
+                ("Authorization", f"Bearer {token}"),
+                ("x-claude-code-session-id", session)])
+
+        pick("tok-A", "S")
+        for i in range(20_000):  # one request each, a conversation of its own
+            pick("tok-A", f"s{i}")
+        got = pick("tok-B", "S")  # the switch
+        assert got and got[0] == "tok-A", got
 
 
 def _client_ws_frame(payload: bytes) -> bytes:
